@@ -475,7 +475,7 @@ impl MotlyApp {
                     gen,
                     tracks,
                     playlists,
-                    system_mixes,
+                    system_shelves,
                 } => {
                     if gen != self.discover_gen || !self.config.enable_discover {
                         continue;
@@ -486,7 +486,7 @@ impl MotlyApp {
                     self.scan_playlists_scripts(&playlists);
                     self.discover_tracks = tracks;
                     self.discover_playlists = playlists;
-                    self.discover_system_mixes = system_mixes;
+                    self.discover_system_shelves = system_shelves;
                 }
                 AppEvent::DiscoverFailed { gen, error } => {
                     if gen != self.discover_gen || !self.config.enable_discover {

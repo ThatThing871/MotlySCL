@@ -412,6 +412,9 @@ pub(super) static STRINGS: Strings = Strings {
     perf_bookmarks_sub: "Zeitmarken auf der Zeitleiste setzen (Rechtsklick oder Taste B). Lokal in bookmarks.json ohne Hintergrund-CPU; beim Deaktivieren sofort aus dem RAM entfernt.",
 
     mfy_section_title: "Für dich erstellt",
+    mfy_more_like_title: "Mehr, das dir gefällt",
+    mfy_recent_title: "Zuletzt gehört",
+    mfy_artist_mix_prefix: "Künstler-Mix",
     mfy_daily_title: "Daily Mix",
     mfy_daily_sub: "Frische Tracks passend zu deinem Geschmack heute",
     mfy_weekly_title: "Weekly Mix",

@@ -1,21 +1,28 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Made For You personalized mixes (Daily, Weekly, For Your Taste, and SoundCloud System Mixes).
+//! SoundCloud Web-style Discover personalized shelves & Made For You mixes.
 //!
 //! - Hybrid architecture:
-//!   1. When signed in with a direct `oauth_token`, discovers native SoundCloud personalized
-//!      `system-playlist` URNs from `api-v2.soundcloud.com/mixed-selections` and hydrates them
-//!      strictly on-demand via `/system-playlists/{encoded_urn}` + `/tracks?ids=...`.
-//!   2. For OAuth 1-click (`motlysuana.org`), Guest users with listening history, or fallback,
-//!      builds deterministic daily/weekly/taste mixes via `/tracks/{seed_id}/related`, placing
-//!      the user's own seed tracks at the top just like SoundCloud Web mixes.
+//!   1. Discovers native SoundCloud `/mixed-selections` shelves (e.g. *More of what you like*,
+//!      *Mixed for you*, *Playback / Replay*) via direct `oauth_token` OR via the authenticated
+//!      `motly-auth-api` OAuth 1-click proxy (`/discover/selections`), preserving full shelf
+//!      structure (up to 6 shelves × 16 cards) and hydrating clicked `system-playlist` URNs
+//!      strictly on demand.
+//!   2. Always enriches or falls back seamlessly with rich Hybrid shelves built from the user's
+//!      listening history & likes:
+//!      - **More of what you like** (up to 12 individual track-seeded personalized mixes matching
+//!        SoundCloud's `personalized-tracks::<user>:<track_id>` stations — clicking any card opens
+//!        a ~35–40 track playlist with that seed track at #1 via `/tracks/{id}/related`).
+//!      - **Made For You** (Daily Mix, Weekly Mix, Matches Your Taste, plus up to 5 Artist Mixes
+//!        grouped by the user's top listened/liked artists).
 //! - Security: every untrusted URN passes strict allowlist validation (`sanitize_system_playlist_urn`)
 //!   and `urlencoding::encode`, every seed ID is a non-zero `u64`, and all HTTP requests flow
 //!   exclusively through `SoundCloudClient` (`https_only(true)`).
-//! - Zero background polling: fetched strictly on demand when Discover / a Mix card is opened.
+//! - Low RAM & zero polling: shelf cards carry only lightweight metadata (~20 KB total); tracks
+//!   inside a mix are fetched strictly on click, and artwork textures are 2D-viewport-culled.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::Method;
@@ -29,13 +36,18 @@ const SYSTEM_PLAYLIST_URN_PREFIX: &str = "soundcloud:system-playlists:";
 const MAX_SYSTEM_URN_LEN: usize = 160;
 const MAX_MIX_TRACKS: usize = 40;
 const MAX_SEED_TRACKS: usize = 3;
-const MAX_EXTRA_SYSTEM_MIXES: usize = 2;
+const MAX_NATIVE_SHELVES: usize = 6;
+const MAX_CARDS_PER_SHELF: usize = 16;
+const MAX_MORE_LIKE_CARDS: usize = 12;
+const MAX_ARTIST_MIX_CARDS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MadeForYouKind {
     Daily,
     Weekly,
     ForYourTaste,
+    PersonalizedTrack,
+    ArtistMix,
     SystemMix,
 }
 
@@ -49,6 +61,14 @@ pub struct MadeForYouMix {
     pub system_urn: Option<String>,
     /// User seed tracks placed first in personalized mixes (same feel as SoundCloud Web).
     pub seed_tracks: Vec<Track>,
+}
+
+/// One horizontal SoundCloud Web-style Discover shelf (title, optional subtitle, and mix cards).
+#[derive(Debug, Clone)]
+pub struct DiscoverShelf {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub items: Vec<MadeForYouMix>,
 }
 
 /// Strictly validates a SoundCloud system-playlist URN before it can ever touch a URL path.
@@ -70,6 +90,17 @@ pub fn sanitize_system_playlist_urn(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_string())
+}
+
+fn app_locale_for_language(lang: Language) -> &'static str {
+    match lang {
+        Language::Vietnamese => "vi",
+        Language::German => "de",
+        Language::Russian => "ru",
+        Language::Spanish => "es",
+        Language::ChineseSimplified => "zh-CN",
+        Language::English => "en",
+    }
 }
 
 fn unix_days_now() -> u64 {
@@ -152,12 +183,13 @@ pub fn assemble_personalized_mix_tracks(
     out
 }
 
-/// Extracts validated SoundCloud personalized `system-playlist` cards from `/mixed-selections`.
-pub fn parse_system_playlists_from_mixed_selections(val: &serde_json::Value) -> Vec<MadeForYouMix> {
-    let mut out = Vec::new();
+/// Parses authentic SoundCloud Discover shelves from `/mixed-selections`, preserving each
+/// shelf's title, optional description, and up to `MAX_CARDS_PER_SHELF` validated cards.
+pub fn parse_shelves_from_mixed_selections(val: &serde_json::Value) -> Vec<DiscoverShelf> {
+    let mut shelves_out = Vec::new();
     let mut seen_urns = HashSet::new();
     let Some(shelves) = val.get("collection").and_then(|v| v.as_array()) else {
-        return out;
+        return shelves_out;
     };
 
     for shelf in shelves {
@@ -168,6 +200,20 @@ pub fn parse_system_playlists_from_mixed_selections(val: &serde_json::Value) -> 
         else {
             continue;
         };
+
+        let shelf_title = shelf
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(normalize_nfc)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "SoundCloud".to_string());
+        let shelf_sub = shelf
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(normalize_nfc)
+            .filter(|d| !d.is_empty());
+
+        let mut cards = Vec::new();
         for item in items {
             let Some(raw_urn) = item
                 .get("urn")
@@ -194,6 +240,7 @@ pub fn parse_system_playlists_from_mixed_selections(val: &serde_json::Value) -> 
                 .get("short_description")
                 .and_then(|v| v.as_str())
                 .or_else(|| item.get("description").and_then(|v| v.as_str()))
+                .or_else(|| item.get("made_for").and_then(|m| m.get("username")).and_then(|v| v.as_str()))
                 .map(normalize_nfc)
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| "SoundCloud".to_string());
@@ -201,6 +248,10 @@ pub fn parse_system_playlists_from_mixed_selections(val: &serde_json::Value) -> 
             let artwork_url = compact_artwork_url(
                 item.get("artwork_url")
                     .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        item.get("calculated_artwork_url")
+                            .and_then(|v| v.as_str())
+                    })
                     .or_else(|| {
                         item.get("tracks")
                             .and_then(|t| t.as_array())
@@ -220,11 +271,13 @@ pub fn parse_system_playlists_from_mixed_selections(val: &serde_json::Value) -> 
                 MadeForYouKind::Daily
             } else if lower_title.contains("weekly") || lower_urn.contains("weekly") {
                 MadeForYouKind::Weekly
+            } else if lower_urn.contains("personalized-tracks") {
+                MadeForYouKind::PersonalizedTrack
             } else {
                 MadeForYouKind::SystemMix
             };
 
-            out.push(MadeForYouMix {
+            cards.push(MadeForYouMix {
                 kind,
                 title,
                 subtitle,
@@ -232,129 +285,287 @@ pub fn parse_system_playlists_from_mixed_selections(val: &serde_json::Value) -> 
                 system_urn: Some(urn),
                 seed_tracks: Vec::new(),
             });
-            if out.len() >= 6 {
-                return out;
+            if cards.len() >= MAX_CARDS_PER_SHELF {
+                break;
+            }
+        }
+
+        if !cards.is_empty() {
+            shelves_out.push(DiscoverShelf {
+                title: shelf_title,
+                subtitle: shelf_sub,
+                items: cards,
+            });
+            if shelves_out.len() >= MAX_NATIVE_SHELVES {
+                break;
             }
         }
     }
-    out
+    shelves_out
 }
 
-/// Builds the localized Made For You cards shown at the top of the Discover tab.
-///
-/// Always provides Daily, Weekly, and For Your Taste cards (backing them with native SoundCloud
-/// System Playlist URNs when available, and deterministic user seeds otherwise), plus up to 2
-/// extra native SoundCloud system mixes.
-pub fn build_made_for_you_cards(
+fn build_more_like_cards(user_pool: &[Track]) -> Vec<MadeForYouMix> {
+    if user_pool.is_empty() {
+        return Vec::new();
+    }
+    let mut picked: Vec<&Track> = Vec::with_capacity(MAX_MORE_LIKE_CARDS);
+    let mut seen_ids = HashSet::with_capacity(MAX_MORE_LIKE_CARDS * 2);
+    let mut seen_artists = HashSet::with_capacity(MAX_MORE_LIKE_CARDS);
+
+    // First pass: maximize artist diversity so each station card opens a distinct musical direction.
+    for t in user_pool {
+        if t.id == 0 || t.title.is_empty() || seen_ids.contains(&t.id) {
+            continue;
+        }
+        let artist_key = t.artist.to_ascii_lowercase();
+        if !artist_key.is_empty() && seen_artists.insert(artist_key) {
+            seen_ids.insert(t.id);
+            picked.push(t);
+            if picked.len() >= MAX_MORE_LIKE_CARDS {
+                break;
+            }
+        }
+    }
+    // Second pass: fill remaining slots up to MAX_MORE_LIKE_CARDS if user listens to few artists.
+    if picked.len() < MAX_MORE_LIKE_CARDS {
+        for t in user_pool {
+            if t.id == 0 || t.title.is_empty() || !seen_ids.insert(t.id) {
+                continue;
+            }
+            picked.push(t);
+            if picked.len() >= MAX_MORE_LIKE_CARDS {
+                break;
+            }
+        }
+    }
+
+    picked
+        .into_iter()
+        .map(|t| MadeForYouMix {
+            kind: MadeForYouKind::PersonalizedTrack,
+            title: t.title.clone(),
+            subtitle: t.artist.clone(),
+            artwork_url: t
+                .artwork_url
+                .clone()
+                .or_else(|| t.artist_avatar_url.clone()),
+            system_urn: None,
+            seed_tracks: vec![t.clone()],
+        })
+        .collect()
+}
+
+fn build_artist_mix_cards(user_pool: &[Track], prefix: &str) -> Vec<MadeForYouMix> {
+    if user_pool.is_empty() {
+        return Vec::new();
+    }
+    let mut by_artist: HashMap<String, (String, usize, Vec<Track>)> = HashMap::new();
+    let mut order = 0usize;
+    for t in user_pool {
+        if t.id == 0 || t.artist.trim().is_empty() {
+            continue;
+        }
+        let key = t.artist.trim().to_ascii_lowercase();
+        let entry = by_artist
+            .entry(key)
+            .or_insert_with(|| (t.artist.trim().to_string(), order, Vec::new()));
+        order += 1;
+        if entry.2.len() < MAX_SEED_TRACKS && !entry.2.iter().any(|x| x.id == t.id) {
+            entry.2.push(t.clone());
+        }
+    }
+
+    let mut ranked: Vec<(String, usize, Vec<Track>)> = by_artist.into_values().collect();
+    ranked.sort_by(|a, b| b.2.len().cmp(&a.2.len()).then_with(|| a.1.cmp(&b.1)));
+
+    ranked
+        .into_iter()
+        .take(MAX_ARTIST_MIX_CARDS)
+        .map(|(artist_name, _, seeds)| {
+            let cover = seeds
+                .iter()
+                .find_map(|t| t.artwork_url.clone().or_else(|| t.artist_avatar_url.clone()));
+            let first_title = seeds
+                .first()
+                .map(|t| t.title.as_str())
+                .unwrap_or(&artist_name);
+            MadeForYouMix {
+                kind: MadeForYouKind::ArtistMix,
+                title: artist_name.clone(),
+                subtitle: format!("{prefix} · {first_title}"),
+                artwork_url: cover,
+                system_urn: None,
+                seed_tracks: seeds,
+            }
+        })
+        .collect()
+}
+
+/// Builds the full SoundCloud Web-style Discover shelves:
+/// 1. Native `/mixed-selections` shelves (when returned by SoundCloud), preserving all cards.
+/// 2. **"More of what you like"** — up to 12 per-track personalized station mixes (skipped if a
+///    native `PersonalizedTrack` shelf is already present or if the user has no listening signals).
+/// 3. **"Made For You"** — Daily Mix, Weekly Mix, Matches Your Taste, plus up to 5 Top-Artist Mixes.
+pub fn build_discover_shelves(
     lang: Language,
-    system_mixes: &[MadeForYouMix],
+    native_shelves: &[DiscoverShelf],
     recent_history: &[Track],
     likes: &[Track],
     discover_fallback: &[Track],
-) -> Vec<MadeForYouMix> {
+) -> Vec<DiscoverShelf> {
     let s = tr(lang);
+    let mut out: Vec<DiscoverShelf> = Vec::new();
 
     // Combine user listening signals: recent history first (freshest taste), then likes.
     let mut user_pool: Vec<Track> = Vec::with_capacity(recent_history.len() + likes.len());
     user_pool.extend(recent_history.iter().take(40).cloned());
     user_pool.extend(likes.iter().take(80).cloned());
+
+    let has_native_personalized_tracks = native_shelves.iter().any(|sh| {
+        sh.items
+            .iter()
+            .any(|m| m.kind == MadeForYouKind::PersonalizedTrack)
+    });
+
+    // 1. Native SoundCloud shelves first (authentic Web shelves).
+    for shelf in native_shelves {
+        if !shelf.items.is_empty() {
+            out.push(shelf.clone());
+        }
+    }
+
+    // 2. "More of what you like" (up to 12 single-track station mixes, like personalized-tracks::).
+    if !has_native_personalized_tracks {
+        let more_cards = build_more_like_cards(&user_pool);
+        if !more_cards.is_empty() {
+            out.insert(
+                0,
+                DiscoverShelf {
+                    title: s.mfy_more_like_title.to_string(),
+                    subtitle: None,
+                    items: more_cards,
+                },
+            );
+        }
+    }
+
+    // 3. "Made For You" (Daily, Weekly, Matches Your Taste + up to 5 Artist Mixes).
     let seed_source: &[Track] = if user_pool.is_empty() {
         discover_fallback
     } else {
         &user_pool
     };
+    if !seed_source.is_empty() {
+        let days = unix_days_now();
+        let iso_week = (days + 3) / 7;
 
-    let days = unix_days_now();
-    let iso_week = (days + 3) / 7;
+        let daily_seeds = pick_seed_tracks(seed_source, MAX_SEED_TRACKS, days.wrapping_add(1));
+        let weekly_seeds = pick_seed_tracks(
+            seed_source,
+            MAX_SEED_TRACKS,
+            iso_week.wrapping_mul(31).wrapping_add(7),
+        );
+        let taste_seeds = pick_seed_tracks(seed_source, MAX_SEED_TRACKS, 0);
 
-    let daily_seeds = pick_seed_tracks(seed_source, MAX_SEED_TRACKS, days.wrapping_add(1));
-    let weekly_seeds = pick_seed_tracks(
-        seed_source,
-        MAX_SEED_TRACKS,
-        iso_week.wrapping_mul(31).wrapping_add(7),
-    );
-    let taste_seeds = pick_seed_tracks(seed_source, MAX_SEED_TRACKS, 0);
+        let all_native: Vec<&MadeForYouMix> = native_shelves
+            .iter()
+            .flat_map(|sh| sh.items.iter())
+            .collect();
+        let native_daily = all_native
+            .iter()
+            .copied()
+            .find(|m| m.kind == MadeForYouKind::Daily);
+        let native_weekly = all_native
+            .iter()
+            .copied()
+            .find(|m| m.kind == MadeForYouKind::Weekly);
 
-    let native_daily = system_mixes.iter().find(|m| m.kind == MadeForYouKind::Daily);
-    let native_weekly = system_mixes
-        .iter()
-        .find(|m| m.kind == MadeForYouKind::Weekly);
+        let cover_from = |seeds: &[Track], native: Option<&MadeForYouMix>| {
+            native
+                .and_then(|m| m.artwork_url.clone())
+                .or_else(|| seeds.iter().find_map(|t| t.artwork_url.clone()))
+                .or_else(|| seeds.iter().find_map(|t| t.artist_avatar_url.clone()))
+        };
+        let seed_hint = |seeds: &[Track], fallback: &str| -> String {
+            if let Some(first) = seeds.first() {
+                format!("{} · {}", first.artist, first.title)
+            } else {
+                fallback.to_string()
+            }
+        };
 
-    let cover_from = |seeds: &[Track], native: Option<&MadeForYouMix>| {
-        native
-            .and_then(|m| m.artwork_url.clone())
-            .or_else(|| seeds.iter().find_map(|t| t.artwork_url.clone()))
-            .or_else(|| seeds.iter().find_map(|t| t.artist_avatar_url.clone()))
-    };
-    let seed_hint = |seeds: &[Track], fallback: &str| -> String {
-        if let Some(first) = seeds.first() {
-            format!("{} · {}", first.artist, first.title)
-        } else {
-            fallback.to_string()
-        }
-    };
+        let mut mfy_cards = vec![
+            MadeForYouMix {
+                kind: MadeForYouKind::Daily,
+                title: s.mfy_daily_title.to_string(),
+                subtitle: native_daily
+                    .map(|m| m.subtitle.clone())
+                    .unwrap_or_else(|| seed_hint(&daily_seeds, s.mfy_daily_sub)),
+                artwork_url: cover_from(&daily_seeds, native_daily),
+                system_urn: native_daily.and_then(|m| m.system_urn.clone()),
+                seed_tracks: daily_seeds,
+            },
+            MadeForYouMix {
+                kind: MadeForYouKind::Weekly,
+                title: s.mfy_weekly_title.to_string(),
+                subtitle: native_weekly
+                    .map(|m| m.subtitle.clone())
+                    .unwrap_or_else(|| seed_hint(&weekly_seeds, s.mfy_weekly_sub)),
+                artwork_url: cover_from(&weekly_seeds, native_weekly),
+                system_urn: native_weekly.and_then(|m| m.system_urn.clone()),
+                seed_tracks: weekly_seeds,
+            },
+            MadeForYouMix {
+                kind: MadeForYouKind::ForYourTaste,
+                title: s.mfy_taste_title.to_string(),
+                subtitle: seed_hint(&taste_seeds, s.mfy_taste_sub),
+                artwork_url: cover_from(&taste_seeds, None),
+                system_urn: None,
+                seed_tracks: taste_seeds,
+            },
+        ];
 
-    let mut cards = vec![
-        MadeForYouMix {
-            kind: MadeForYouKind::Daily,
-            title: s.mfy_daily_title.to_string(),
-            subtitle: native_daily
-                .map(|m| m.subtitle.clone())
-                .unwrap_or_else(|| seed_hint(&daily_seeds, s.mfy_daily_sub)),
-            artwork_url: cover_from(&daily_seeds, native_daily),
-            system_urn: native_daily.and_then(|m| m.system_urn.clone()),
-            seed_tracks: daily_seeds,
-        },
-        MadeForYouMix {
-            kind: MadeForYouKind::Weekly,
-            title: s.mfy_weekly_title.to_string(),
-            subtitle: native_weekly
-                .map(|m| m.subtitle.clone())
-                .unwrap_or_else(|| seed_hint(&weekly_seeds, s.mfy_weekly_sub)),
-            artwork_url: cover_from(&weekly_seeds, native_weekly),
-            system_urn: native_weekly.and_then(|m| m.system_urn.clone()),
-            seed_tracks: weekly_seeds,
-        },
-        MadeForYouMix {
-            kind: MadeForYouKind::ForYourTaste,
-            title: s.mfy_taste_title.to_string(),
-            subtitle: seed_hint(&taste_seeds, s.mfy_taste_sub),
-            artwork_url: cover_from(&taste_seeds, None),
-            system_urn: None,
-            seed_tracks: taste_seeds,
-        },
-    ];
+        mfy_cards.extend(build_artist_mix_cards(&user_pool, s.mfy_artist_mix_prefix));
 
-    for extra in system_mixes
-        .iter()
-        .filter(|m| m.kind == MadeForYouKind::SystemMix)
-        .take(MAX_EXTRA_SYSTEM_MIXES)
-    {
-        cards.push(extra.clone());
+        out.push(DiscoverShelf {
+            title: s.mfy_section_title.to_string(),
+            subtitle: None,
+            items: mfy_cards,
+        });
     }
 
-    cards
+    out
 }
 
 impl SoundCloudClient {
-    /// Fetches native SoundCloud personalized `system-playlist` cards from `/mixed-selections`
-    /// when a direct `oauth_token` is present (returns empty immediately for OAuth 1-click/Guest).
-    pub async fn fetch_made_for_you_system_mixes(&self) -> Vec<MadeForYouMix> {
-        let has_direct_token = self.oauth_token.read().await.is_some();
-        if !has_direct_token {
+    /// Fetches native SoundCloud Discover shelves from `/mixed-selections` via direct
+    /// `oauth_token` OR via the authenticated `motly-auth-api` OAuth 1-click proxy
+    /// (`/discover/selections`). Best-effort: returns empty cleanly on guest or v2 rejection.
+    pub async fn fetch_discover_system_shelves(&self, lang: Language) -> Vec<DiscoverShelf> {
+        let locale = app_locale_for_language(lang);
+        if self.oauth_token.read().await.is_some() {
+            let url = format!("{SC_API_V2}/mixed-selections?limit=12&app_locale={locale}");
+            if let Ok(val) = self
+                .api_request_json::<serde_json::Value>(Method::GET, &url)
+                .await
+            {
+                return parse_shelves_from_mixed_selections(&val);
+            }
             return Vec::new();
         }
-        let url = format!("{SC_API_V2}/mixed-selections?limit=12");
-        match self
-            .api_request_json::<serde_json::Value>(Method::GET, &url)
-            .await
-        {
-            Ok(val) => parse_system_playlists_from_mixed_selections(&val),
-            Err(_) => Vec::new(),
+        if self.current_session_id().await.is_some() {
+            let path = format!("/discover/selections?limit=12&app_locale={locale}");
+            if let Ok(val) = self
+                .scnative_request_json::<serde_json::Value>(Method::GET, &path, None)
+                .await
+            {
+                return parse_shelves_from_mixed_selections(&val);
+            }
         }
+        Vec::new()
     }
 
-    /// Loads the full playable `Playlist` for a clicked Made For You card strictly on demand.
+    /// Loads the full playable `Playlist` for a clicked Discover Mix card strictly on demand.
     pub async fn load_made_for_you_playlist(
         &self,
         mix: &MadeForYouMix,
@@ -366,11 +577,20 @@ impl SoundCloudClient {
             .and_then(sanitize_system_playlist_urn)
         {
             let encoded = urlencoding::encode(&clean_urn);
-            let url = format!("{SC_API_V2}/system-playlists/{encoded}");
-            if let Ok(val) = self
-                .api_request_json::<serde_json::Value>(Method::GET, &url)
-                .await
-            {
+            let native_val = if self.oauth_token.read().await.is_some() {
+                let url = format!("{SC_API_V2}/system-playlists/{encoded}");
+                self.api_request_json::<serde_json::Value>(Method::GET, &url)
+                    .await
+                    .ok()
+            } else if self.current_session_id().await.is_some() {
+                let path = format!("/discover/system-playlists/{encoded}");
+                self.scnative_request_json::<serde_json::Value>(Method::GET, &path, None)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            if let Some(val) = native_val {
                 let mut tracks = self.parse_and_hydrate_system_tracks(&val).await;
                 if !tracks.is_empty() {
                     tracks.truncate(MAX_MIX_TRACKS);
@@ -393,7 +613,7 @@ impl SoundCloudClient {
         }
 
         // 2. Hybrid personalized mix via official SoundCloud `/tracks/{seed_id}/related`
-        //    with the user's seed tracks placed at the top (works for OAuth 1-click & Guest!).
+        //    with the user's seed track(s) placed at the top (same feel as SoundCloud Web mixes).
         let valid_seeds: Vec<Track> = mix
             .seed_tracks
             .iter()
@@ -405,9 +625,10 @@ impl SoundCloudClient {
             return Err("Play or like a track first to personalize your mix.".to_string());
         }
 
+        let per_seed_limit = if valid_seeds.len() == 1 { 38 } else { 18 };
         let mut related_buckets: Vec<Vec<Track>> = Vec::with_capacity(valid_seeds.len());
         for seed in &valid_seeds {
-            if let Ok(related) = self.fetch_related_tracks(seed.id, 18).await {
+            if let Ok(related) = self.fetch_related_tracks(seed.id, per_seed_limit).await {
                 if !related.is_empty() {
                     related_buckets.push(related);
                 }
@@ -444,8 +665,10 @@ impl SoundCloudClient {
                 .ok()
                 .and_then(|dto| map_raw_track(dto, false))
             {
-                tracks.push(track);
-                continue;
+                if !track.title.is_empty() {
+                    tracks.push(track);
+                    continue;
+                }
             }
             if let Some(id) = item.get("id").and_then(|v| v.as_u64()).filter(|&id| id > 0) {
                 stub_ids.push(id);
@@ -504,10 +727,12 @@ mod tests {
     fn sanitize_system_playlist_urn_blocks_injection_and_traversal() {
         assert_eq!(
             sanitize_system_playlist_urn(
-                "soundcloud:system-playlists:personalized-tracks::12345:daily-1"
+                "soundcloud:system-playlists:personalized-tracks::motlysuana-536756905:2303142611"
             )
             .as_deref(),
-            Some("soundcloud:system-playlists:personalized-tracks::12345:daily-1")
+            Some(
+                "soundcloud:system-playlists:personalized-tracks::motlysuana-536756905:2303142611"
+            )
         );
         assert!(sanitize_system_playlist_urn("soundcloud:system-playlists:").is_none());
         assert!(sanitize_system_playlist_urn("https://evil.com/x").is_none());
@@ -528,8 +753,16 @@ mod tests {
     fn assemble_personalized_mix_puts_user_seeds_first_and_deduplicates() {
         let s1 = mk_track(10, "My Favorite 1");
         let s2 = mk_track(20, "My Favorite 2");
-        let b1 = vec![mk_track(10, "Dup Seed"), mk_track(101, "Rel A1"), mk_track(102, "Rel A2")];
-        let b2 = vec![mk_track(101, "Dup Rel"), mk_track(201, "Rel B1"), mk_track(202, "Rel B2")];
+        let b1 = vec![
+            mk_track(10, "Dup Seed"),
+            mk_track(101, "Rel A1"),
+            mk_track(102, "Rel A2"),
+        ];
+        let b2 = vec![
+            mk_track(101, "Dup Rel"),
+            mk_track(201, "Rel B1"),
+            mk_track(202, "Rel B2"),
+        ];
 
         let out = assemble_personalized_mix_tracks(&[s1, s2], vec![b1, b2], 10);
         let ids: Vec<u64> = out.iter().map(|t| t.id).collect();
@@ -559,35 +792,73 @@ mod tests {
     }
 
     #[test]
-    fn parses_system_playlists_from_mixed_selections_safely() {
+    fn parses_multiple_shelves_from_mixed_selections_safely() {
         let json = serde_json::json!({
             "collection": [
                 {
+                    "title": "Thêm mấy thứ bạn thích nè",
                     "items": {
                         "collection": [
                             {
-                                "urn": "soundcloud:system-playlists:personalized-tracks::99:daily-drops",
-                                "title": "Daily Drops",
-                                "short_description": "Fresh picks for you",
+                                "urn": "soundcloud:system-playlists:personalized-tracks::motly:101",
+                                "title": "Mix 101",
+                                "short_description": "Artist A, Artist B",
                                 "artwork_url": "https://i1.sndcdn.com/artworks-1-large.jpg"
                             },
                             {
                                 "urn": "soundcloud:system-playlists:../../evil",
                                 "title": "Malicious"
+                            }
+                        ]
+                    }
+                },
+                {
+                    "title": "Nghe lại nào",
+                    "description": "Ôn lại những bản track đã làm nên 2026",
+                    "items": {
+                        "collection": [
+                            {
+                                "urn": "soundcloud:system-playlists:personalized-tracks::motly:daily-drops",
+                                "title": "Daily Drops",
+                                "artwork_url": "https://i1.sndcdn.com/artworks-2-large.jpg"
                             },
                             {
-                                "urn": "soundcloud:system-playlists:personalized-tracks::99:weekly-1",
+                                "urn": "soundcloud:system-playlists:personalized-tracks::motly:weekly-1",
                                 "title": "SoundCloud Weekly",
-                                "artwork_url": "https://i1.sndcdn.com/artworks-2-large.jpg"
+                                "artwork_url": "https://i1.sndcdn.com/artworks-3-large.jpg"
                             }
                         ]
                     }
                 }
             ]
         });
-        let parsed = parse_system_playlists_from_mixed_selections(&json);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].kind, MadeForYouKind::Daily);
-        assert_eq!(parsed[1].kind, MadeForYouKind::Weekly);
+        let shelves = parse_shelves_from_mixed_selections(&json);
+        assert_eq!(shelves.len(), 2);
+        assert_eq!(shelves[0].title, "Thêm mấy thứ bạn thích nè");
+        assert_eq!(shelves[0].items.len(), 1);
+        assert_eq!(shelves[0].items[0].kind, MadeForYouKind::PersonalizedTrack);
+        assert_eq!(shelves[1].title, "Nghe lại nào");
+        assert_eq!(
+            shelves[1].subtitle.as_deref(),
+            Some("Ôn lại những bản track đã làm nên 2026")
+        );
+        assert_eq!(shelves[1].items.len(), 2);
+        assert_eq!(shelves[1].items[0].kind, MadeForYouKind::Daily);
+        assert_eq!(shelves[1].items[1].kind, MadeForYouKind::Weekly);
+    }
+
+    #[test]
+    fn build_discover_shelves_creates_rich_hybrid_shelves_and_skips_empty_for_cold_users() {
+        let recent: Vec<Track> = (1..=14).map(|i| mk_track(i, &format!("Track {i}"))).collect();
+        let shelves = build_discover_shelves(Language::Vietnamese, &[], &recent, &[], &[]);
+        assert_eq!(shelves.len(), 2);
+        assert_eq!(shelves[0].title, "Thêm mấy thứ bạn thích nè");
+        assert_eq!(shelves[0].items.len(), MAX_MORE_LIKE_CARDS);
+        assert_eq!(shelves[1].title, "Dành riêng cho bạn");
+        assert_eq!(shelves[1].items.len(), 3 + MAX_ARTIST_MIX_CARDS);
+
+        // Cold user with no history/likes/charts produces zero blank shelves.
+        let cold = build_discover_shelves(Language::English, &[], &[], &[], &[]);
+        assert!(cold.is_empty());
     }
 }

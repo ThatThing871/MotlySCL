@@ -412,6 +412,9 @@ pub(super) static STRINGS: Strings = Strings {
     perf_bookmarks_sub: "Mark timestamps & chapters on the seekbar (right-click bar or press B). Stored locally in bookmarks.json with zero background CPU; turning off frees memory immediately.",
 
     mfy_section_title: "Made For You",
+    mfy_more_like_title: "More of what you like",
+    mfy_recent_title: "Recently played",
+    mfy_artist_mix_prefix: "Artist Mix",
     mfy_daily_title: "Daily Mix",
     mfy_daily_sub: "Fresh tracks matching your vibe today",
     mfy_weekly_title: "Weekly Mix",

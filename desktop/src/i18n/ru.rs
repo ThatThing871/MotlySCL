@@ -412,6 +412,9 @@ pub(super) static STRINGS: Strings = Strings {
     perf_bookmarks_sub: "Ставьте таймкоды на полосе прогресса (ПКМ или клавиша B). Хранятся локально в bookmarks.json без фоновой нагрузки; отключение сразу освобождает память.",
 
     mfy_section_title: "Для вас",
+    mfy_more_like_title: "Ещё то, что вам нравится",
+    mfy_recent_title: "Недавно прослушано",
+    mfy_artist_mix_prefix: "Микс исполнителя",
     mfy_daily_title: "Микс дня",
     mfy_daily_sub: "Свежие треки в вашем стиле на сегодня",
     mfy_weekly_title: "Микс недели",

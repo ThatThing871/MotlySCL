@@ -589,13 +589,14 @@ impl MotlyApp {
         let client = self.client.clone();
         let kind = self.discover_kind.clone();
         let genre = self.discover_genre.clone();
+        let lang = self.config.language;
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
         self.rt.spawn(async move {
-            let (tracks_res, pls_res, system_mixes) = tokio::join!(
+            let (tracks_res, pls_res, system_shelves) = tokio::join!(
                 client.fetch_discover_charts(&kind, &genre, 35),
                 client.fetch_discover_playlists(&genre, 12),
-                client.fetch_made_for_you_system_mixes(),
+                client.fetch_discover_system_shelves(lang),
             );
             match tracks_res {
                 Ok(tracks) => {
@@ -604,17 +605,17 @@ impl MotlyApp {
                         gen,
                         tracks,
                         playlists,
-                        system_mixes,
+                        system_shelves,
                     });
                 }
                 Err(error) => {
                     let playlists = pls_res.unwrap_or_default();
-                    if !playlists.is_empty() || !system_mixes.is_empty() {
+                    if !playlists.is_empty() || !system_shelves.is_empty() {
                         let _ = tx.send(AppEvent::DiscoverLoaded {
                             gen,
                             tracks: Vec::new(),
                             playlists,
-                            system_mixes,
+                            system_shelves,
                         });
                     } else {
                         let _ = tx.send(AppEvent::DiscoverFailed { gen, error });

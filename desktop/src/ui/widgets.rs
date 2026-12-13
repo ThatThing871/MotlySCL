@@ -1413,7 +1413,8 @@ pub fn layout_mode_toggle(
     changed
 }
 
-/// Large Web-style square track card (`128×128` buffered viewport cover + bold title + play overlay).
+/// SoundCloud Web-style borderless large square track card (`128×128` buffered viewport cover,
+/// hover play overlay, floating heart toggle, and crisp 2-line title/artist with zero outer box).
 #[allow(clippy::too_many_arguments)]
 pub fn track_grid_card(
     ui: &mut Ui,
@@ -1430,18 +1431,17 @@ pub fn track_grid_card(
 ) -> TrackRowAction {
     let mut act = TrackRowAction::default();
     let s = tr(lang);
-    let pad = 10.0;
-    let art_sz = (width - pad * 2.0).max(96.0);
-    let card_h = pad + art_sz + 58.0;
+    let art_sz = width.max(120.0);
+    let card_h = art_sz + 48.0;
     let (card_r, card_resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
 
-    // Keep buffered viewport artwork hot, skip heavy painting for fully offscreen cards.
-    let art_r = Rect::from_min_size(pos2(card_r.left() + pad, card_r.top() + pad), Vec2::splat(art_sz));
+    // Keep buffered viewport artwork hot (both horizontal & vertical); skip offscreen cards.
+    let art_r = Rect::from_min_size(card_r.min, Vec2::splat(art_sz));
     let cover_url = track
         .artwork_url
         .as_deref()
         .or(track.artist_avatar_url.as_deref());
-    if !ui.is_rect_visible(card_r.expand2(vec2(0.0, ARTWORK_VIEWPORT_BUFFER_Y))) {
+    if !ui.is_rect_visible(card_r.expand2(vec2(width + 16.0, ARTWORK_VIEWPORT_BUFFER_Y))) {
         return act;
     }
 
@@ -1449,30 +1449,30 @@ pub fn track_grid_card(
     let hovered = card_resp.hovered();
     let h = ease_out_cubic(anim_bool(ui.ctx(), id.with("gh"), hovered, 0.14));
 
-    if ui.is_rect_visible(card_r) {
-        let bg = if is_current {
-            with_alpha(accent, 0.16 + 0.06 * h)
-        } else {
-            glass(0.045 + 0.065 * h)
-        };
-        ui.painter().rect_filled(card_r, CornerRadius::same(14), bg);
-        let border = if is_current {
-            with_alpha(accent, 0.45)
-        } else {
-            glass(0.08 + 0.10 * h)
-        };
-        ui.painter().rect_stroke(
-            card_r,
-            CornerRadius::same(14),
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
-    }
-
-    paint_artwork(ui, artwork, cover_url, art_r, 10.0);
+    paint_artwork(ui, artwork, cover_url, art_r, 8.0);
 
     if !ui.is_rect_visible(card_r) {
         return act;
+    }
+
+    if h > 0.02 {
+        ui.painter()
+            .rect_filled(art_r, CornerRadius::same(8), shade(0.16 * h));
+    }
+    if is_current {
+        ui.painter().rect_stroke(
+            art_r,
+            CornerRadius::same(8),
+            Stroke::new(1.5_f32, with_alpha(accent, 0.85)),
+            StrokeKind::Inside,
+        );
+    } else if h > 0.02 {
+        ui.painter().rect_stroke(
+            art_r,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, glass(0.14 * h)),
+            StrokeKind::Inside,
+        );
     }
 
     // Subtle YouTube-style resume bar along bottom edge of cover art
@@ -1553,10 +1553,10 @@ pub fn track_grid_card(
         }
     }
 
-    // Larger bold track title + clickable artist name + duration
-    let text_x = card_r.left() + pad;
-    let text_w = (width - pad * 2.0).max(60.0);
-    let title_y = art_r.bottom() + 9.0;
+    // Crisp Web-style bold track title + clickable artist name directly underneath artwork
+    let text_x = card_r.left();
+    let text_w = width.max(60.0);
+    let title_y = art_r.bottom() + 8.0;
     let title_col = if is_current { accent } else { TEXT_PRIMARY };
     text_elided(
         ui,
@@ -1571,7 +1571,7 @@ pub fn track_grid_card(
     let dur_g = ui
         .painter()
         .layout_no_wrap(dur_str, regular(11.0), TEXT_MUTED);
-    let artist_y = title_y + 21.0;
+    let artist_y = title_y + 19.0;
     let artist_max_w = (text_w - dur_g.size().x - 8.0).max(40.0);
     let artist_r = Rect::from_min_size(pos2(text_x, artist_y), vec2(artist_max_w, 16.0));
     let mut artist_clicked = false;
@@ -1608,7 +1608,7 @@ pub fn track_grid_card(
     }
 
     ui.painter().galley(
-        pos2(card_r.right() - pad - dur_g.size().x, artist_y + 1.0),
+        pos2(card_r.right() - dur_g.size().x, artist_y + 1.0),
         dur_g,
         TEXT_MUTED,
     );
@@ -1640,13 +1640,12 @@ pub fn track_grid_card(
 
 /// Computes responsive grid layout metrics `(cols, card_w, gap, card_h)` matching `track_grid_card`.
 pub fn track_grid_metrics(avail_w: f32) -> (usize, f32, f32, f32) {
-    let gap = 12.0;
+    let gap = 16.0;
     let avail_w = avail_w.max(180.0);
-    let cols = ((avail_w + gap) / (174.0 + gap)).floor().clamp(2.0, 7.0) as usize;
-    let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(132.0);
-    let pad = 10.0;
-    let art_sz = (card_w - pad * 2.0).max(96.0);
-    let card_h = pad + art_sz + 58.0;
+    let cols = ((avail_w + gap) / (172.0 + gap)).floor().clamp(2.0, 7.0) as usize;
+    let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(120.0);
+    let art_sz = card_w.max(120.0);
+    let card_h = art_sz + 48.0;
     (cols, card_w, gap, card_h)
 }
 

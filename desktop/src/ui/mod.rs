@@ -6,6 +6,7 @@ pub mod backdrop;
 mod chrome;
 #[cfg(feature = "demo-capture")]
 pub mod demo;
+pub mod discover_shelf;
 mod display_text;
 mod events;
 pub mod feed_view;
@@ -45,7 +46,7 @@ use crate::api::importer::{
     save_imported_playlists,
 };
 use crate::api::lyrics::{fetch_lyrics_for_track, TrackLyrics};
-use crate::api::made_for_you::MadeForYouMix;
+use crate::api::made_for_you::DiscoverShelf;
 use crate::api::oauth_login::run_browser_oauth_flow;
 use crate::api::{SoundCloudClient, MOTLY_AUTH_API_HOST};
 use crate::artwork::{ArtworkCache, ArtworkPalette, THUMB_SIZE_GRID_PX, THUMB_SIZE_LIST_PX};
@@ -210,7 +211,7 @@ pub struct MotlyApp {
     discover_genre: String,
     discover_tracks: Vec<Track>,
     discover_playlists: Vec<Playlist>,
-    discover_system_mixes: Vec<MadeForYouMix>,
+    discover_system_shelves: Vec<DiscoverShelf>,
     selected_discover_playlist: Option<Playlist>,
     discover_busy: bool,
     discover_gen: u64,
@@ -584,7 +585,7 @@ impl MotlyApp {
             discover_genre: "all-music".to_string(),
             discover_tracks: Vec::new(),
             discover_playlists: Vec::new(),
-            discover_system_mixes: Vec::new(),
+            discover_system_shelves: Vec::new(),
             selected_discover_playlist: None,
             discover_busy: false,
             discover_gen: 0,
@@ -886,8 +887,8 @@ impl MotlyApp {
             self.discover_tracks.shrink_to_fit();
             self.discover_playlists.clear();
             self.discover_playlists.shrink_to_fit();
-            self.discover_system_mixes.clear();
-            self.discover_system_mixes.shrink_to_fit();
+            self.discover_system_shelves.clear();
+            self.discover_system_shelves.shrink_to_fit();
             self.selected_discover_playlist = None;
         }
         // Always release Following Feed buffer on tray/minimize idle (zero background RAM).
@@ -1202,8 +1203,8 @@ impl MotlyApp {
             self.discover_tracks.shrink_to_fit();
             self.discover_playlists.clear();
             self.discover_playlists.shrink_to_fit();
-            self.discover_system_mixes.clear();
-            self.discover_system_mixes.shrink_to_fit();
+            self.discover_system_shelves.clear();
+            self.discover_system_shelves.shrink_to_fit();
             self.selected_discover_playlist = None;
             if self.active_tab == NavTab::Discover {
                 self.active_tab = if self.user.is_some() {
@@ -2081,8 +2082,8 @@ impl NativeApp for MotlyApp {
                     self.discover_tracks.shrink_to_fit();
                     self.discover_playlists.clear();
                     self.discover_playlists.shrink_to_fit();
-                    self.discover_system_mixes.clear();
-                    self.discover_system_mixes.shrink_to_fit();
+                    self.discover_system_shelves.clear();
+                    self.discover_system_shelves.shrink_to_fit();
                     self.selected_discover_playlist = None;
                 }
                 if left_following {
@@ -2183,7 +2184,7 @@ impl NativeApp for MotlyApp {
                 discover_genre: &mut self.discover_genre,
                 discover_tracks: &self.discover_tracks,
                 discover_playlists: &self.discover_playlists,
-                discover_system_mixes: &self.discover_system_mixes,
+                discover_system_shelves: &self.discover_system_shelves,
                 selected_discover_playlist: self.selected_discover_playlist.as_ref(),
                 discover_busy: self.discover_busy,
                 discover_error: self.discover_error.as_deref(),

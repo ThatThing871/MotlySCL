@@ -412,6 +412,9 @@ pub(super) static STRINGS: Strings = Strings {
     perf_bookmarks_sub: "Marca capítulos en la barra de progreso (clic derecho o tecla B). Guardado local en bookmarks.json sin CPU en segundo plano; desactivarlo libera RAM al instante.",
 
     mfy_section_title: "Hecho para ti",
+    mfy_more_like_title: "Más de lo que te gusta",
+    mfy_recent_title: "Escuchado recientemente",
+    mfy_artist_mix_prefix: "Mix de artista",
     mfy_daily_title: "Mix diario",
     mfy_daily_sub: "Pistas frescas para tu estilo hoy",
     mfy_weekly_title: "Mix semanal",

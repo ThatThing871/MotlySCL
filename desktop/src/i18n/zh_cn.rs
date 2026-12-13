@@ -412,6 +412,9 @@ pub(super) static STRINGS: Strings = Strings {
     perf_bookmarks_sub: "在进度条上标记时间点与歌单章节（右键进度条或按 B）。本地保存于 bookmarks.json，零后台 CPU；关闭后立即释放内存。",
 
     mfy_section_title: "为你推荐",
+    mfy_more_like_title: "更多你喜欢的",
+    mfy_recent_title: "最近播放",
+    mfy_artist_mix_prefix: "艺人精选",
     mfy_daily_title: "每日推荐",
     mfy_daily_sub: "今日契合你听歌口味的新鲜曲目",
     mfy_weekly_title: "每周精选",

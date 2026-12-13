@@ -367,7 +367,7 @@ pub enum AppEvent {
         gen: u64,
         tracks: Vec<Track>,
         playlists: Vec<Playlist>,
-        system_mixes: Vec<crate::api::made_for_you::MadeForYouMix>,
+        system_shelves: Vec<crate::api::made_for_you::DiscoverShelf>,
     },
     DiscoverFailed {
         gen: u64,

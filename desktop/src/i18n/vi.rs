@@ -412,6 +412,9 @@ pub(super) static STRINGS: Strings = Strings {
     perf_bookmarks_sub: "Đánh dấu đoạn nhạc / tracklist trên thanh tua (chuột phải lên thanh hoặc nhấn B). Lưu cục bộ trong bookmarks.json, 0% CPU chạy nền; tắt đi sẽ giải phóng RAM ngay lập tức.",
 
     mfy_section_title: "Dành riêng cho bạn",
+    mfy_more_like_title: "Thêm mấy thứ bạn thích nè",
+    mfy_recent_title: "Nghe gần đây",
+    mfy_artist_mix_prefix: "Tuyển tập nghệ sĩ",
     mfy_daily_title: "Gợi ý hằng ngày",
     mfy_daily_sub: "Nhạc mới hợp gu bạn hôm nay",
     mfy_weekly_title: "Tuyển tập hằng tuần",

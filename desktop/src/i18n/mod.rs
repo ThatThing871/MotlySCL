@@ -550,6 +550,9 @@ pub struct Strings {
 
     // Made For You & Track Layout (List / Grid)
     pub mfy_section_title: &'static str,
+    pub mfy_more_like_title: &'static str,
+    pub mfy_recent_title: &'static str,
+    pub mfy_artist_mix_prefix: &'static str,
     pub mfy_daily_title: &'static str,
     pub mfy_daily_sub: &'static str,
     pub mfy_weekly_title: &'static str,
