@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! One-click browser SoundCloud OAuth ("Allow") flow.
 
 use std::sync::atomic::{AtomicBool, Ordering};

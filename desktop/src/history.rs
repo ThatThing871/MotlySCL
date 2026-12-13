@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Persistent ultra-lightweight Recently Played history (strictly capped at 50 tracks).
 
 use std::fs;

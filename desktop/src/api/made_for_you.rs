@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Made For You personalized mixes (Daily, Weekly, For Your Taste, and SoundCloud System Mixes).
 //!
 //! - Hybrid architecture:

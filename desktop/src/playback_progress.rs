@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Zero-leak, SSD-friendly per-track playback progress store (YouTube-style resume).
 //!
 //! - Strictly capped at `MAX_PROGRESS_ENTRIES` (200) compact 24-byte `Copy` records (~4.8 KB RAM).

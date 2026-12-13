@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Third-party playlist importer for Spotify, Apple Music, Deezer, Tidal, Amazon Music,
 //! Resso, and plain-text / CSV track lists.
 //!

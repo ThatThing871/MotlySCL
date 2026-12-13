@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Liquid Glass Artist / Creator Profile view & Search User Card:
 //! displays high-res circular avatar, verified checkmark, location & bio,
 //! follower/track stats, Follow toggle, Open in Browser link, Popular / Tracks /

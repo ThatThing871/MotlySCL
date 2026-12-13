@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Unified lazy Wi-Fi speaker session manager (Google Cast + DLNA/UPnP).
 //!
 //! Zero background activity and zero heap sockets/buffers when disconnected:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Pure-Rust async Google Cast (CastV2) TLS client over port 8009.
 //!
 //! Uses `rustls 0.23` (`ring` crypto provider) with explicit LAN-only self-signed

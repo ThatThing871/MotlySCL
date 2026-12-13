@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! True Liquid Glass (`soundcloud_mod`) UI primitives & micro-animations:
 //! rounded specular glass panels with corner artwork refraction, frosted cards,
 //! spring-responsive buttons/toggles, pills, equalizer bars, and rounded track rows.

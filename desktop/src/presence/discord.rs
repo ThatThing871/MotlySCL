@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

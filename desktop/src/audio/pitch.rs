@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Pure-Rust lock-free WSOLA time-stretcher + Cubic Hermite pitch resampler
 //! so playback **Speed** (`0.5×..=2.0×`) and **Pitch** (`-12..=+12 st`) are
 //! adjusted independently without relying on `rodio::Player::set_speed`.

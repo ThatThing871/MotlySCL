@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Native Windows borderless DWM animation & aero-snap window framing.
 //!
 //! Preserves standard overlapped window styles (`WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX |

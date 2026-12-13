@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Zero-spin native OpenGL + winit runner replacing `eframe`.
 //!
 //! Why this exists:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Multilingual application localization (`English` default plus `Tiếng Việt`,
 //! `Deutsch`, `Русский`, `Español`, and `简体中文`).
 //!

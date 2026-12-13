@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! `ytm-rs`-style frameless integrated titlebar: draggable top bar, double-click
 //! maximize/restore, 8-way edge resizing, and sleek top-right window controls.
 

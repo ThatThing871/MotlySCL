@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 use super::{platform_label, tray_word, Strings};
 
 pub(super) static STRINGS: Strings = Strings {

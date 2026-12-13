@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Lightweight zero-dependency SoundCloud upload timestamp parser and bilingual relative age formatter.
 
 use std::time::{SystemTime, UNIX_EPOCH};

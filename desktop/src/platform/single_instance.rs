@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Single-instance process guard & activation IPC for Linux, macOS, and Windows.
 //!
 //! Prevents launching duplicate MotlySCL windows or duplicate system tray / menu-bar icons:

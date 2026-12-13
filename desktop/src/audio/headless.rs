@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Zero-CPU background playback controller for when the window is hidden to System Tray.
 //!
 //! On Windows, `eframe 0.33` / `winit` must not receive `request_repaint()` while the HWND

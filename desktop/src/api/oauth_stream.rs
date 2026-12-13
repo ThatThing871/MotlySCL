@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Authenticated OAuth gateway streaming helper (`motlysuana.org` or user-selected backup).
 //!
 //! Resolves direct SoundCloud CDN streams via `x-session-id` without forwarding credentials

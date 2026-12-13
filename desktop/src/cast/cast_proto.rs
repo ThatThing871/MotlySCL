@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Minimal pure-Rust protobuf wire encoder/decoder for CastV2 `CastMessage` frames.
 //!
 //! Avoids pulling `prost`/`protoc` into the build while enforcing a hard 256 KiB

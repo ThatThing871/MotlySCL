@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Offline demo state injector compiled ONLY with `--features demo-capture` so we can
 //! capture crisp OpenGL framebuffer screenshots of MotlySCL across every view, theme,
 //! and visual showcase state (including Now Playing and Wrapped).

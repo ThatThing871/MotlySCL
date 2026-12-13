@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Account & Sign-In UI card extracted for modularity:
 //! - Tab 1: 1-Click Browser OAuth (All Browsers via `motlysuana.org` or self-hosted `motly-auth-api`)
 //! - Tab 2: Manual Token (F12 DevTools `oauth_token` / Cookie / cURL / JSON Smart Paste)

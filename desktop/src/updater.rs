@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! One-shot, zero-background-polling GitHub Release update checker and SHA-256 verifier.
 //!
 //! Policy:

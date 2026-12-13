@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! On-demand pure-Rust mDNS / DNS-SD scanner for `_googlecast._tcp.local`.
 //!
 //! Opens UDP sockets strictly for the duration of an explicit scan (up to 3.5s)

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! On-demand SSDP discovery and UPnP AVTransport / RenderingControl SOAP client.
 //!
 //! Strictly validates RFC1918 LAN IPv4 addresses, disables HTTP redirects, enforces

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Immersive `ytm-rs`-style full-stage Now Playing overlay:
 //! hides the search bar, sits directly over the full-strength Kawarp blurred cover
 //! backdrop with large shadowed album art + metadata on the left and a sleek

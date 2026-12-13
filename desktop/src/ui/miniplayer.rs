@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Compact floating always-on-top Miniplayer (`Ctrl+M`, top bar, or player bar toggle)
 //! with both a compact card view and an ultra-slim Winamp-style Windowshade strip.
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Search, profile, library, discover, lyrics, radio, and playlist-import actions for [`MotlyApp`].
 
 use super::*;

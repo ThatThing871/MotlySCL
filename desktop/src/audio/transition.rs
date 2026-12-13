@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Lightweight, zero-PCM-retention AutoMix & equal-power crossfade DSP.
 //!
 //! Analyzes only bounded head/tail 10 ms RMS energy envelopes (~12 KB temporary buffer,

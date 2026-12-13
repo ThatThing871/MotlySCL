@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Synced & plain lyrics fetcher powered by the open, zero-key LRCLib API (`https://lrclib.net`).
 
 use reqwest::header::USER_AGENT;

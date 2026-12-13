@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Lightweight, local per-track timestamp bookmarks (chapters / DJ set markers).
 //!
 //! - Stored separately from `config.json` in `<cfg_dir>/bookmarks.json` with `0o600` atomic writes.

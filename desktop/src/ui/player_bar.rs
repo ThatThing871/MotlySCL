@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Floating Pill Liquid Glass Player Dock (`CornerRadius::same(22)`):
 //! - Inset rounded pill progress seekbar near the top edge with buffering shimmer,
 //!   hover knob growth, and frosted glass floating timestamp preview.

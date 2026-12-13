@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Floating rounded Liquid Glass sidebar (`CornerRadius::same(20)`) with animated
 //! icon-rail collapse, smooth sliding active-tab glass pill, Lucide icons, and playlists.
 

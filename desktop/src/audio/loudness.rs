@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Zero-allocation real-time Smart Volume Normalization (gentle AGC + soft limiter).
 //!
 //! Keeps tracks on SoundCloud at consistent perceived loudness (-14 dBFS RMS target)

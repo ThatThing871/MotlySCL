@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Ultra-low-RAM LAN HTTP/1.1 Range relay server for Google Cast and DLNA speakers.
 //!
 //! Binds on `0.0.0.0:0` ONLY while a speaker session is active, authenticates requests

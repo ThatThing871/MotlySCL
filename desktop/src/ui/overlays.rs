@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Zero-allocation immediate-mode floating Liquid Glass overlays:
 //! - Quick Audio Popover (AutoMix, Volume Normalization, Quick EQ, Speed, Sleep Timer, A-B Loop)
 //! - Slide-Out Queue & Recently Played Drawer

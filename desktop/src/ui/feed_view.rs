@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Dedicated Following Feed UI view (Uploads + Reposts).
 //! - Uses `ScrollArea::vertical().show_rows(...)` so layout & paint cost stay strictly O(visible rows).
 //! - Pure in-memory filter (`All` vs `UploadsOnly`) with zero extra network calls.

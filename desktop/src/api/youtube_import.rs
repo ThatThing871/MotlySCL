@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Public YouTube & YouTube Music playlist metadata extraction.
 //!
 //! Fetches track titles and artist/channel metadata strictly from public playlist

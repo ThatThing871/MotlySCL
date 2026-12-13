@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Local-only Motly Wrapped / Listening Receipt generator and PNG card exporter.
 //!
 //! Privacy & RAM guardrails:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Queue management, playback navigation, miniplayer toggle, and like-state actions for [`MotlyApp`].
 
 use super::*;

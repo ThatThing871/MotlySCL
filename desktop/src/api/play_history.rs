@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! SoundCloud Play History sync & lightweight cached-track play reporting.
 //!
 //! - **Pull (`GET api-v2.soundcloud.com/me/play-history/tracks`):**

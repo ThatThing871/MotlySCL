@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Read-only OS memory-mapped system font loader.
 //!
 //! Reading 13–45 MB CJK `.ttc`/`.ttf` system fonts via `std::fs::read` copies the

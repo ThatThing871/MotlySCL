@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Modular Performance & Feature Toggles Settings tab:
 //! - Preserves ALL 16 features enabled by default (`Full Experience`).
 //! - Gives low-RAM / battery-conscious users a 1-click **Ultra-Lite Mode** or 16 granular

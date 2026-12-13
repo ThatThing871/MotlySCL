@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 use std::borrow::Cow;
 
 use egui::{cache::FramePublisher, Color32, Context, FontId, Id, Response, RichText, Ui};

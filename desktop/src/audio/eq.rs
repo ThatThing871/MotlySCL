@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! 10-band pure-Rust RBJ biquad graphic equalizer wrapping any `rodio::Source`.
 //!
 //! Uses lock-free atomics (`EqParams`) so adjusting sliders in the UI takes effect

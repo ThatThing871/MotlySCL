@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Wi-Fi speaker discovery and playback (Google Cast + DLNA/UPnP).
 //!
 //! Designed for strict zero-RAM idle footprint: no sockets, tasks, or buffers are

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Window backdrop painting and transient foreground toast rendering for [`MotlyApp`].
 
 use super::*;

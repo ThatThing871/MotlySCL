@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Pure-Rust Lucide SVG path rasterizer (4× supersampled AA textures cached per pixel size,
 //! modeled on `ytm-rs`'s `vector.rs`) plus crisp parametric Heart & transport glyphs.
 

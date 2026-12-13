@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Per-user encryption helpers for sensitive credentials persisted in `config.json`.
 //!
 //! Credentials never touch `config.json` in plaintext. Each platform stores the

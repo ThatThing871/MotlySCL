@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! SoundCloud artist / user search, public profile metadata, uploads, playlists, likes, and follow actions.
 
 use reqwest::Method;

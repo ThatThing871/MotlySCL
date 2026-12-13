@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Following Feed fetcher & parser supporting both:
 //! - OAuth 2.1 Gateway (`motlysuana.org` -> `api.soundcloud.com/me/feed/tracks` with fallback to `/me/followings/tracks`)
 //! - Direct SoundCloud mode (`api-v2.soundcloud.com/stream`)

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Seamless `ytm-rs`-style main content stage:
 //! - Frameless integrated top bar (centered/left search pill + single compact Account avatar
 //!   button, respecting the top-right custom window controls).

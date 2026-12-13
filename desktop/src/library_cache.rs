@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Lightweight local library cache (`library_cache.json`) for signed-in accounts.
 //!
 //! Persists a bounded snapshot of liked tracks and SoundCloud playlists so reopening

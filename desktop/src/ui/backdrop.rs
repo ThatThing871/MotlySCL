@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Pure-CPU zero-GLSL living cover-color backdrop faithful to `LazerProOk1/soundcloud_mod`.
 //!
 //! Renders 3 slowly drifting radial color fields extracted from the active track's cover art

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Pure-Rust HLS AES-128 CBC segment decryption, master M3U8 variant selection,
 //! and 188-byte MPEG-TS PES audio payload unwrapping.
 
