@@ -372,6 +372,11 @@ pub struct AppConfig {
     pub oauth_token: Option<String>,
     #[serde(default)]
     pub oauth_session_id: Option<String>,
+    /// Optional secondary SoundCloud Web `oauth_token` paired with an OAuth 1-click
+    /// primary session ("Web Discover Boost") strictly for read-only personalized
+    /// Discover shelves and cross-device Web play-history pull.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_discover_token: Option<String>,
     #[serde(default)]
     pub oauth_api_host: Option<String>,
     /// Optional user-configured self-hosted `motly-auth-api` HTTPS origin
@@ -566,6 +571,7 @@ impl Default for AppConfig {
         Self {
             oauth_token: None,
             oauth_session_id: None,
+            web_discover_token: None,
             oauth_api_host: None,
             custom_oauth_api_host: None,
             client_id: None,
@@ -968,7 +974,7 @@ fn scrub_plaintext_credentials(path: &Path) {
         return;
     };
     let mut touched = false;
-    for field in ["oauth_token", "oauth_session_id"] {
+    for field in ["oauth_token", "oauth_session_id", "web_discover_token"] {
         if let Some(slot) = object.get_mut(field) {
             if !slot.is_null() {
                 *slot = serde_json::Value::Null;
@@ -1122,6 +1128,12 @@ impl AppConfig {
             &mut needs_secret_migration,
             cfg_dir,
         );
+        cfg.web_discover_token = unprotect_optional_secret(
+            cfg.web_discover_token.take(),
+            normalize_oauth_token,
+            &mut needs_secret_migration,
+            cfg_dir,
+        );
         cfg.custom_oauth_api_host = cfg
             .custom_oauth_api_host
             .as_deref()
@@ -1192,6 +1204,7 @@ impl AppConfig {
                 let mut sanitized = cfg.clone();
                 sanitized.oauth_token = None;
                 sanitized.oauth_session_id = None;
+                sanitized.web_discover_token = None;
                 let _ = sanitized.save_to_inner(path, false);
             }
             let _ = fs::remove_file(path.with_extension("json.bak"));
@@ -1231,6 +1244,13 @@ impl AppConfig {
         if let Some(warning) =
             protect_optional_secret("oauth_session_id", &mut persisted.oauth_session_id, cfg_dir)?
         {
+            warnings.push(warning);
+        }
+        if let Some(warning) = protect_optional_secret(
+            "web_discover_token",
+            &mut persisted.web_discover_token,
+            cfg_dir,
+        )? {
             warnings.push(warning);
         }
 
@@ -2078,6 +2098,51 @@ mod tests {
             fs::metadata(&copy_dst).unwrap().permissions().mode() & 0o777,
             0o600
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_discover_token_persists_separately_and_never_plaintext_on_disk() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "motly_web_boost_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let synthetic_tok = ["2-295100-", "111222333-", "WebBoostSecretTok99"].concat();
+
+        let cfg = AppConfig {
+            oauth_session_id: Some("sess-primary-123".to_string()),
+            web_discover_token: Some(synthetic_tok.clone()),
+            ..Default::default()
+        };
+        let _ = cfg.save_to(&cfg_path).unwrap();
+
+        let on_disk = fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            !on_disk.contains(&synthetic_tok),
+            "web_discover_token must never appear in plaintext inside config.json"
+        );
+        assert!(
+            !on_disk.contains("sess-primary-123"),
+            "oauth_session_id must never appear in plaintext inside config.json"
+        );
+
+        let loaded = AppConfig::load_from(&cfg_path);
+        assert_eq!(loaded.oauth_token, None);
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            assert_eq!(
+                loaded.oauth_session_id.as_deref(),
+                Some("sess-primary-123")
+            );
+            assert_eq!(
+                loaded.web_discover_token.as_deref(),
+                Some(synthetic_tok.as_str())
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

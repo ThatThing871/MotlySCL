@@ -159,6 +159,10 @@ pub struct MotlyApp {
     auth_session_gen: u64,
     profile_load_gen: u64,
     has_session_auth: bool,
+    web_boost_input: String,
+    web_boost_busy: bool,
+    web_boost_gen: u64,
+    web_boost_error: Option<String>,
     discord_id_input: String,
     loaded_script_fonts: u8,
 
@@ -376,9 +380,11 @@ impl MotlyApp {
         if let Some(ref sid) = config.oauth_session_id {
             let host = config.oauth_api_host.clone();
             let sid_owned = sid.clone();
+            let web_boost = config.web_discover_token.clone();
             rt.block_on(async {
                 client.set_oauth_api_host(host).await;
                 client.set_oauth_session_id(Some(sid_owned)).await;
+                client.set_web_discover_token(web_boost).await;
             });
         }
         let (init_speed, init_pitch) = if config.enable_speed_pitch {
@@ -554,6 +560,10 @@ impl MotlyApp {
             auth_session_gen: 0,
             profile_load_gen: 0,
             has_session_auth,
+            web_boost_input: String::new(),
+            web_boost_busy: false,
+            web_boost_gen: 0,
+            web_boost_error: None,
             discord_id_input: initial_discord_id,
             loaded_script_fonts: 0,
             output_devices,
@@ -2180,6 +2190,9 @@ impl NativeApp for MotlyApp {
                 oauth_waiting_url: self.oauth_waiting_url.as_deref(),
                 oauth_waiting_host: self.oauth_waiting_host.as_deref(),
                 has_session_auth: self.has_session_auth,
+                web_boost_input: &mut self.web_boost_input,
+                web_boost_busy: self.web_boost_busy,
+                web_boost_error: self.web_boost_error.as_deref(),
                 discord_id_input: &mut self.discord_id_input,
                 output_devices: &self.output_devices,
                 cache_bytes: self.cache_bytes,
@@ -2673,6 +2686,12 @@ impl NativeApp for MotlyApp {
         if let Some(tok) = st.sign_in_token {
             self.sign_in_with_token(&tok);
         }
+        if let Some(tok) = st.connect_web_discover_token {
+            self.connect_web_discover_token(&tok);
+        }
+        if st.disconnect_web_discover_token {
+            self.disconnect_web_discover_token(ctx, false);
+        }
         if st.logout {
             self.logout(ctx);
         }
@@ -3146,7 +3165,9 @@ impl MotlyApp {
                 && !self.profile_view_open
                 && self.active_tab == NavTab::Settings
                 && ((self.settings_tab == SettingsTab::Account
-                    && (self.auth_busy || self.oauth_waiting_url.is_some()))
+                    && (self.auth_busy
+                        || self.web_boost_busy
+                        || self.oauth_waiting_url.is_some()))
                     || (self.settings_tab == SettingsTab::About && self.update_check_busy)))
             || (self.config.enable_wifi_cast && self.cast_popover_open && self.cast_scan_busy)
     }

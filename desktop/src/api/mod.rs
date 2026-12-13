@@ -44,14 +44,23 @@ pub fn resolve_session_host(pinned_host: Option<&str>) -> String {
         .unwrap_or_else(|| MOTLY_AUTH_API_HOST.to_string())
 }
 
+#[derive(Debug)]
+pub(crate) enum WebDiscoverRequestError {
+    Unauthorized,
+    Other(String),
+}
+
 /// Direct SoundCloud API v2 client supporting both `oauth_token` (direct api-v2 non-DRM HQ)
-/// and one-click `oauth_session_id` (OAuth Allow flow via `motlysuana.org` or self-hosted gateway).
+/// and one-click `oauth_session_id` (OAuth Allow flow via `motlysuana.org` or self-hosted gateway),
+/// plus an optional secondary `web_discover_token` strictly scoped to read-only Discover/history
+/// endpoints when paired with an OAuth 1-click primary session.
 #[derive(Clone)]
 pub struct SoundCloudClient {
     pub(crate) http: Client,
     pub(crate) no_redirect_http: Arc<OnceLock<Client>>,
     pub(crate) oauth_token: Arc<RwLock<Option<String>>>,
     pub(crate) oauth_session_id: Arc<RwLock<Option<String>>>,
+    pub(crate) web_discover_token: Arc<RwLock<Option<String>>>,
     pub(crate) gateway_base_url: Arc<RwLock<Option<String>>>,
     pub(crate) client_id: Arc<RwLock<Option<String>>>,
     pub(crate) user_id: Arc<RwLock<Option<u64>>>,
@@ -89,6 +98,7 @@ impl SoundCloudClient {
             no_redirect_http: Arc::new(OnceLock::new()),
             oauth_token: Arc::new(RwLock::new(clean_token)),
             oauth_session_id: Arc::new(RwLock::new(None)),
+            web_discover_token: Arc::new(RwLock::new(None)),
             gateway_base_url: Arc::new(RwLock::new(None)),
             client_id: Arc::new(RwLock::new(clean_cid)),
             user_id: Arc::new(RwLock::new(None)),
@@ -159,6 +169,19 @@ impl SoundCloudClient {
     pub async fn set_oauth_api_host(&self, host: Option<String>) {
         let clean = host.as_deref().and_then(normalize_oauth_api_host);
         *self.gateway_base_url.write().await = clean;
+    }
+
+    pub async fn set_web_discover_token(&self, token: Option<String>) {
+        let clean = token.as_deref().and_then(normalize_oauth_token);
+        *self.web_discover_token.write().await = clean;
+    }
+
+    pub async fn has_web_discover_token(&self) -> bool {
+        self.web_discover_token.read().await.is_some()
+    }
+
+    pub(crate) async fn web_discover_token_value(&self) -> Option<String> {
+        self.web_discover_token.read().await.clone()
     }
 
     pub(crate) async fn active_gateway_url(&self) -> String {
@@ -288,18 +311,94 @@ impl SoundCloudClient {
         }
     }
 
+    /// Sends a read-only GET to a strictly path-allowlisted `api-v2.soundcloud.com`
+    /// Discover/history/me endpoint authenticated with the secondary `web_discover_token`
+    /// (or an unpersisted `token_override` during pre-save account-ID verification).
+    ///
+    /// Never attaches `web_discover_token` to public search/charts/stream/hydration routes,
+    /// and classifies definitive HTTP 401 separately so an expired secondary token degrades
+    /// Discover Boost gracefully without ever logging out the primary OAuth 1-click session.
+    pub(crate) async fn api_request_web_discover_json<T: DeserializeOwned>(
+        &self,
+        url_without_cid: &str,
+        token_override: Option<&str>,
+    ) -> Result<T, WebDiscoverRequestError> {
+        if !is_allowed_web_discover_url(url_without_cid) {
+            return Err(WebDiscoverRequestError::Other(
+                "Refusing disallowed Web Discover API URL".to_string(),
+            ));
+        }
+        let token = match token_override {
+            Some(raw) => raw.to_string(),
+            None => self
+                .web_discover_token_value()
+                .await
+                .ok_or(WebDiscoverRequestError::Unauthorized)?,
+        };
+        let cid = self
+            .get_or_fetch_client_id()
+            .await
+            .map_err(WebDiscoverRequestError::Other)?;
+        match self
+            .send_json_with_explicit_auth::<T>(Method::GET, url_without_cid, &cid, Some(&token))
+            .await
+        {
+            Ok(val) => Ok(val),
+            Err((Some(StatusCode::UNAUTHORIZED), first_err)) => {
+                // Retry once ONLY if scraping yields a different public client_id; otherwise
+                // the secondary web_discover_token itself is expired/revoked.
+                let new_cid = match self.coalesced_refresh_client_id(Some(&cid)).await {
+                    Ok(id) if id != cid => id,
+                    _ => return Err(WebDiscoverRequestError::Unauthorized),
+                };
+                match self
+                    .send_json_with_explicit_auth::<T>(
+                        Method::GET,
+                        url_without_cid,
+                        &new_cid,
+                        Some(&token),
+                    )
+                    .await
+                {
+                    Ok(val) => Ok(val),
+                    Err((Some(StatusCode::UNAUTHORIZED), _)) => {
+                        Err(WebDiscoverRequestError::Unauthorized)
+                    }
+                    Err((_, err)) => Err(WebDiscoverRequestError::Other(if err.is_empty() {
+                        first_err
+                    } else {
+                        err
+                    })),
+                }
+            }
+            Err((_, err)) => Err(WebDiscoverRequestError::Other(err)),
+        }
+    }
+
     async fn send_json_with_cid<T: DeserializeOwned>(
         &self,
         method: Method,
         url: &str,
         cid: &str,
     ) -> Result<T, (Option<StatusCode>, String)> {
+        let tok = self.oauth_token.read().await.clone();
+        self.send_json_with_explicit_auth(method, url, cid, tok.as_deref())
+            .await
+    }
+
+    async fn send_json_with_explicit_auth<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &str,
+        cid: &str,
+        oauth_tok: Option<&str>,
+    ) -> Result<T, (Option<StatusCode>, String)> {
         let full_url = append_client_id(url, cid);
         let tail = strip_https_prefix(&full_url).map_err(|e| (None, e))?;
         let https_url = format!("https://{tail}");
         let mut req = self.sc_api_request(method, &https_url);
         if is_trusted_soundcloud_auth_url(&https_url) {
-            if let Some(tok) = self.oauth_token.read().await.as_deref() {
+            if let Some(tok) = oauth_tok {
                 req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
             }
         }
@@ -507,6 +606,47 @@ pub(crate) fn is_trusted_soundcloud_auth_url(url: &str) -> bool {
         || host.ends_with(".soundcloud.cloud")
 }
 
+/// Strictly verifies HTTPS + exact `api-v2.soundcloud.com` host + allowlisted read-only
+/// path before ever attaching the secondary `web_discover_token` credential.
+pub(crate) fn is_allowed_web_discover_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return false;
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    if !host_raw
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case("api-v2.soundcloud.com")
+    {
+        return false;
+    }
+    let path = parsed.path();
+    path == "/me"
+        || path == "/mixed-selections"
+        || path == "/me/play-history/tracks"
+        || path
+            .strip_prefix("/system-playlists/")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
 pub(crate) fn append_client_id(url: &str, client_id: &str) -> String {
     if url.contains("client_id=") {
         return url.to_string();
@@ -614,6 +754,55 @@ mod tests {
             .block_on(client.api_send_empty(Method::PUT, "http://api-v2.soundcloud.com/me"))
             .unwrap_err();
         assert_eq!(empty_err, "Refusing untrusted SoundCloud API URL");
+    }
+
+    #[test]
+    fn web_discover_url_allowlist_scopes_host_and_paths_strictly() {
+        assert!(is_allowed_web_discover_url("https://api-v2.soundcloud.com/me"));
+        assert!(is_allowed_web_discover_url(
+            "https://api-v2.soundcloud.com/mixed-selections?limit=12&app_locale=vi"
+        ));
+        assert!(is_allowed_web_discover_url(
+            "https://api-v2.soundcloud.com/me/play-history/tracks?limit=50&linked_partitioning=1"
+        ));
+        assert!(is_allowed_web_discover_url(
+            "https://api-v2.soundcloud.com/system-playlists/soundcloud%3Asystem-playlists%3Apersonalized-tracks%3A%3Auser%3A123"
+        ));
+
+        // Reject public/write endpoints, wrong hosts, ports, userinfo, and traversal.
+        assert!(!is_allowed_web_discover_url(
+            "https://api-v2.soundcloud.com/tracks?ids=1,2"
+        ));
+        assert!(!is_allowed_web_discover_url(
+            "https://api-v2.soundcloud.com/users/1/track_likes/2"
+        ));
+        assert!(!is_allowed_web_discover_url(
+            "https://api-v2.soundcloud.com/search/tracks?q=lofi"
+        ));
+        assert!(!is_allowed_web_discover_url(
+            "https://api-v2.soundcloud.com/system-playlists/"
+        ));
+        assert!(!is_allowed_web_discover_url(
+            "https://api-v2.soundcloud.com/system-playlists/a/b"
+        ));
+        assert!(!is_allowed_web_discover_url(
+            "https://api-v2.soundcloud.com/system-playlists/../me"
+        ));
+        assert!(!is_allowed_web_discover_url(
+            "https://api-v2.soundcloud.com/system-playlists/%2e%2e%2fme"
+        ));
+        assert!(!is_allowed_web_discover_url(
+            "https://api.soundcloud.com/me"
+        ));
+        assert!(!is_allowed_web_discover_url(
+            "https://evil.soundcloud.com/mixed-selections"
+        ));
+        assert!(!is_allowed_web_discover_url(
+            "https://api-v2.soundcloud.com:8443/me"
+        ));
+        assert!(!is_allowed_web_discover_url(
+            "http://api-v2.soundcloud.com/me"
+        ));
     }
 
     #[test]

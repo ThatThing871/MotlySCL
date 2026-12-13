@@ -113,12 +113,18 @@ impl MotlyApp {
                 } => {
                     if flow_gen == self.oauth_flow_gen {
                         self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
+                        self.web_boost_gen = self.web_boost_gen.wrapping_add(1);
                         self.auth_busy = false;
+                        self.web_boost_busy = false;
+                        self.web_boost_error = None;
+                        self.web_boost_input.clear();
                         self.oauth_waiting_url = None;
                         self.oauth_waiting_host = None;
                         self.auth_error = None;
                         self.has_session_auth = true;
                         self.config.oauth_token = None;
+                        self.config.web_discover_token = None;
+                        crate::platform::secrets::delete_secret("web_discover_token");
                         self.config.oauth_session_id = Some(session_id.clone());
                         self.config.oauth_api_host = Some(api_host.clone());
                         self.save_config();
@@ -126,6 +132,7 @@ impl MotlyApp {
                         let host_owned = api_host.clone();
                         self.rt.block_on(async {
                             client.set_oauth_token(None).await;
+                            client.set_web_discover_token(None).await;
                             client.set_oauth_api_host(Some(host_owned)).await;
                             client.set_oauth_session_id(Some(session_id)).await;
                         });
@@ -136,6 +143,56 @@ impl MotlyApp {
                         );
                         self.complete_account_sign_in(ctx, user, welcome);
                     }
+                }
+                AppEvent::WebDiscoverTokenVerified {
+                    auth_gen,
+                    boost_gen,
+                    token,
+                } => {
+                    if auth_gen != self.auth_session_gen
+                        || boost_gen != self.web_boost_gen
+                        || !self.has_session_auth
+                    {
+                        continue;
+                    }
+                    self.web_boost_busy = false;
+                    self.web_boost_error = None;
+                    self.web_boost_input.clear();
+                    self.web_boost_input.shrink_to_fit();
+                    self.config.web_discover_token = Some(token.clone());
+                    self.save_config();
+                    let client = self.client.clone();
+                    self.rt.block_on(async {
+                        client.set_web_discover_token(Some(token)).await;
+                    });
+                    self.trigger_play_history_sync();
+                    self.clear_discover_state();
+                    if self.config.enable_discover {
+                        self.trigger_discover();
+                    }
+                    let msg = tr(self.config.language).web_boost_connected_toast;
+                    self.show_toast(ctx, ToastKind::Success, msg);
+                }
+                AppEvent::WebDiscoverTokenFailed {
+                    auth_gen,
+                    boost_gen,
+                    error,
+                } => {
+                    if auth_gen != self.auth_session_gen || boost_gen != self.web_boost_gen {
+                        continue;
+                    }
+                    self.web_boost_busy = false;
+                    self.web_boost_error = Some(error.clone());
+                    self.show_toast(ctx, ToastKind::Error, error);
+                }
+                AppEvent::WebDiscoverTokenExpired {
+                    auth_gen,
+                    boost_gen,
+                } => {
+                    if auth_gen != self.auth_session_gen || boost_gen != self.web_boost_gen {
+                        continue;
+                    }
+                    self.disconnect_web_discover_token(ctx, true);
                 }
                 AppEvent::SearchResults {
                     gen,

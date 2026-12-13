@@ -31,6 +31,9 @@ pub struct LoginViewProps<'a> {
     pub oauth_waiting_url: Option<&'a str>,
     pub oauth_waiting_host: Option<&'a str>,
     pub has_session_auth: bool,
+    pub web_boost_input: &'a mut String,
+    pub web_boost_busy: bool,
+    pub web_boost_error: Option<&'a str>,
     pub accent: Color32,
     pub time: f64,
 }
@@ -38,7 +41,7 @@ pub struct LoginViewProps<'a> {
 pub fn render_account_login_card(
     ui: &mut Ui,
     action: &mut SettingsAction,
-    props: LoginViewProps<'_>,
+    mut props: LoginViewProps<'_>,
 ) {
     let s = tr(props.lang);
 
@@ -57,7 +60,7 @@ pub fn render_account_login_card(
         ui.add_space(12.0);
 
         if let Some(u) = props.user {
-            render_signed_in_profile(ui, action, &props, u);
+            render_signed_in_profile(ui, action, &mut props, u);
         } else {
             render_signed_out_browser_tabs(ui, action, props);
         }
@@ -68,7 +71,7 @@ pub fn render_account_login_card(
 fn render_signed_in_profile(
     ui: &mut Ui,
     action: &mut SettingsAction,
-    props: &LoginViewProps<'_>,
+    props: &mut LoginViewProps<'_>,
     u: &User,
 ) {
     let s = tr(props.lang);
@@ -106,7 +109,8 @@ fn render_signed_in_profile(
             } else {
                 s.standard_account
             });
-            let mode_tag = if props.config.oauth_token.is_some() {
+            let has_web_boost = props.has_session_auth && props.config.web_discover_token.is_some();
+            let base_mode_tag = if props.config.oauth_token.is_some() {
                 s.mode_direct_api
             } else if props.has_session_auth {
                 if props.config.oauth_api_host.as_deref().is_none()
@@ -119,10 +123,15 @@ fn render_signed_in_profile(
             } else {
                 s.mode_signed_in
             };
+            let mode_line = if has_web_boost {
+                format!("{plan}  ·  {base_mode_tag}  +  {}", s.web_boost_title)
+            } else {
+                format!("{plan}  ·  {base_mode_tag}")
+            };
             ui.label(
-                egui::RichText::new(format!("{plan}  ·  {mode_tag}"))
+                egui::RichText::new(mode_line)
                     .font(regular(12.5))
-                    .color(if u.is_go_plus {
+                    .color(if u.is_go_plus || has_web_boost {
                         GREEN_GO
                     } else {
                         TEXT_SECONDARY
@@ -141,6 +150,92 @@ fn render_signed_in_profile(
         }
         if pill_button(ui, s.sign_out_btn, false, props.accent).clicked() {
             action.logout = true;
+        }
+    });
+
+    if props.has_session_auth {
+        ui.add_space(12.0);
+        render_web_discover_boost_section(ui, action, props);
+    }
+}
+
+fn render_web_discover_boost_section(
+    ui: &mut Ui,
+    action: &mut SettingsAction,
+    props: &mut LoginViewProps<'_>,
+) {
+    let s = tr(props.lang);
+    let connected = props.config.web_discover_token.is_some();
+    liquid_glass_card_frame(ui, 12, 0.08, None, 12, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            ui.label(
+                egui::RichText::new(s.web_boost_title)
+                    .font(semibold(13.5))
+                    .color(TEXT_PRIMARY),
+            );
+            if connected {
+                ui.label(
+                    egui::RichText::new(format!("● {}", s.web_boost_active_badge))
+                        .font(semibold(12.0))
+                        .color(GREEN_GO),
+                );
+            }
+        });
+        ui.add_space(3.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(s.web_boost_sub)
+                    .font(regular(12.0))
+                    .color(TEXT_SECONDARY),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+        if connected {
+            if pill_button(ui, s.web_boost_disconnect_btn, false, props.accent).clicked() {
+                action.disconnect_web_discover_token = true;
+            }
+        } else {
+            let submit_lbl = if props.web_boost_busy {
+                s.verifying_btn
+            } else {
+                s.web_boost_connect_btn
+            };
+            if render_token_input_row(
+                ui,
+                "motly_web_boost_input",
+                props.web_boost_input,
+                props.show_token,
+                props.web_boost_busy,
+                submit_lbl,
+                s,
+                props.accent,
+            ) {
+                action.connect_web_discover_token = Some(props.web_boost_input.clone());
+            }
+            if props.web_boost_busy {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let (sr, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    paint_spinner(ui.painter(), sr.center(), 6.0, props.time, props.accent);
+                    ui.label(
+                        egui::RichText::new(s.verifying_btn)
+                            .font(regular(12.0))
+                            .color(TEXT_SECONDARY),
+                    );
+                });
+            } else if let Some(err) = props.web_boost_error {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(err)
+                            .font(regular(12.0))
+                            .color(ERROR_RED),
+                    )
+                    .wrap(),
+                );
+            }
         }
     });
 }
@@ -335,13 +430,44 @@ fn render_manual_tab(ui: &mut Ui, action: &mut SettingsAction, props: &mut Login
     }
 
     ui.add_space(8.0);
+    let submit_lbl = if props.auth_busy {
+        s.verifying_btn
+    } else {
+        s.signin_btn
+    };
+    if render_token_input_row(
+        ui,
+        "motly_oauth_input",
+        props.token_input,
+        props.show_token,
+        props.auth_busy,
+        submit_lbl,
+        s,
+        props.accent,
+    ) {
+        action.sign_in_token = Some(props.token_input.clone());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_token_input_row(
+    ui: &mut Ui,
+    id_key: &str,
+    input: &mut String,
+    show_token: &mut bool,
+    busy: bool,
+    submit_label: &str,
+    s: &crate::i18n::Strings,
+    accent: Color32,
+) -> bool {
+    let mut submitted = false;
     ui.horizontal(|ui| {
-        let has_text = !props.token_input.is_empty();
+        let has_text = !input.is_empty();
         let reserve = if has_text { 228.0 } else { 164.0 };
         let box_w = (ui.available_width() - reserve).max(160.0);
         let (tr_rect, tclick) = ui.allocate_exact_size(vec2(box_w, 34.0), Sense::click());
         let tclick = tclick.on_hover_cursor(CursorIcon::Text);
-        let tid = Id::new("motly_oauth_input");
+        let tid = Id::new(id_key);
         let t_foc = ui.ctx().memory(|m| m.has_focus(tid));
         ui.painter().rect_filled(
             tr_rect,
@@ -354,7 +480,7 @@ fn render_manual_tab(ui: &mut Ui, action: &mut SettingsAction, props: &mut Login
             Stroke::new(
                 1.0_f32,
                 if t_foc {
-                    with_alpha(props.accent, 0.72)
+                    with_alpha(accent, 0.72)
                 } else {
                     glass(0.10)
                 },
@@ -364,14 +490,14 @@ fn render_manual_tab(ui: &mut Ui, action: &mut SettingsAction, props: &mut Login
         let t_inner = tr_rect.shrink2(vec2(10.0, 5.0));
         let edit = ui.put(
             t_inner,
-            egui::TextEdit::singleline(props.token_input)
+            egui::TextEdit::singleline(input)
                 .id(tid)
                 .frame(false)
-                .password(!*props.show_token)
+                .password(!*show_token)
                 .font(regular(13.0))
                 .text_color(TEXT_PRIMARY)
                 .hint_text(
-                    egui::RichText::new("2-xxxxxx-xxxxxxxx-xxxxxxxxxxxxxx")
+                    egui::RichText::new("oauth_token=...")
                         .font(regular(13.0))
                         .color(TEXT_SECONDARY),
                 ),
@@ -380,31 +506,22 @@ fn render_manual_tab(ui: &mut Ui, action: &mut SettingsAction, props: &mut Login
             edit.request_focus();
         }
 
-        let vis_lbl = if *props.show_token {
+        let vis_lbl = if *show_token {
             s.hide_token_btn
         } else {
             s.show_token_btn
         };
-        if pill_button(ui, vis_lbl, false, props.accent).clicked() {
-            *props.show_token = !*props.show_token;
+        if pill_button(ui, vis_lbl, false, accent).clicked() {
+            *show_token = !*show_token;
         }
-        if has_text && pill_button(ui, s.clear_input_btn, false, props.accent).clicked() {
-            props.token_input.clear();
+        if has_text && pill_button(ui, s.clear_input_btn, false, accent).clicked() {
+            input.clear();
         }
-        let submit = pill_button(
-            ui,
-            if props.auth_busy {
-                s.verifying_btn
-            } else {
-                s.signin_btn
-            },
-            true,
-            props.accent,
-        )
-        .clicked()
+        let submit = pill_button(ui, submit_label, true, accent).clicked()
             || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-        if submit && !props.auth_busy && !props.token_input.trim().is_empty() {
-            action.sign_in_token = Some(props.token_input.clone());
+        if submit && !busy && !input.trim().is_empty() {
+            submitted = true;
         }
     });
+    submitted
 }

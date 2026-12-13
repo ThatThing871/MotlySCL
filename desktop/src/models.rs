@@ -276,6 +276,20 @@ pub enum AppEvent {
         user: User,
         flow_gen: u64,
     },
+    WebDiscoverTokenVerified {
+        auth_gen: u64,
+        boost_gen: u64,
+        token: String,
+    },
+    WebDiscoverTokenFailed {
+        auth_gen: u64,
+        boost_gen: u64,
+        error: String,
+    },
+    WebDiscoverTokenExpired {
+        auth_gen: u64,
+        boost_gen: u64,
+    },
     SearchResults {
         gen: u64,
         query: String,

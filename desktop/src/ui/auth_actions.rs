@@ -79,6 +79,9 @@ impl MotlyApp {
             self.auth_error = Some(s.err_invalid_token.to_string());
             return;
         };
+        if self.user.is_some() || self.has_session_auth {
+            let _ = self.clear_account_session_state();
+        }
         self.oauth_cancel.store(true, Ordering::Release);
         self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
         self.oauth_waiting_url = None;
@@ -86,7 +89,12 @@ impl MotlyApp {
         self.config.oauth_token = Some(token.clone());
         self.config.oauth_session_id = None;
         self.config.oauth_api_host = None;
+        self.config.web_discover_token = None;
         self.has_session_auth = false;
+        self.web_boost_gen = self.web_boost_gen.wrapping_add(1);
+        self.web_boost_busy = false;
+        self.web_boost_error = None;
+        crate::platform::secrets::delete_secret("web_discover_token");
         // Do NOT persist yet: an unverified token on disk would dead-loop
         // auto-login on next start. AuthVerified persists, AuthFailed
         // reverts.
@@ -95,10 +103,105 @@ impl MotlyApp {
         self.rt.block_on(async {
             client.set_oauth_session_id(None).await;
             client.set_oauth_api_host(None).await;
+            client.set_web_discover_token(None).await;
             client.set_oauth_token(Some(token)).await;
         });
         self.token_input.clear();
         self.trigger_verify_auth();
+    }
+
+    /// Verifies and pairs a secondary SoundCloud Web `oauth_token` with the active
+    /// OAuth 1-click primary session ("Web Discover Boost") after checking that both
+    /// credentials belong to the exact same SoundCloud user ID.
+    pub(super) fn connect_web_discover_token(&mut self, raw: &str) {
+        if !self.has_session_auth || self.web_boost_busy {
+            return;
+        }
+        let Some(expected_uid) = self.user.as_ref().map(|u| u.id) else {
+            return;
+        };
+        let lang = self.config.language;
+        let s = tr(lang);
+        let Some(token) = extract_smart_token(raw).or_else(|| normalize_oauth_token(raw)) else {
+            self.web_boost_error = Some(s.err_invalid_token.to_string());
+            return;
+        };
+        self.web_boost_busy = true;
+        self.web_boost_error = None;
+        self.web_boost_gen = self.web_boost_gen.wrapping_add(1);
+        let auth_gen = self.auth_session_gen;
+        let boost_gen = self.web_boost_gen;
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            match client.verify_web_discover_token(&token, expected_uid).await {
+                Ok(_) => {
+                    let _ = tx.send(AppEvent::WebDiscoverTokenVerified {
+                        auth_gen,
+                        boost_gen,
+                        token,
+                    });
+                }
+                Err(err) => {
+                    let s = tr(lang);
+                    let msg = match err {
+                        crate::api::auth::WebDiscoverVerifyError::InvalidFormat => {
+                            s.err_invalid_token.to_string()
+                        }
+                        crate::api::auth::WebDiscoverVerifyError::Unauthorized => {
+                            s.web_boost_unauthorized_err.to_string()
+                        }
+                        crate::api::auth::WebDiscoverVerifyError::AccountMismatch {
+                            web_username,
+                        } => format!("{} ({web_username})", s.web_boost_mismatch_prefix),
+                        crate::api::auth::WebDiscoverVerifyError::Network(e) => e,
+                    };
+                    let _ = tx.send(AppEvent::WebDiscoverTokenFailed {
+                        auth_gen,
+                        boost_gen,
+                        error: msg,
+                    });
+                }
+            }
+            wake();
+        });
+    }
+
+    /// Removes ONLY the secondary Web Discover Boost token while keeping the primary
+    /// OAuth 1-click session, user profile, likes, playlists, and library cache intact.
+    pub(super) fn disconnect_web_discover_token(&mut self, ctx: &egui::Context, expired: bool) {
+        if !self.has_session_auth {
+            return;
+        }
+        if expired && self.config.web_discover_token.is_none() {
+            return;
+        }
+        self.web_boost_gen = self.web_boost_gen.wrapping_add(1);
+        self.web_boost_busy = false;
+        self.web_boost_error = None;
+        self.web_boost_input.clear();
+        self.web_boost_input.shrink_to_fit();
+        self.config.web_discover_token = None;
+        crate::platform::secrets::delete_secret("web_discover_token");
+        self.save_config();
+        let client = self.client.clone();
+        self.rt.block_on(async {
+            client.set_web_discover_token(None).await;
+        });
+        if !expired {
+            self.clear_discover_state();
+            if self.active_tab == NavTab::Discover && self.config.enable_discover {
+                self.trigger_discover();
+            }
+        }
+        let s = tr(self.config.language);
+        let msg = if expired {
+            s.web_boost_expired_toast
+        } else {
+            s.web_boost_disconnected_toast
+        };
+        self.show_toast(ctx, ToastKind::Info, msg);
     }
 
     /// Shared account-session teardown used by both explicit [`Self::logout`] and automatic
@@ -117,10 +220,17 @@ impl MotlyApp {
         let prev_sid = self.config.oauth_session_id.take();
         let prev_host = self.config.oauth_api_host.take();
         self.config.oauth_token = None;
+        self.config.web_discover_token = None;
         self.has_session_auth = false;
         self.token_pending_persist = false;
+        self.web_boost_gen = self.web_boost_gen.wrapping_add(1);
+        self.web_boost_busy = false;
+        self.web_boost_error = None;
+        self.web_boost_input.clear();
+        self.web_boost_input.shrink_to_fit();
         crate::platform::secrets::delete_secret("oauth_token");
         crate::platform::secrets::delete_secret("oauth_session_id");
+        crate::platform::secrets::delete_secret("web_discover_token");
         clear_library_cache(&self.cfg_path);
         self.save_config();
         let _ = std::fs::remove_file(self.cfg_path.with_extension("json.bak"));
@@ -153,6 +263,7 @@ impl MotlyApp {
             client.set_oauth_token(None).await;
             client.set_oauth_session_id(None).await;
             client.set_oauth_api_host(None).await;
+            client.set_web_discover_token(None).await;
         });
         (prev_sid, prev_host)
     }

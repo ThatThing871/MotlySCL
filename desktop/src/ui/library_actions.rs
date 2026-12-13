@@ -382,11 +382,19 @@ impl MotlyApp {
         }
         self.play_history_busy = true;
         let auth_gen = self.auth_session_gen;
+        let boost_gen = self.web_boost_gen;
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
         self.rt.spawn(async move {
-            let tracks = client.fetch_play_history().await.unwrap_or_default();
+            let (res, web_expired) = client.fetch_play_history().await;
+            if web_expired {
+                let _ = tx.send(AppEvent::WebDiscoverTokenExpired {
+                    auth_gen,
+                    boost_gen,
+                });
+            }
+            let tracks = res.unwrap_or_default();
             let _ = tx.send(AppEvent::PlayHistorySynced { auth_gen, tracks });
             wake();
         });
@@ -611,6 +619,8 @@ impl MotlyApp {
         self.discover_error = None;
         self.discover_gen = self.discover_gen.wrapping_add(1);
         let gen = self.discover_gen;
+        let auth_gen = self.auth_session_gen;
+        let boost_gen = self.web_boost_gen;
         let client = self.client.clone();
         let kind = self.discover_kind.clone();
         let genre = self.discover_genre.clone();
@@ -618,11 +628,17 @@ impl MotlyApp {
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
         self.rt.spawn(async move {
-            let (tracks_res, pls_res, system_shelves) = tokio::join!(
+            let (tracks_res, pls_res, (system_shelves, web_expired)) = tokio::join!(
                 client.fetch_discover_charts(&kind, &genre, 35),
                 client.fetch_discover_playlists(&genre, 12),
                 client.fetch_discover_system_shelves(lang),
             );
+            if web_expired {
+                let _ = tx.send(AppEvent::WebDiscoverTokenExpired {
+                    auth_gen,
+                    boost_gen,
+                });
+            }
             match tracks_res {
                 Ok(tracks) => {
                     let playlists = pls_res.unwrap_or_default();
@@ -686,11 +702,20 @@ impl MotlyApp {
                 tracks: Vec::new(),
             });
         }
+        let auth_gen = self.auth_session_gen;
+        let boost_gen = self.web_boost_gen;
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
         self.rt.spawn(async move {
-            match client.load_made_for_you_playlist(&mix).await {
+            let (res, web_expired) = client.load_made_for_you_playlist(&mix).await;
+            if web_expired {
+                let _ = tx.send(AppEvent::WebDiscoverTokenExpired {
+                    auth_gen,
+                    boost_gen,
+                });
+            }
+            match res {
                 Ok(playlist) => {
                     let _ = tx.send(AppEvent::MadeForYouLoaded {
                         gen,

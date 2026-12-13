@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use reqwest::Method;
 
 use crate::api::catalog::{compact_artwork_url, map_raw_track, normalize_nfc, RawTrackDto};
-use crate::api::{SoundCloudClient, SC_API_V2};
+use crate::api::{SoundCloudClient, WebDiscoverRequestError, SC_API_V2};
 use crate::i18n::{tr, Language};
 use crate::models::{Playlist, Track};
 
@@ -700,40 +700,64 @@ fn build_mix_playlist(mix: &MadeForYouMix, id: u64, mut tracks: Vec<Track>) -> P
 }
 
 impl SoundCloudClient {
-    /// Fetches native SoundCloud Discover shelves from `/mixed-selections` via direct
-    /// `oauth_token` OR via the authenticated `motly-auth-api` OAuth 1-click proxy
-    /// (`/discover/selections`). Best-effort: returns empty cleanly on guest or v2 rejection.
-    pub async fn fetch_discover_system_shelves(&self, lang: Language) -> Vec<DiscoverShelf> {
+    /// Fetches native SoundCloud Discover shelves from `/mixed-selections` via:
+    /// 1. Pure direct `oauth_token`, OR
+    /// 2. Secondary `web_discover_token` paired with OAuth 1-click ("Web Discover Boost"), OR
+    /// 3. Authenticated `motly-auth-api` OAuth 1-click proxy (`/discover/selections`).
+    ///
+    /// Returns `(shelves, web_discover_token_expired)`. When the secondary `web_discover_token`
+    /// returns HTTP 401, gracefully degrades to the gateway/Hybrid fallback and flags expiry
+    /// so the UI can drop ONLY the secondary token without disturbing the OAuth primary session.
+    pub async fn fetch_discover_system_shelves(&self, lang: Language) -> (Vec<DiscoverShelf>, bool) {
         let locale = app_locale_for_language(lang);
+        let mut web_boost_expired = false;
+
         if self.oauth_token.read().await.is_some() {
             let url = format!("{SC_API_V2}/mixed-selections?limit=12&app_locale={locale}");
             if let Ok(val) = self
                 .api_request_json::<serde_json::Value>(Method::GET, &url)
                 .await
             {
-                return parse_shelves_from_mixed_selections(&val);
+                return (parse_shelves_from_mixed_selections(&val), false);
             }
-            return Vec::new();
+            return (Vec::new(), false);
         }
+
+        if self.has_web_discover_token().await {
+            let url = format!("{SC_API_V2}/mixed-selections?limit=12&app_locale={locale}");
+            match self
+                .api_request_web_discover_json::<serde_json::Value>(&url, None)
+                .await
+            {
+                Ok(val) => return (parse_shelves_from_mixed_selections(&val), false),
+                Err(WebDiscoverRequestError::Unauthorized) => {
+                    web_boost_expired = true;
+                }
+                Err(WebDiscoverRequestError::Other(_)) => {}
+            }
+        }
+
         if self.current_session_id().await.is_some() {
             let path = format!("/discover/selections?limit=12&app_locale={locale}");
             if let Ok(val) = self
                 .scnative_request_json::<serde_json::Value>(Method::GET, &path, None)
                 .await
             {
-                return parse_shelves_from_mixed_selections(&val);
+                return (parse_shelves_from_mixed_selections(&val), web_boost_expired);
             }
         }
-        Vec::new()
+        (Vec::new(), web_boost_expired)
     }
 
     /// Loads the full playable `Playlist` for a clicked Discover Mix card strictly on demand.
+    /// Returns `(Result<Playlist, String>, web_discover_token_expired)`.
     pub async fn load_made_for_you_playlist(
         &self,
         mix: &MadeForYouMix,
-    ) -> Result<Playlist, String> {
+    ) -> (Result<Playlist, String>, bool) {
         let mut had_native_source = false;
         let mut last_native_err: Option<String> = None;
+        let mut web_boost_expired = false;
 
         // 1. Prefer native SoundCloud System Playlist when a validated URN is available.
         if let Some(clean_urn) = mix
@@ -749,6 +773,31 @@ impl SoundCloudClient {
                     self.api_request_json::<serde_json::Value>(Method::GET, &url)
                         .await,
                 )
+            } else if self.has_web_discover_token().await {
+                let url = format!("{SC_API_V2}/system-playlists/{encoded}");
+                match self
+                    .api_request_web_discover_json::<serde_json::Value>(&url, None)
+                    .await
+                {
+                    Ok(val) => Some(Ok(val)),
+                    Err(WebDiscoverRequestError::Unauthorized) => {
+                        web_boost_expired = true;
+                        if self.current_session_id().await.is_some() {
+                            let path = format!("/discover/system-playlists/{encoded}");
+                            Some(
+                                self.scnative_request_json::<serde_json::Value>(
+                                    Method::GET,
+                                    &path,
+                                    None,
+                                )
+                                .await,
+                            )
+                        } else {
+                            Some(Err("HTTP 401".to_string()))
+                        }
+                    }
+                    Err(WebDiscoverRequestError::Other(err)) => Some(Err(err)),
+                }
             } else if self.current_session_id().await.is_some() {
                 let path = format!("/discover/system-playlists/{encoded}");
                 Some(
@@ -762,7 +811,7 @@ impl SoundCloudClient {
                 Some(Ok(val)) => {
                     let tracks = self.parse_and_hydrate_system_tracks(&val).await;
                     if !tracks.is_empty() {
-                        return Ok(build_mix_playlist(mix, 0, tracks));
+                        return (Ok(build_mix_playlist(mix, 0, tracks)), web_boost_expired);
                     }
                 }
                 Some(Err(err)) => {
@@ -777,7 +826,7 @@ impl SoundCloudClient {
             had_native_source = true;
             match self.fetch_playlist_tracks(pid).await {
                 Ok(tracks) if !tracks.is_empty() => {
-                    return Ok(build_mix_playlist(mix, pid, tracks));
+                    return (Ok(build_mix_playlist(mix, pid, tracks)), web_boost_expired);
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -797,11 +846,17 @@ impl SoundCloudClient {
             .collect();
         if valid_seeds.is_empty() {
             if had_native_source {
-                return Err(last_native_err.unwrap_or_else(|| {
-                    "Could not load tracks for this SoundCloud playlist.".to_string()
-                }));
+                return (
+                    Err(last_native_err.unwrap_or_else(|| {
+                        "Could not load tracks for this SoundCloud playlist.".to_string()
+                    })),
+                    web_boost_expired,
+                );
             }
-            return Err("Play or like a track first to personalize your mix.".to_string());
+            return (
+                Err("Play or like a track first to personalize your mix.".to_string()),
+                web_boost_expired,
+            );
         }
 
         let per_seed_limit = if valid_seeds.len() == 1 { 38 } else { 18 };
@@ -816,7 +871,7 @@ impl SoundCloudClient {
 
         let tracks =
             assemble_personalized_mix_tracks(&valid_seeds, related_buckets, MAX_MIX_TRACKS);
-        Ok(build_mix_playlist(mix, 0, tracks))
+        (Ok(build_mix_playlist(mix, 0, tracks)), web_boost_expired)
     }
 
     async fn parse_and_hydrate_system_tracks(&self, val: &serde_json::Value) -> Vec<Track> {

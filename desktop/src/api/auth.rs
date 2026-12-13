@@ -269,26 +269,89 @@ pub fn is_unauthorized_auth_error(error: &str) -> bool {
         || trimmed.contains("401 Unauthorized")
 }
 
+/// Outcome of read-only pre-save verification for an optional Web Discover Boost token.
+#[derive(Debug)]
+pub enum WebDiscoverVerifyError {
+    InvalidFormat,
+    Unauthorized,
+    AccountMismatch { web_username: String },
+    Network(String),
+}
+
 impl SoundCloudClient {
-    /// Verifies either the direct `oauth_token` (`api-v2`, supporting modern JWT & legacy tokens)
-    /// or the OAuth `session_id` and returns the authenticated user profile.
+    /// Verifies either the OAuth 1-click primary `session_id` or the pure direct `oauth_token`
+    /// (`api-v2`, supporting modern JWT & legacy tokens) and returns the authenticated user profile.
     pub async fn verify_token_and_fetch_me(&self) -> Result<User, String> {
-        if self.has_direct_token().await {
+        let snapshot = (
+            self.oauth_token_value().await,
+            self.current_session_id().await,
+        );
+        if snapshot.0.is_some() {
             let url = format!("{SC_API_V2}/me");
             let val: serde_json::Value = self.api_request_json(Method::GET, &url).await?;
             let user = map_scnative_me(&val)?;
-            self.set_user_id(Some(user.id)).await;
+            if snapshot
+                == (
+                    self.oauth_token_value().await,
+                    self.current_session_id().await,
+                )
+            {
+                self.set_user_id(Some(user.id)).await;
+            }
             return Ok(user);
         }
 
-        if let Some(sid) = self.current_session_id().await {
+        if let Some(ref sid) = snapshot.1 {
             let host = self.active_gateway_url().await;
-            let user = crate::api::oauth_login::fetch_scnative_me(&self.http, &host, &sid).await?;
-            self.set_user_id(Some(user.id)).await;
+            let user = crate::api::oauth_login::fetch_scnative_me(&self.http, &host, sid).await?;
+            if snapshot
+                == (
+                    self.oauth_token_value().await,
+                    self.current_session_id().await,
+                )
+            {
+                self.set_user_id(Some(user.id)).await;
+            }
             return Ok(user);
         }
 
         Err("Missing oauth_token or OAuth session".to_string())
+    }
+
+    /// Read-only verification of a candidate secondary SoundCloud Web `oauth_token` against
+    /// `GET api-v2.soundcloud.com/me` WITHOUT mutating live client credentials or `user_id`.
+    /// Rejects with [`WebDiscoverVerifyError::AccountMismatch`] if the Web token belongs to a
+    /// different SoundCloud account than `expected_user_id`.
+    pub async fn verify_web_discover_token(
+        &self,
+        clean_token: &str,
+        expected_user_id: u64,
+    ) -> Result<User, WebDiscoverVerifyError> {
+        let Some(normalized) = crate::config::normalize_oauth_token(clean_token) else {
+            return Err(WebDiscoverVerifyError::InvalidFormat);
+        };
+        if expected_user_id == 0 {
+            return Err(WebDiscoverVerifyError::InvalidFormat);
+        }
+        let url = format!("{SC_API_V2}/me");
+        let val = self
+            .api_request_web_discover_json::<serde_json::Value>(&url, Some(&normalized))
+            .await
+            .map_err(|e| match e {
+                crate::api::WebDiscoverRequestError::Unauthorized => {
+                    WebDiscoverVerifyError::Unauthorized
+                }
+                crate::api::WebDiscoverRequestError::Other(msg) => {
+                    WebDiscoverVerifyError::Network(msg)
+                }
+            })?;
+        let web_user = map_scnative_me(&val).map_err(WebDiscoverVerifyError::Network)?;
+        if web_user.id != expected_user_id {
+            return Err(WebDiscoverVerifyError::AccountMismatch {
+                web_username: web_user.username,
+            });
+        }
+        Ok(web_user)
     }
 }
 
