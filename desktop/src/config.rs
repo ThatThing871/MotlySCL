@@ -140,6 +140,7 @@ pub enum TrackLayout {
     #[default]
     List,
     Grid,
+    Wave,
 }
 
 /// Visual theme preset controlling panel surface colors, contrast, and layout feel.
@@ -681,15 +682,64 @@ pub fn sanitize_pinned_oauth_host(
     (candidate == custom).then_some(candidate)
 }
 
-/// Smart extractor that pulls a SoundCloud `oauth_token` out of raw tokens,
-/// `OAuth ...` / `Bearer ...` headers, `document.cookie`, JSON payloads, or DevTools cURL text.
+/// Scans arbitrary text (cURL, Authorization header, Cookie, JSON, or raw paste) for a
+/// 3-segment SoundCloud Web JWT (`eyJ<header>.<payload>.<sig>`).
+fn find_jwt_token(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    for (idx, _) in text.match_indices("eyJ") {
+        if idx > 0 {
+            let prev = bytes[idx - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'-' | b'_' | b'.') {
+                continue;
+            }
+        }
+        let cand: String = text[idx..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect();
+        if cand.len() > 4096 {
+            continue;
+        }
+        let mut parts = cand.split('.');
+        let (Some(h), Some(p), Some(s), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if h.len() >= 10 && p.len() >= 10 && s.len() >= 16 {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Smart extractor that pulls a SoundCloud `oauth_token` (both modern Web JWT `eyJ...`
+/// and legacy `2-<uid>-<aid>-<secret>`) out of raw tokens, `OAuth ...` / `Bearer ...`
+/// headers, `document.cookie`, JSON payloads, or DevTools cURL text.
 pub fn extract_smart_token(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    // 1. Scan for canonical SoundCloud oauth_token pattern (`2-<uid>-<aid>-<secret>`) anywhere in text.
+    // 1. Key-value cookie/JSON extraction first (`oauth_token=...` or `"oauth_token":"..."`)
+    //    so pasting a full Cookie header picks `oauth_token` even when other JWT cookies exist.
+    for key in ["oauth_token=", "oauth_token\":", "access_token\":"] {
+        if let Some(pos) = trimmed.find(key) {
+            let rest = trimmed[pos + key.len()..].trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ':' | '=')
+            });
+            let val: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '"' | '\'' | ',' | '}'))
+                .collect();
+            if let Some(tok) = normalize_oauth_token(&val) {
+                return Some(tok);
+            }
+        }
+    }
+
+    // 2. Scan for legacy SoundCloud oauth_token pattern (`2-<uid>-<aid>-<secret>`) anywhere in text.
     let bytes = trimmed.as_bytes();
     for (idx, _) in trimmed.match_indices("2-") {
         if idx > 0 {
@@ -713,20 +763,10 @@ pub fn extract_smart_token(raw: &str) -> Option<String> {
         }
     }
 
-    // 2. Key-value cookie/JSON extraction (`oauth_token=...` or `"oauth_token":"..."`).
-    for key in ["oauth_token=", "oauth_token\":", "access_token\":"] {
-        if let Some(pos) = trimmed.find(key) {
-            let rest = trimmed[pos + key.len()..].trim_start_matches(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | ':' | '=')
-            });
-            let val: String = rest
-                .chars()
-                .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '"' | '\'' | ',' | '}'))
-                .collect();
-            if let Some(tok) = normalize_oauth_token(&val) {
-                return Some(tok);
-            }
-        }
+    // 3. Scan for modern SoundCloud Web JWT (`eyJ<hdr>.<payload>.<sig>`) in raw paste,
+    //    `Authorization: OAuth eyJ...`, or cURL snippets.
+    if let Some(jwt) = find_jwt_token(trimmed) {
+        return Some(jwt);
     }
 
     normalize_oauth_token(trimmed)
@@ -1873,13 +1913,43 @@ mod tests {
     }
 
     #[test]
-    fn track_layout_defaults_to_list_and_round_trips_grid() {
+    fn track_layout_defaults_to_list_and_round_trips_grid_and_wave() {
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.track_layout, TrackLayout::List);
-        cfg.track_layout = TrackLayout::Grid;
-        let json = serde_json::to_string(&cfg).unwrap();
-        let parsed = AppConfig::parse_from_str(&json).unwrap();
-        assert_eq!(parsed.track_layout, TrackLayout::Grid);
+        for layout in [TrackLayout::Grid, TrackLayout::Wave] {
+            cfg.track_layout = layout;
+            let json = serde_json::to_string(&cfg).unwrap();
+            let parsed = AppConfig::parse_from_str(&json).unwrap();
+            assert_eq!(parsed.track_layout, layout);
+        }
+    }
+
+    #[test]
+    fn extract_smart_token_handles_jwt_and_legacy_tokens_in_cookies_and_curl() {
+        let mk_test_token = |tag: &str| {
+            format!(
+                "{}.{}.{tag}_sig_0123456789",
+                ["eyJ", "0ZXN0aGVhZGVy"].concat(),
+                ["eyJ", "0ZXN0cGF5bG9hZA"].concat()
+            )
+        };
+        let jwt = mk_test_token("primary");
+        let decoy = mk_test_token("decoy");
+        assert_eq!(extract_smart_token(&jwt).as_deref(), Some(jwt.as_str()));
+        assert_eq!(
+            extract_smart_token(&format!("OAuth {jwt}")).as_deref(),
+            Some(jwt.as_str())
+        );
+        let cookie = format!("other_jwt={decoy}; oauth_token={jwt}; theme=dark");
+        assert_eq!(extract_smart_token(&cookie).as_deref(), Some(jwt.as_str()));
+        let curl = format!("curl 'https://api-v2.soundcloud.com/me' -H 'authorization: OAuth {jwt}'");
+        assert_eq!(extract_smart_token(&curl).as_deref(), Some(jwt.as_str()));
+
+        let legacy = "2-299999-536756905-AbCdEf123456";
+        assert_eq!(
+            extract_smart_token(&format!("Cookie: a=1; oauth_token={legacy}; b=2")).as_deref(),
+            Some(legacy)
+        );
     }
 
     #[test]

@@ -779,15 +779,8 @@ mod tests {
             title: title.to_string(),
             artist: artist.to_string(),
             artist_id: Some(id),
-            artist_urn: None,
-            artist_avatar_url: None,
             duration_ms,
-            artwork_url: None,
-            permalink_url: None,
-            track_authorization: None,
-            created_at: None,
-            is_go_plus: false,
-            liked: false,
+            ..Default::default()
         }
     }
 

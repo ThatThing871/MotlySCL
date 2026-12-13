@@ -561,6 +561,7 @@ pub struct Strings {
     pub mfy_taste_sub: &'static str,
     pub layout_list_tip: &'static str,
     pub layout_grid_tip: &'static str,
+    pub layout_wave_tip: &'static str,
 }
 
 pub const fn tr(lang: Language) -> &'static Strings {

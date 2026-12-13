@@ -201,7 +201,7 @@ pub(super) static STRINGS: Strings = Strings {
     manual_heading: "oauth_token directo / Pegado inteligente (Cualquier navegador vía F12)",
     manual_step1: "1. Abre soundcloud.com e inicia sesión en tu cuenta.",
     manual_step2: "2. Pulsa F12 -> Application (Chrome/Edge) o Storage (Firefox) -> Cookies -> https://soundcloud.com.",
-    manual_step3: "3. Copia la cookie oauth_token (empieza por 2-...) o pega la cabecera Cookie / cURL / JSON aquí:",
+    manual_step3: "3. Copia la cookie oauth_token (JWT eyJ... o 2-...) o pega la cabecera Cookie / cURL / JSON aquí:",
     show_token_btn: "Mostrar",
     hide_token_btn: "Ocultar",
     clear_input_btn: "Limpiar",
@@ -423,4 +423,5 @@ pub(super) static STRINGS: Strings = Strings {
     mfy_taste_sub: "Pistas muy parecidas a las que escuchas",
     layout_list_tip: "Vista de lista compacta (portadas 96px)",
     layout_grid_tip: "Vista de tarjetas grandes tipo Web (portadas 128px)",
+    layout_wave_tip: "Vista de onda tipo Web (portada grande + waveform interactiva)",
 };

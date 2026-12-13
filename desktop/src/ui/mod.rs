@@ -25,6 +25,7 @@ pub mod settings_view;
 pub mod sidebar;
 pub mod theme;
 pub mod titlebar;
+pub mod wave_card;
 pub mod widgets;
 
 use std::path::PathBuf;
@@ -106,6 +107,7 @@ use crate::ui::widgets::{ambient_backdrop, soft_shadow, FrameProgressGuard};
 use crate::updater::{
     check_latest_release_once, detect_install_channel, InstallChannel, UpdateInfo,
 };
+use crate::waveform::WaveformCache;
 
 const SEARCH_PAGE_SIZE: usize = 25;
 
@@ -122,6 +124,7 @@ pub struct MotlyApp {
     headless: HeadlessController,
     presence: PresenceController,
     artwork: ArtworkCache,
+    waveform: WaveformCache,
     media: MediaController,
     tray: Option<TrayController>,
     backdrop: DynamicBackdrop,
@@ -403,8 +406,13 @@ impl MotlyApp {
         artwork.set_mode(config.artwork_mode);
         artwork.set_thumb_size_px(match config.track_layout {
             TrackLayout::List => THUMB_SIZE_LIST_PX,
-            TrackLayout::Grid => THUMB_SIZE_GRID_PX,
+            TrackLayout::Grid | TrackLayout::Wave => THUMB_SIZE_GRID_PX,
         });
+        let waveform = WaveformCache::new(
+            rt.clone(),
+            client.media_http_client(),
+            window_hidden.clone(),
+        );
         let media =
             MediaController::start(hwnd_ptr, media_tx, window_hidden.clone(), wake_ui.clone());
         media.set_allow_cover_url(config.artwork_mode != ArtworkMode::Off);
@@ -503,6 +511,7 @@ impl MotlyApp {
             headless,
             presence,
             artwork,
+            waveform,
             media,
             tray,
             backdrop: DynamicBackdrop::new(),
@@ -864,6 +873,7 @@ impl MotlyApp {
         self.toast = None;
         self.likes_filtered_cache = None;
         self.artwork.release_gpu_textures();
+        self.waveform.clear();
         self.backdrop.release_texture();
         icons::clear_icon_cache(ctx);
         ctx.clear_animations();
@@ -1570,6 +1580,9 @@ impl NativeApp for MotlyApp {
         }
         self.artwork.begin_frame();
         self.artwork.drain_ready(ctx);
+        if self.config.track_layout == TrackLayout::Wave {
+            self.waveform.poll(ctx);
+        }
 
         let mut snap = self.audio.snapshot();
         #[cfg(feature = "demo-capture")]
@@ -2157,6 +2170,7 @@ impl NativeApp for MotlyApp {
                 now_playing_open: self.now_playing_open,
                 config: &mut self.config,
                 artwork: &mut self.artwork,
+                waveform: &mut self.waveform,
                 user: self.user.as_ref(),
                 token_input: &mut self.token_input,
                 eq_preset_name: &mut self.eq_preset_name,
@@ -2293,9 +2307,12 @@ impl NativeApp for MotlyApp {
         if main_action.track_layout_changed {
             let px = match self.config.track_layout {
                 TrackLayout::List => THUMB_SIZE_LIST_PX,
-                TrackLayout::Grid => THUMB_SIZE_GRID_PX,
+                TrackLayout::Grid | TrackLayout::Wave => THUMB_SIZE_GRID_PX,
             };
             self.artwork.set_thumb_size_px(px);
+            if self.config.track_layout != TrackLayout::Wave {
+                self.waveform.clear();
+            }
             self.save_config();
         }
         if let Some((raw_input, custom_name)) = main_action.start_import_playlist {
@@ -2337,28 +2354,26 @@ impl NativeApp for MotlyApp {
             };
             self.trigger_search(q, true);
         }
+        if main_action.toggle_play_pause || main_action.profile.toggle_play_pause {
+            self.toggle_play_or_start();
+        }
+        if let Some(secs) = main_action
+            .seek_current_secs
+            .or(main_action.profile.seek_current_secs)
+        {
+            self.seek_to(secs, snap.is_playing);
+        }
+        if let Some((idx, list, start_secs)) = main_action
+            .play_track_in_list_at
+            .or(main_action.profile.play_track_in_list_at)
+        {
+            self.play_selected_list_track(idx, list, Some(start_secs));
+        }
         if let Some((idx, list)) = main_action
             .play_track_in_list
             .or(main_action.profile.play_track_in_list)
         {
-            // When picking a single song from Search results, queue only that song and
-            // auto-populate SoundCloud Related Tracks ("Track Radio") instead of 25 search duplicates.
-            // When playing from the Search landing Recently Played list (`search_results.is_empty()`),
-            // queue the full Recently Played list normally.
-            if !self.profile_view_open
-                && self.active_tab == NavTab::Search
-                && !self.search_results.is_empty()
-            {
-                if let Some(track) = list.get(idx).cloned() {
-                    let seed_id = track.id;
-                    self.queue = vec![track];
-                    self.play_queue_at(0);
-                    self.trigger_related_radio(seed_id);
-                }
-            } else {
-                self.queue = list;
-                self.play_queue_at(idx);
-            }
+            self.play_selected_list_track(idx, list, None);
         }
         if let Some(list) = main_action.play_all_list {
             if !list.is_empty() {

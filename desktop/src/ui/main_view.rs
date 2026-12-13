@@ -43,10 +43,11 @@ use crate::ui::theme::{
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
     chip_toggle, empty_state, layout_mode_toggle, paint_liquid_glass_panel, paint_spinner,
-    pill_button, playlist_card, render_playlist_detail, render_track_grid_virtualized,
-    render_tracks_in_layout, track_row, TrackRowAction,
+    pill_button, playlist_card, render_playlist_detail, render_tracks_in_layout,
+    render_tracks_virtualized, track_row, TrackListActions, TrackRowAction,
 };
 use crate::updater::{InstallChannel, UpdateInfo};
+use crate::waveform::WaveformCache;
 
 pub struct MainViewProps<'a> {
     pub active_tab: NavTab,
@@ -56,6 +57,7 @@ pub struct MainViewProps<'a> {
     pub now_playing_open: bool,
     pub config: &'a mut AppConfig,
     pub artwork: &'a mut ArtworkCache,
+    pub waveform: &'a mut WaveformCache,
     pub user: Option<&'a User>,
     pub token_input: &'a mut String,
     pub eq_preset_name: &'a mut String,
@@ -166,6 +168,9 @@ pub struct MainViewAction {
     pub track_layout_changed: bool,
     pub start_import_playlist: Option<(String, String)>,
     pub play_track_in_list: Option<(usize, Vec<Track>)>,
+    pub play_track_in_list_at: Option<(usize, Vec<Track>, f64)>,
+    pub toggle_play_pause: bool,
+    pub seek_current_secs: Option<f64>,
     pub play_all_list: Option<Vec<Track>>,
     pub play_shuffled_list: Option<Vec<Track>>,
     pub play_queue_index: Option<usize>,
@@ -196,28 +201,78 @@ pub struct MainViewAction {
 }
 
 impl MainViewAction {
+    fn apply_track_list(&mut self, t: TrackListActions) {
+        if t.toggle_play_pause {
+            self.toggle_play_pause = true;
+        }
+        if t.seek_current_secs.is_some() {
+            self.seek_current_secs = t.seek_current_secs;
+        }
+        if t.play_track_in_list_at.is_some() {
+            self.play_track_in_list_at = t.play_track_in_list_at;
+        }
+        if t.play_track_in_list.is_some() {
+            self.play_track_in_list = t.play_track_in_list;
+        }
+        if t.toggle_like.is_some() {
+            self.toggle_like = t.toggle_like;
+        }
+        if t.enqueue_track.is_some() {
+            self.enqueue_track = t.enqueue_track;
+        }
+        if t.play_next_track.is_some() {
+            self.play_next_track = t.play_next_track;
+        }
+        if t.copy_track_link.is_some() {
+            self.copy_track_link = t.copy_track_link;
+        }
+        if t.open_artist.is_some() {
+            self.open_artist = t.open_artist;
+        }
+    }
+
     fn apply_track_action(
         &mut self,
         track: &Track,
+        current_id: Option<u64>,
         r: TrackRowAction,
         make_queue: impl FnOnce() -> (usize, Vec<Track>),
     ) {
-        if r.play {
-            self.play_track_in_list = Some(make_queue());
+        let mut sink = TrackListActions::default();
+        sink.apply(track, current_id, r, make_queue);
+        self.apply_track_list(sink);
+    }
+
+    fn apply_playlist_detail(&mut self, d: crate::ui::widgets::PlaylistDetailAction) {
+        if d.layout_changed {
+            self.track_layout_changed = true;
         }
-        if r.toggle_like {
-            self.toggle_like = Some((track.id, !track.liked));
+        if let Some(cid) = d.open_creator {
+            self.open_artist = Some(cid);
         }
-        if r.enqueue {
-            self.enqueue_track = Some(track.clone());
+        if let Some(list) = d.play_all {
+            self.play_track_in_list = Some((0, list));
         }
-        if r.play_next {
-            self.play_next_track = Some(track.clone());
+        if let Some(list) = d.play_shuffled {
+            self.play_shuffled_list = Some(list);
         }
-        if r.copy_link {
-            self.copy_track_link = track.permalink_url.clone();
+        if d.toggle_play_pause {
+            self.toggle_play_pause = true;
         }
-        if let Some(aid) = r.open_artist {
+        if d.seek_current_secs.is_some() {
+            self.seek_current_secs = d.seek_current_secs;
+        }
+        if let Some(triple) = d.play_track_at_secs {
+            self.play_track_in_list_at = Some(triple);
+        }
+        if let Some(pair) = d.play_track_at {
+            self.play_track_in_list = Some(pair);
+        }
+        self.toggle_like = d.toggle_like;
+        self.enqueue_track = d.enqueue_track;
+        self.play_next_track = d.play_next_track;
+        self.copy_track_link = d.copy_track_link;
+        if let Some(aid) = d.open_artist {
             self.open_artist = Some(aid);
         }
     }
@@ -389,9 +444,11 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     follow_busy: props.profile_follow_busy,
                     current_track_id: current_id,
                     is_playing: props.is_playing,
+                    active_pos_secs: props.position_secs,
                     compact_rows: compact,
                     track_layout: &mut props.config.track_layout,
                     artwork: props.artwork,
+                    waveform: props.waveform,
                     accent: props.accent,
                     time: props.time,
                     lang,
@@ -417,9 +474,11 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.discover_error,
                     current_id,
                     props.is_playing,
+                    props.position_secs,
                     compact,
                     &mut props.config.track_layout,
                     props.artwork,
+                    props.waveform,
                     props.accent,
                     props.time,
                     lang,
@@ -436,9 +495,11 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                         props.feed_error,
                         current_id,
                         props.is_playing,
+                        props.position_secs,
                         compact,
                         &mut props.config.track_layout,
                         props.artwork,
+                        props.waveform,
                         props.accent,
                         props.time,
                         lang,
@@ -446,24 +507,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     if fa.layout_changed {
                         action.track_layout_changed = true;
                     }
-                    if fa.play_track_in_list.is_some() {
-                        action.play_track_in_list = fa.play_track_in_list;
-                    }
-                    if fa.toggle_like.is_some() {
-                        action.toggle_like = fa.toggle_like;
-                    }
-                    if fa.enqueue_track.is_some() {
-                        action.enqueue_track = fa.enqueue_track;
-                    }
-                    if fa.play_next_track.is_some() {
-                        action.play_next_track = fa.play_next_track;
-                    }
-                    if fa.copy_track_link.is_some() {
-                        action.copy_track_link = fa.copy_track_link;
-                    }
-                    if fa.open_artist.is_some() {
-                        action.open_artist = fa.open_artist;
-                    }
+                    action.apply_track_list(fa.track);
                     if fa.open_sign_in {
                         action.open_account_settings = true;
                     }
@@ -486,9 +530,11 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.search_error,
                     current_id,
                     props.is_playing,
+                    props.position_secs,
                     compact,
                     &mut props.config.track_layout,
                     props.artwork,
+                    props.waveform,
                     props.accent,
                     props.time,
                     lang,
@@ -506,9 +552,11 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.likes_error,
                     current_id,
                     props.is_playing,
+                    props.position_secs,
                     compact,
                     &mut props.config.track_layout,
                     props.artwork,
+                    props.waveform,
                     props.accent,
                     props.time,
                     lang,
@@ -531,9 +579,11 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.import_error,
                     current_id,
                     props.is_playing,
+                    props.position_secs,
                     compact,
                     &mut props.config.track_layout,
                     props.artwork,
+                    props.waveform,
                     props.accent,
                     props.time,
                     lang,
@@ -811,9 +861,11 @@ fn render_search_tab(
     error: Option<&str>,
     current_id: Option<u64>,
     is_playing: bool,
+    active_pos_secs: f64,
     compact: bool,
     track_layout: &mut TrackLayout,
     artwork: &mut ArtworkCache,
+    waveform: &mut WaveformCache,
     accent: Color32,
     time: f64,
     lang: Language,
@@ -955,14 +1007,18 @@ fn render_search_tab(
                         recent_history,
                         current_id,
                         is_playing,
+                        active_pos_secs,
                         compact,
                         artwork,
+                        waveform,
                         accent,
                         time,
                         lang,
                     ) {
                         if let Some(t) = recent_history.get(i) {
-                            action.apply_track_action(t, r, || (i, recent_history.to_vec()));
+                            action.apply_track_action(t, current_id, r, || {
+                                (i, recent_history.to_vec())
+                            });
                         }
                     }
                     ui.add_space(20.0);
@@ -1006,14 +1062,16 @@ fn render_search_tab(
                 results,
                 current_id,
                 is_playing,
+                active_pos_secs,
                 compact,
                 artwork,
+                waveform,
                 accent,
                 time,
                 lang,
             ) {
                 if let Some(t) = results.get(i) {
-                    action.apply_track_action(t, r, || (i, results.to_vec()));
+                    action.apply_track_action(t, current_id, r, || (i, results.to_vec()));
                 }
             }
             if has_more {
@@ -1049,9 +1107,11 @@ fn render_likes_tab(
     error: Option<&str>,
     current_id: Option<u64>,
     is_playing: bool,
+    active_pos_secs: f64,
     compact: bool,
     track_layout: &mut TrackLayout,
     artwork: &mut ArtworkCache,
+    waveform: &mut WaveformCache,
     accent: Color32,
     time: f64,
     lang: Language,
@@ -1225,22 +1285,25 @@ fn render_likes_tab(
         return;
     }
 
-    if *track_layout == TrackLayout::Grid {
+    if matches!(*track_layout, TrackLayout::Grid | TrackLayout::Wave) {
         let load_more_label = has_more.then_some(if busy { s.loading } else { s.load_more_likes });
-        let (hit, load_more_clicked) = render_track_grid_virtualized(
+        let (hit, load_more_clicked) = render_tracks_virtualized(
             ui,
-            "motly_likes_grid_scroll",
-            "lk_grid",
+            *track_layout,
+            "motly_likes_virt_scroll",
+            "lk_virt",
             visible_indices.len(),
             |display_idx| {
                 visible_indices
                     .get(display_idx)
                     .and_then(|&orig_idx| tracks.get(orig_idx))
-                    .map(|t| (t, None))
+                    .map(|t| (t, None, None))
             },
             current_id,
             is_playing,
+            active_pos_secs,
             artwork,
+            waveform,
             accent,
             time,
             lang,
@@ -1252,7 +1315,7 @@ fn render_likes_tab(
                 .get(display_idx)
                 .and_then(|&orig_idx| tracks.get(orig_idx))
             {
-                action.apply_track_action(track, r, || {
+                action.apply_track_action(track, current_id, r, || {
                     let list: Vec<Track> = visible_indices
                         .iter()
                         .filter_map(|&i| tracks.get(i).cloned())
@@ -1289,7 +1352,7 @@ fn render_likes_tab(
                     time,
                     lang,
                 );
-                action.apply_track_action(track, r, || {
+                action.apply_track_action(track, current_id, r, || {
                     let list: Vec<Track> = visible_indices
                         .iter()
                         .filter_map(|&i| tracks.get(i).cloned())
@@ -1333,7 +1396,10 @@ fn render_discover_mix_shelf(
         accent,
         |ui| {
             for (idx, mix) in shelf.items.iter().enumerate() {
-                if mix.system_urn.is_none() && mix.seed_tracks.is_empty() {
+                if mix.system_urn.is_none()
+                    && mix.playlist_id.is_none()
+                    && mix.seed_tracks.is_empty()
+                {
                     continue;
                 }
                 let (open, play) = web_shelf_card(
@@ -1373,9 +1439,11 @@ fn render_discover_tab(
     error: Option<&str>,
     current_id: Option<u64>,
     is_playing: bool,
+    active_pos_secs: f64,
     compact: bool,
     track_layout: &mut TrackLayout,
     artwork: &mut ArtworkCache,
+    waveform: &mut WaveformCache,
     accent: Color32,
     time: f64,
     lang: Language,
@@ -1400,38 +1468,19 @@ fn render_discover_tab(
             pl_tracks_busy,
             current_id,
             is_playing,
+            active_pos_secs,
             compact,
             track_layout,
             artwork,
+            waveform,
             accent,
             time,
             lang,
         );
-        if d.layout_changed {
-            action.track_layout_changed = true;
-        }
         if d.back {
             action.close_discover_playlist = true;
         }
-        if let Some(cid) = d.open_creator {
-            action.open_artist = Some(cid);
-        }
-        if let Some(list) = d.play_all {
-            action.play_track_in_list = Some((0, list));
-        }
-        if let Some(list) = d.play_shuffled {
-            action.play_shuffled_list = Some(list);
-        }
-        if let Some(pair) = d.play_track_at {
-            action.play_track_in_list = Some(pair);
-        }
-        action.toggle_like = d.toggle_like;
-        action.enqueue_track = d.enqueue_track;
-        action.play_next_track = d.play_next_track;
-        action.copy_track_link = d.copy_track_link;
-        if let Some(aid) = d.open_artist {
-            action.open_artist = Some(aid);
-        }
+        action.apply_playlist_detail(d);
         return;
     }
 
@@ -1690,14 +1739,16 @@ fn render_discover_tab(
                 tracks,
                 current_id,
                 is_playing,
+                active_pos_secs,
                 compact,
                 artwork,
+                waveform,
                 accent,
                 time,
                 lang,
             ) {
                 if let Some(track) = tracks.get(idx) {
-                    action.apply_track_action(track, r, || (idx, tracks.to_vec()));
+                    action.apply_track_action(track, current_id, r, || (idx, tracks.to_vec()));
                 }
             }
             ui.add_space(20.0);
@@ -1722,9 +1773,11 @@ fn render_playlists_tab(
     import_error: Option<&str>,
     current_id: Option<u64>,
     is_playing: bool,
+    active_pos_secs: f64,
     compact: bool,
     track_layout: &mut TrackLayout,
     artwork: &mut ArtworkCache,
+    waveform: &mut WaveformCache,
     accent: Color32,
     time: f64,
     lang: Language,
@@ -1741,41 +1794,22 @@ fn render_playlists_tab(
             busy,
             current_id,
             is_playing,
+            active_pos_secs,
             compact,
             track_layout,
             artwork,
+            waveform,
             accent,
             time,
             lang,
         );
-        if d.layout_changed {
-            action.track_layout_changed = true;
-        }
         if d.back {
             action.close_playlist = true;
         }
         if let Some(pid) = d.delete_playlist {
             action.delete_imported_playlist = Some(pid);
         }
-        if let Some(cid) = d.open_creator {
-            action.open_artist = Some(cid);
-        }
-        if let Some(list) = d.play_all {
-            action.play_track_in_list = Some((0, list));
-        }
-        if let Some(list) = d.play_shuffled {
-            action.play_shuffled_list = Some(list);
-        }
-        if let Some(pair) = d.play_track_at {
-            action.play_track_in_list = Some(pair);
-        }
-        action.toggle_like = d.toggle_like;
-        action.enqueue_track = d.enqueue_track;
-        action.play_next_track = d.play_next_track;
-        action.copy_track_link = d.copy_track_link;
-        if let Some(aid) = d.open_artist {
-            action.open_artist = Some(aid);
-        }
+        action.apply_playlist_detail(d);
         return;
     }
 

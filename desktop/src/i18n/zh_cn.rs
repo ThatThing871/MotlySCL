@@ -201,7 +201,7 @@ pub(super) static STRINGS: Strings = Strings {
     manual_heading: "直接输入 oauth_token / 智能粘贴（任意浏览器 F12）",
     manual_step1: "1. 在浏览器中打开 soundcloud.com 并登录账号。",
     manual_step2: "2. 按 F12 -> Application (Chrome/Edge) 或 Storage (Firefox) -> Cookies -> https://soundcloud.com。",
-    manual_step3: "3. 复制 oauth_token（以 2-... 开头），或直接粘贴 Cookie / cURL / JSON：",
+    manual_step3: "3. 复制 oauth_token（JWT eyJ... 或 2-...），或直接粘贴 Cookie / cURL / JSON：",
     show_token_btn: "显示",
     hide_token_btn: "隐藏",
     clear_input_btn: "清空",
@@ -423,4 +423,5 @@ pub(super) static STRINGS: Strings = Strings {
     mfy_taste_sub: "与你常听曲目风格相近的精选",
     layout_list_tip: "紧凑列表视图（96px 封面）",
     layout_grid_tip: "网页大图卡片视图（128px 封面）",
+    layout_wave_tip: "网页波形流视图（大图封面 + 交互式波形）",
 };

@@ -73,17 +73,27 @@ pub fn parse_play_history_tracks(val: &serde_json::Value) -> Vec<Track> {
 }
 
 impl SoundCloudClient {
-    /// Pulls recent SoundCloud web/mobile play history when signed in with a direct `oauth_token`.
-    /// Returns an empty list immediately (0 network calls) for OAuth 1-click and Guest sessions.
+    /// Pulls recent SoundCloud web/mobile play history when signed in with a direct `oauth_token`,
+    /// or best-effort via the authenticated `motly-auth-api` proxy (`/discover/play-history`)
+    /// for OAuth 1-click sessions. Returns an empty list cleanly on Guest or upstream rejection.
     pub async fn fetch_play_history(&self) -> Result<Vec<Track>, String> {
-        if !self.has_direct_token().await {
-            return Ok(Vec::new());
+        if self.has_direct_token().await {
+            let url = format!(
+                "{SC_API_V2}/me/play-history/tracks?limit={PLAY_HISTORY_LIMIT}&linked_partitioning=1"
+            );
+            let val: serde_json::Value = self.api_request_json(Method::GET, &url).await?;
+            return Ok(parse_play_history_tracks(&val));
         }
-        let url = format!(
-            "{SC_API_V2}/me/play-history/tracks?limit={PLAY_HISTORY_LIMIT}&linked_partitioning=1"
-        );
-        let val: serde_json::Value = self.api_request_json(Method::GET, &url).await?;
-        Ok(parse_play_history_tracks(&val))
+        if self.current_session_id().await.is_some() {
+            let path = format!("/discover/play-history?limit={PLAY_HISTORY_LIMIT}");
+            if let Ok(val) = self
+                .scnative_request_json::<serde_json::Value>(Method::GET, &path, None)
+                .await
+            {
+                return Ok(parse_play_history_tracks(&val));
+            }
+        }
+        Ok(Vec::new())
     }
 
     /// Sends one ultra-lightweight (~300 byte, 0 audio bytes) play signal for a track played

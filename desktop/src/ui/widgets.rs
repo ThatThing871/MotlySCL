@@ -23,13 +23,15 @@ use crate::playback_progress::PlaybackProgressStore;
 use crate::ui::display_text::{display_rich_text, display_text, display_tooltip, elided_text};
 use crate::ui::icons::{
     paint_heart, paint_heart_scaled, paint_lucide, paint_music_placeholder, paint_pause,
-    paint_play, LUCIDE_LAYOUT_GRID, LUCIDE_LIST, LUCIDE_PLUS, LUCIDE_X,
+    paint_play, LUCIDE_AUDIO_LINES, LUCIDE_LAYOUT_GRID, LUCIDE_LIST, LUCIDE_PLUS, LUCIDE_X,
 };
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, format_duration_ms, glass, lerp_color, regular, semibold,
     shade, spring_scale, with_alpha, AMBER_PREVIEW, BG_BASE, ERROR_RED, GREEN_GO, TEXT_MUTED,
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use crate::ui::wave_card::{render_track_wave, render_track_wave_virtualized};
+use crate::waveform::WaveformCache;
 
 thread_local! {
     static FRAME_PROGRESS_STORE: RefCell<Option<Arc<Mutex<PlaybackProgressStore>>>> =
@@ -57,7 +59,7 @@ impl Drop for FrameProgressGuard {
     }
 }
 
-fn query_track_progress(track_id: u64) -> Option<(f32, bool)> {
+pub(crate) fn query_track_progress(track_id: u64) -> Option<(f32, bool)> {
     FRAME_PROGRESS_STORE.with(|slot| {
         let borrow = slot.borrow();
         let store = borrow.as_ref()?;
@@ -744,6 +746,8 @@ pub fn quality_pill(
 #[derive(Default)]
 pub struct TrackRowAction {
     pub play: bool,
+    pub toggle_play_pause: bool,
+    pub seek_fraction: Option<f32>,
     pub play_next: bool,
     pub toggle_like: bool,
     pub enqueue: bool,
@@ -757,6 +761,8 @@ pub struct TrackRowAction {
 impl TrackRowAction {
     pub fn any_triggered(&self) -> bool {
         self.play
+            || self.toggle_play_pause
+            || self.seek_fraction.is_some()
             || self.play_next
             || self.toggle_like
             || self.enqueue
@@ -766,67 +772,170 @@ impl TrackRowAction {
             || self.open_artist.is_some()
             || self.copy_link
     }
+
+    pub fn resolved_seek_secs(&self, track: &Track) -> Option<f64> {
+        let frac = self.seek_fraction?;
+        Some((track.duration_ms as f64 / 1000.0) * f64::from(frac.clamp(0.0, 0.995)))
+    }
 }
 
-/// Shared right-click context menu for both List rows (`track_row_with_repost`)
-/// and Web-style Grid cards (`track_grid_card`).
-fn render_track_context_menu(
-    resp: &egui::Response,
+/// Shared track-level actions emitted by list, grid, and wave views.
+#[derive(Default)]
+pub struct TrackListActions {
+    pub play_track_in_list: Option<(usize, Vec<Track>)>,
+    pub play_track_in_list_at: Option<(usize, Vec<Track>, f64)>,
+    pub toggle_play_pause: bool,
+    pub seek_current_secs: Option<f64>,
+    pub toggle_like: Option<(u64, bool)>,
+    pub enqueue_track: Option<Track>,
+    pub play_next_track: Option<Track>,
+    pub copy_track_link: Option<String>,
+    pub open_artist: Option<u64>,
+}
+
+impl TrackListActions {
+    pub fn apply(
+        &mut self,
+        track: &Track,
+        current_id: Option<u64>,
+        r: TrackRowAction,
+        make_queue: impl FnOnce() -> (usize, Vec<Track>),
+    ) {
+        if r.toggle_play_pause {
+            self.toggle_play_pause = true;
+        } else if let Some(secs) = r.resolved_seek_secs(track) {
+            if current_id == Some(track.id) {
+                self.seek_current_secs = Some(secs);
+            } else {
+                let (idx, list) = make_queue();
+                self.play_track_in_list_at = Some((idx, list, secs));
+            }
+        } else if r.play {
+            self.play_track_in_list = Some(make_queue());
+        }
+        if r.toggle_like {
+            self.toggle_like = Some((track.id, !track.liked));
+        }
+        if r.enqueue {
+            self.enqueue_track = Some(track.clone());
+        }
+        if r.play_next {
+            self.play_next_track = Some(track.clone());
+        }
+        if r.copy_link {
+            self.copy_track_link = track.permalink_url.clone();
+        }
+        if let Some(aid) = r.open_artist {
+            self.open_artist = Some(aid);
+        }
+    }
+}
+
+/// Paints the subtle YouTube-style resume bar along the bottom edge of square track artwork.
+pub(crate) fn paint_cover_resume_bar(
+    painter: &Painter,
+    art_r: Rect,
+    track_id: u64,
+    accent: Color32,
+) {
+    if let Some((frac, _completed)) = query_track_progress(track_id) {
+        let bar_h = 2.5;
+        let bar_bg = Rect::from_min_max(
+            pos2(art_r.left() + 4.0, art_r.bottom() - bar_h - 3.0),
+            pos2(art_r.right() - 4.0, art_r.bottom() - 3.0),
+        );
+        painter.rect_filled(bar_bg, CornerRadius::same(2), shade(0.50));
+        let fill_w = (bar_bg.width() * frac.clamp(0.0, 1.0)).max(2.0);
+        painter.rect_filled(
+            Rect::from_min_size(bar_bg.min, vec2(fill_w, bar_h)),
+            CornerRadius::same(2),
+            accent,
+        );
+    }
+}
+
+/// Paints a compact repost badge pill at the top-left corner of square track artwork.
+pub(crate) fn paint_cover_repost_badge(painter: &Painter, art_r: Rect, badge: Option<&str>) {
+    if let Some(badge) = badge {
+        let bg_g = painter.layout_no_wrap(badge.to_string(), bold(9.0), Color32::WHITE);
+        let pill_r = Rect::from_min_size(
+            pos2(art_r.left() + 6.0, art_r.top() + 6.0),
+            bg_g.size() + vec2(10.0, 5.0),
+        );
+        painter.rect_filled(pill_r, CornerRadius::same(6), shade(0.66));
+        painter.galley(pill_r.center() - bg_g.size() * 0.5, bg_g, Color32::WHITE);
+    }
+}
+
+/// Shared track menu items rendered inside both right-click context menus and the Wave `•••` menu.
+pub(crate) fn render_track_context_menu_items(
+    ui: &mut Ui,
     track: &Track,
     show_remove: bool,
     lang: Language,
     act: &mut TrackRowAction,
 ) {
     let s = tr(lang);
+    ui.set_min_width(188.0);
+    if ui.button(s.ctx_play_now).clicked() {
+        act.play = true;
+        ui.close();
+    }
+    if ui.button(s.ctx_play_next).clicked() {
+        act.play_next = true;
+        ui.close();
+    }
+    if show_remove {
+        if ui.button(s.ctx_move_up).clicked() {
+            act.move_up = true;
+            ui.close();
+        }
+        if ui.button(s.ctx_move_down).clicked() {
+            act.move_down = true;
+            ui.close();
+        }
+        if ui.button(s.remove_from_queue_tip).clicked() {
+            act.remove = true;
+            ui.close();
+        }
+    } else if ui.button(s.add_to_queue_tip).clicked() {
+        act.enqueue = true;
+        ui.close();
+    }
+    ui.separator();
+    let like_lbl = if track.liked {
+        s.unlike_track_tip
+    } else {
+        s.like_track_tip
+    };
+    if ui.button(like_lbl).clicked() {
+        act.toggle_like = true;
+        ui.close();
+    }
+    if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
+        if ui.button(s.ctx_view_artist).clicked() {
+            act.open_artist = Some(aid);
+            ui.close();
+        }
+    }
+    if track.permalink_url.as_deref().is_some_and(|u| !u.is_empty())
+        && ui.button(s.ctx_copy_link).clicked()
+    {
+        act.copy_link = true;
+        ui.close();
+    }
+}
+
+/// Shared right-click context menu for List rows, Web Grid cards, and Wave Stream cards.
+pub(crate) fn render_track_context_menu(
+    resp: &egui::Response,
+    track: &Track,
+    show_remove: bool,
+    lang: Language,
+    act: &mut TrackRowAction,
+) {
     resp.context_menu(|ui| {
-        ui.set_min_width(188.0);
-        if ui.button(s.ctx_play_now).clicked() {
-            act.play = true;
-            ui.close();
-        }
-        if ui.button(s.ctx_play_next).clicked() {
-            act.play_next = true;
-            ui.close();
-        }
-        if show_remove {
-            if ui.button(s.ctx_move_up).clicked() {
-                act.move_up = true;
-                ui.close();
-            }
-            if ui.button(s.ctx_move_down).clicked() {
-                act.move_down = true;
-                ui.close();
-            }
-            if ui.button(s.remove_from_queue_tip).clicked() {
-                act.remove = true;
-                ui.close();
-            }
-        } else if ui.button(s.add_to_queue_tip).clicked() {
-            act.enqueue = true;
-            ui.close();
-        }
-        ui.separator();
-        let like_lbl = if track.liked {
-            s.unlike_track_tip
-        } else {
-            s.like_track_tip
-        };
-        if ui.button(like_lbl).clicked() {
-            act.toggle_like = true;
-            ui.close();
-        }
-        if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
-            if ui.button(s.ctx_view_artist).clicked() {
-                act.open_artist = Some(aid);
-                ui.close();
-            }
-        }
-        if track.permalink_url.as_deref().is_some_and(|u| !u.is_empty())
-            && ui.button(s.ctx_copy_link).clicked()
-        {
-            act.copy_link = true;
-            ui.close();
-        }
+        render_track_context_menu_items(ui, track, show_remove, lang, act);
     });
 }
 
@@ -1310,6 +1419,9 @@ pub struct PlaylistDetailAction {
     pub play_all: Option<Vec<Track>>,
     pub play_shuffled: Option<Vec<Track>>,
     pub play_track_at: Option<(usize, Vec<Track>)>,
+    pub play_track_at_secs: Option<(usize, Vec<Track>, f64)>,
+    pub toggle_play_pause: bool,
+    pub seek_current_secs: Option<f64>,
     pub toggle_like: Option<(u64, bool)>,
     pub enqueue_track: Option<Track>,
     pub play_next_track: Option<Track>,
@@ -1318,7 +1430,8 @@ pub struct PlaylistDetailAction {
     pub layout_changed: bool,
 }
 
-/// Compact corner pill toggle switching between Compact List (`96px`) and Web Grid (`128px`).
+/// Compact 3-segment corner pill toggle switching between Compact List (`96px`),
+/// Web Grid (`128px`), and Web Wave Stream (`132px` + interactive waveform).
 pub fn layout_mode_toggle(
     ui: &mut Ui,
     layout: &mut TrackLayout,
@@ -1327,7 +1440,7 @@ pub fn layout_mode_toggle(
 ) -> bool {
     let s = tr(lang);
     let mut changed = false;
-    let total_sz = vec2(62.0, 28.0);
+    let total_sz = vec2(92.0, 28.0);
     let (pill_r, _) = ui.allocate_exact_size(total_sz, Sense::hover());
     ui.painter()
         .rect_filled(pill_r, CornerRadius::same(14), glass(0.07));
@@ -1338,77 +1451,50 @@ pub fn layout_mode_toggle(
         StrokeKind::Inside,
     );
 
-    let list_r = Rect::from_min_size(
-        pos2(pill_r.left() + 2.0, pill_r.top() + 2.0),
-        vec2(28.0, 24.0),
-    );
-    let grid_r = Rect::from_min_size(
-        pos2(pill_r.left() + 32.0, pill_r.top() + 2.0),
-        vec2(28.0, 24.0),
-    );
+    let segments = [
+        (TrackLayout::List, "motly_layout_list", LUCIDE_LIST, s.layout_list_tip, 2.0_f32),
+        (
+            TrackLayout::Grid,
+            "motly_layout_grid",
+            LUCIDE_LAYOUT_GRID,
+            s.layout_grid_tip,
+            32.0_f32,
+        ),
+        (
+            TrackLayout::Wave,
+            "motly_layout_wave",
+            LUCIDE_AUDIO_LINES,
+            s.layout_wave_tip,
+            62.0_f32,
+        ),
+    ];
 
-    let list_resp = ui
-        .interact(list_r, ui.id().with("motly_layout_list"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(s.layout_list_tip);
-    let grid_resp = ui
-        .interact(grid_r, ui.id().with("motly_layout_grid"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(s.layout_grid_tip);
-
-    let is_list = *layout == TrackLayout::List;
-    if is_list {
-        ui.painter().rect_filled(
-            list_r,
-            CornerRadius::same(12),
-            with_alpha(accent, 0.28),
+    for (mode, id_key, icon_path, tip, dx) in segments {
+        let seg_r = Rect::from_min_size(pos2(pill_r.left() + dx, pill_r.top() + 2.0), vec2(28.0, 24.0));
+        let resp = ui
+            .interact(seg_r, ui.id().with(id_key), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tip);
+        let active = *layout == mode;
+        if active {
+            ui.painter()
+                .rect_filled(seg_r, CornerRadius::same(12), with_alpha(accent, 0.28));
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(seg_r, CornerRadius::same(12), glass(0.10));
+        }
+        paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            icon_path,
+            seg_r.center(),
+            13.5,
+            if active { Color32::WHITE } else { TEXT_SECONDARY },
         );
-    } else if list_resp.hovered() {
-        ui.painter()
-            .rect_filled(list_r, CornerRadius::same(12), glass(0.10));
-    }
-    paint_lucide(
-        ui.ctx(),
-        ui.painter(),
-        LUCIDE_LIST,
-        list_r.center(),
-        13.5,
-        if is_list {
-            Color32::WHITE
-        } else {
-            TEXT_SECONDARY
-        },
-    );
-
-    if !is_list {
-        ui.painter().rect_filled(
-            grid_r,
-            CornerRadius::same(12),
-            with_alpha(accent, 0.28),
-        );
-    } else if grid_resp.hovered() {
-        ui.painter()
-            .rect_filled(grid_r, CornerRadius::same(12), glass(0.10));
-    }
-    paint_lucide(
-        ui.ctx(),
-        ui.painter(),
-        LUCIDE_LAYOUT_GRID,
-        grid_r.center(),
-        13.5,
-        if !is_list {
-            Color32::WHITE
-        } else {
-            TEXT_SECONDARY
-        },
-    );
-
-    if list_resp.clicked() && *layout != TrackLayout::List {
-        *layout = TrackLayout::List;
-        changed = true;
-    } else if grid_resp.clicked() && *layout != TrackLayout::Grid {
-        *layout = TrackLayout::Grid;
-        changed = true;
+        if resp.clicked() && *layout != mode {
+            *layout = mode;
+            changed = true;
+        }
     }
     changed
 }
@@ -1475,37 +1561,8 @@ pub fn track_grid_card(
         );
     }
 
-    // Subtle YouTube-style resume bar along bottom edge of cover art
-    if let Some((frac, _completed)) = query_track_progress(track.id) {
-        let bar_h = 2.5;
-        let bar_bg = Rect::from_min_max(
-            pos2(art_r.left() + 4.0, art_r.bottom() - bar_h - 3.0),
-            pos2(art_r.right() - 4.0, art_r.bottom() - 3.0),
-        );
-        ui.painter()
-            .rect_filled(bar_bg, CornerRadius::same(2), shade(0.50));
-        let fill_w = (bar_bg.width() * frac).max(2.0);
-        ui.painter().rect_filled(
-            Rect::from_min_size(bar_bg.min, vec2(fill_w, bar_h)),
-            CornerRadius::same(2),
-            accent,
-        );
-    }
-
-    // Repost badge pill at top-left of cover when applicable
-    if let Some(badge) = repost_badge {
-        let bg_g = ui
-            .painter()
-            .layout_no_wrap(badge.to_string(), bold(9.0), Color32::WHITE);
-        let pill_r = Rect::from_min_size(
-            pos2(art_r.left() + 6.0, art_r.top() + 6.0),
-            bg_g.size() + vec2(10.0, 5.0),
-        );
-        ui.painter()
-            .rect_filled(pill_r, CornerRadius::same(6), shade(0.66));
-        ui.painter()
-            .galley(pill_r.center() - bg_g.size() * 0.5, bg_g, Color32::WHITE);
-    }
+    paint_cover_resume_bar(ui.painter(), art_r, track.id, accent);
+    paint_cover_repost_badge(ui.painter(), art_r, repost_badge);
 
     // Floating heart button in top-right corner of cover (visible on hover or when liked)
     let heart_c = pos2(art_r.right() - 16.0, art_r.top() + 16.0);
@@ -1777,7 +1834,67 @@ where
     (hit, load_more_clicked)
 }
 
-/// Renders a slice of tracks using either the Web-style Grid layout or compact List rows,
+/// Unified virtualized Grid / Wave dispatcher (`ScrollArea::show_rows`, zero track clones)
+/// shared across Liked Tracks and Following Feed.
+#[allow(clippy::too_many_arguments)]
+pub fn render_tracks_virtualized<'a, F>(
+    ui: &mut Ui,
+    layout: TrackLayout,
+    scroll_id: impl std::hash::Hash,
+    id_prefix: impl std::hash::Hash + Copy,
+    count: usize,
+    mut get_item: F,
+    current_id: Option<u64>,
+    is_playing: bool,
+    active_pos_secs: f64,
+    artwork: &mut ArtworkCache,
+    waveform: &mut WaveformCache,
+    accent: Color32,
+    time: f64,
+    lang: Language,
+    load_more_label: Option<&str>,
+    load_more_busy: bool,
+) -> (Option<(usize, TrackRowAction)>, bool)
+where
+    F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
+{
+    if layout == TrackLayout::Wave {
+        render_track_wave_virtualized(
+            ui,
+            (scroll_id, "wave"),
+            (id_prefix, "wave"),
+            count,
+            get_item,
+            current_id,
+            is_playing,
+            active_pos_secs,
+            artwork,
+            waveform,
+            accent,
+            lang,
+            load_more_label,
+            load_more_busy,
+        )
+    } else {
+        render_track_grid_virtualized(
+            ui,
+            (scroll_id, "grid"),
+            (id_prefix, "grid"),
+            count,
+            |idx| get_item(idx).map(|(t, badge, _)| (t, badge)),
+            current_id,
+            is_playing,
+            artwork,
+            accent,
+            time,
+            lang,
+            load_more_label,
+            load_more_busy,
+        )
+    }
+}
+
+/// Renders a slice of tracks using Compact List rows, Web Grid cards, or Web Wave Stream cards,
 /// returning the first triggered `(index, TrackRowAction)` if any user action occurred.
 #[allow(clippy::too_many_arguments)]
 pub fn render_tracks_in_layout(
@@ -1787,38 +1904,54 @@ pub fn render_tracks_in_layout(
     tracks: &[Track],
     current_id: Option<u64>,
     is_playing: bool,
+    active_pos_secs: f64,
     compact: bool,
     artwork: &mut ArtworkCache,
+    waveform: &mut WaveformCache,
     accent: Color32,
     time: f64,
     lang: Language,
 ) -> Option<(usize, TrackRowAction)> {
-    if layout == TrackLayout::Grid {
-        return render_track_grid(
+    match layout {
+        TrackLayout::Grid => render_track_grid(
             ui, id_prefix, tracks, None, current_id, is_playing, artwork, accent, time, lang,
-        );
-    }
-    let mut hit: Option<(usize, TrackRowAction)> = None;
-    for (idx, track) in tracks.iter().enumerate() {
-        let r = track_row(
+        ),
+        TrackLayout::Wave => render_track_wave(
             ui,
-            (id_prefix, idx, track.id),
-            idx,
-            track,
-            current_id == Some(track.id),
+            id_prefix,
+            tracks,
+            current_id,
             is_playing,
-            false,
-            compact,
+            active_pos_secs,
             artwork,
+            waveform,
             accent,
-            time,
             lang,
-        );
-        if r.any_triggered() {
-            hit = Some((idx, r));
+        ),
+        TrackLayout::List => {
+            let mut hit: Option<(usize, TrackRowAction)> = None;
+            for (idx, track) in tracks.iter().enumerate() {
+                let r = track_row(
+                    ui,
+                    (id_prefix, idx, track.id),
+                    idx,
+                    track,
+                    current_id == Some(track.id),
+                    is_playing,
+                    false,
+                    compact,
+                    artwork,
+                    accent,
+                    time,
+                    lang,
+                );
+                if r.any_triggered() {
+                    hit = Some((idx, r));
+                }
+            }
+            hit
         }
     }
-    hit
 }
 
 /// Shared Playlist / Album detail hero and scrollable tracklist view.
@@ -1831,9 +1964,11 @@ pub fn render_playlist_detail(
     busy: bool,
     current_id: Option<u64>,
     is_playing: bool,
+    active_pos_secs: f64,
     compact: bool,
     track_layout: &mut TrackLayout,
     artwork: &mut ArtworkCache,
+    waveform: &mut WaveformCache,
     accent: Color32,
     time: f64,
     lang: Language,
@@ -1968,14 +2103,24 @@ pub fn render_playlist_detail(
                 &pl.tracks,
                 current_id,
                 is_playing,
+                active_pos_secs,
                 compact,
                 artwork,
+                waveform,
                 accent,
                 time,
                 lang,
             ) {
                 if let Some(t) = pl.tracks.get(i) {
-                    if r.play {
+                    if r.toggle_play_pause {
+                        act.toggle_play_pause = true;
+                    } else if let Some(secs) = r.resolved_seek_secs(t) {
+                        if current_id == Some(t.id) {
+                            act.seek_current_secs = Some(secs);
+                        } else {
+                            act.play_track_at_secs = Some((i, pl.tracks.clone(), secs));
+                        }
+                    } else if r.play {
                         act.play_track_at = Some((i, pl.tracks.clone()));
                     }
                     if r.toggle_like {

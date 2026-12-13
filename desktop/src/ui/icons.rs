@@ -60,6 +60,11 @@ pub const LUCIDE_BOOKMARK: &str = "M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 
 pub const LUCIDE_EDIT: &str = "M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z";
 pub const LUCIDE_LIST: &str = "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01";
 pub const LUCIDE_LAYOUT_GRID: &str = "M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z";
+pub const LUCIDE_AUDIO_LINES: &str = "M2 10v3M6 6v11M10 3v18M14 8v7M18 5v13M22 10v3";
+pub const LUCIDE_REPEAT_2: &str =
+    "M2 9l3-3 3 3M5 6v9a3 3 0 0 0 3 3h3M22 15l-3 3-3-3M19 18V9a3 3 0 0 0-3-3h-3";
+pub const LUCIDE_MESSAGE_SQUARE: &str =
+    "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z";
 
 // ── SVG Path Flattening + 4× Supersampled Coverage Rasterizer ─────────────────
 

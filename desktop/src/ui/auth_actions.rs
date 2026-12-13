@@ -129,6 +129,7 @@ impl MotlyApp {
         self.likes_filtered_cache = None;
         self.likes_next_href = None;
         self.likes_busy = false;
+        self.waveform.clear();
         self.clear_feed_state();
         self.playlists_busy = false;
         self.playlists = self.imported_playlists.clone();
@@ -175,6 +176,7 @@ impl MotlyApp {
         self.likes_filtered_cache = None;
         self.likes_next_href = None;
         self.likes_busy = false;
+        self.waveform.clear();
         self.clear_feed_state();
         self.playlists_busy = false;
         self.import_cancel.store(true, Ordering::Release);

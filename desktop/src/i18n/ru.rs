@@ -201,7 +201,7 @@ pub(super) static STRINGS: Strings = Strings {
     manual_heading: "Прямой oauth_token / Умная вставка (любой браузер через F12)",
     manual_step1: "1. Откройте soundcloud.com и войдите в аккаунт.",
     manual_step2: "2. Нажмите F12 -> Application (Chrome/Edge) или Storage (Firefox) -> Cookies -> https://soundcloud.com.",
-    manual_step3: "3. Скопируйте oauth_token (начинается с 2-...) или вставьте заголовок Cookie / cURL / JSON ниже:",
+    manual_step3: "3. Скопируйте oauth_token (JWT eyJ... или 2-...) или вставьте заголовок Cookie / cURL / JSON ниже:",
     show_token_btn: "Показать",
     hide_token_btn: "Скрыть",
     clear_input_btn: "Очистить",
@@ -423,4 +423,5 @@ pub(super) static STRINGS: Strings = Strings {
     mfy_taste_sub: "Треки, похожие на то, что вы слушаете",
     layout_list_tip: "Компактный список (обложки 96px)",
     layout_grid_tip: "Крупные веб-карточки (обложки 128px)",
+    layout_wave_tip: "Веб-поток с волной (крупная обложка + интерактивная волна)",
 };

@@ -301,6 +301,12 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
             permalink_url: Some(format!("https://soundcloud.com/motlyscl/track-{id}")),
             track_authorization: None,
             created_at: Some("2024-06-15T12:00:00Z".to_string()),
+            genre: Some("Electronic".to_string()),
+            waveform_url: None,
+            playback_count: 42_500 + (id % 90_000),
+            likes_count: 1_150 + (id % 4_500),
+            reposts_count: 88 + (id % 320),
+            comment_count: 14 + (id % 95),
             is_go_plus: go,
             liked,
         }

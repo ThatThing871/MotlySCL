@@ -319,9 +319,10 @@ impl SoundCloudClient {
             };
             return Err((Some(status), detail));
         }
-        resp.json::<T>()
+        let bytes = read_bounded_json_bytes(resp)
             .await
-            .map_err(|e| (Some(status), format!("JSON decode error: {e}")))
+            .map_err(|e| (Some(status), e))?;
+        decode_json_body::<T>(status, &bytes).map_err(|e| (Some(status), e))
     }
 
     async fn send_empty_with_cid(
@@ -373,10 +374,11 @@ impl SoundCloudClient {
             req = req.header(CONTENT_TYPE, "application/json").json(b);
         }
         match req.send().await {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<T>()
-                .await
-                .map_err(|e| format!("JSON decode error: {e}")),
+            Ok(resp) if resp.status().is_success() => {
+                let status = resp.status();
+                let bytes = read_bounded_json_bytes(resp).await?;
+                decode_json_body::<T>(status, &bytes)
+            }
             Ok(resp) => Err(format!("HTTP {}", resp.status())),
             Err(e) => Err(format!("Network error: {e}")),
         }
@@ -407,6 +409,39 @@ impl SoundCloudClient {
             Err(e) => Err(format!("Network error: {e}")),
         }
     }
+}
+
+const MAX_API_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_bounded_json_bytes(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Network error reading response body: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_API_JSON_BYTES {
+            return Err("Response body exceeded 16 MiB safety limit".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn decode_json_body<T: DeserializeOwned>(status: StatusCode, bytes: &[u8]) -> Result<T, String> {
+    serde_json::from_slice::<T>(bytes).map_err(|e| {
+        let preview: String = String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
+            .chars()
+            .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+            .take(120)
+            .collect();
+        let trimmed = preview.trim();
+        if trimmed.is_empty() {
+            format!("JSON decode error (HTTP {status}): {e}")
+        } else {
+            format!("JSON decode error (HTTP {status}): {e} ({trimmed})")
+        }
+    })
 }
 
 /// Strictly validates that `url` uses the `https://` scheme without whitespace

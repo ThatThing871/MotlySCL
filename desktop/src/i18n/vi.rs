@@ -201,7 +201,7 @@ pub(super) static STRINGS: Strings = Strings {
     manual_heading: "Nhập trực tiếp oauth_token / Dán thông minh (Mọi trình duyệt qua F12)",
     manual_step1: "1. Mở soundcloud.com trên trình duyệt và đăng nhập tài khoản của bạn.",
     manual_step2: "2. Nhấn F12 -> Application (Chrome/Edge/Brave) hoặc Storage (Firefox) -> Cookies -> https://soundcloud.com.",
-    manual_step3: "3. Sao chép giá trị oauth_token (bắt đầu bằng 2-...), hoặc dán cả chuỗi Cookie / lệnh cURL / JSON vào ô bên dưới:",
+    manual_step3: "3. Sao chép giá trị oauth_token (JWT eyJ... hoặc 2-...), hoặc dán cả chuỗi Cookie / lệnh cURL / JSON vào ô bên dưới:",
     show_token_btn: "Hiện",
     hide_token_btn: "Ẩn",
     clear_input_btn: "Xóa",
@@ -423,4 +423,5 @@ pub(super) static STRINGS: Strings = Strings {
     mfy_taste_sub: "Những bài giống hệt nhạc bạn hay nghe",
     layout_list_tip: "Dạng danh sách gọn (ảnh 96px)",
     layout_grid_tip: "Dạng thẻ lớn kiểu Web (ảnh 128px)",
+    layout_wave_tip: "Dạng sóng nhạc kiểu Web (ảnh lớn + waveform tương tác)",
 };

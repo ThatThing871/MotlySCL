@@ -40,7 +40,7 @@ pub struct UserProfile {
 }
 
 /// Core track metadata displayed in track lists and the player bar.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Track {
     pub id: u64,
     pub urn: String,
@@ -58,6 +58,18 @@ pub struct Track {
     pub track_authorization: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub waveform_url: Option<String>,
+    #[serde(default)]
+    pub playback_count: u64,
+    #[serde(default)]
+    pub likes_count: u64,
+    #[serde(default)]
+    pub reposts_count: u64,
+    #[serde(default)]
+    pub comment_count: u64,
     pub is_go_plus: bool,
     pub liked: bool,
 }

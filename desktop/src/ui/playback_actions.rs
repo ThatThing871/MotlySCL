@@ -44,11 +44,44 @@ impl MotlyApp {
         self.sync_headless();
     }
 
+    pub(super) fn play_selected_list_track(
+        &mut self,
+        idx: usize,
+        list: Vec<Track>,
+        explicit_start_secs: Option<f64>,
+    ) {
+        // When picking a single song from Search results, queue only that song and
+        // auto-populate SoundCloud Related Tracks ("Track Radio") instead of 25 search duplicates.
+        if !self.profile_view_open
+            && self.active_tab == NavTab::Search
+            && !self.search_results.is_empty()
+        {
+            if let Some(track) = list.get(idx).cloned() {
+                let seed_id = track.id;
+                self.queue = vec![track];
+                self.play_queue_at_start_secs(0, explicit_start_secs, explicit_start_secs.is_none());
+                self.trigger_related_radio(seed_id);
+            }
+        } else {
+            self.queue = list;
+            self.play_queue_at_start_secs(idx, explicit_start_secs, explicit_start_secs.is_none());
+        }
+    }
+
     pub(super) fn play_queue_at(&mut self, index: usize) {
         self.play_queue_at_opts(index, true);
     }
 
     pub(super) fn play_queue_at_opts(&mut self, index: usize, allow_resume: bool) {
+        self.play_queue_at_start_secs(index, None, allow_resume);
+    }
+
+    pub(super) fn play_queue_at_start_secs(
+        &mut self,
+        index: usize,
+        explicit_start_secs: Option<f64>,
+        allow_resume: bool,
+    ) {
         let Some(track) = self.queue.get(index).cloned() else {
             return;
         };
@@ -69,7 +102,9 @@ impl MotlyApp {
             }
         }
 
-        let start_offset_secs = if allow_resume
+        let start_offset_secs = if let Some(explicit) = explicit_start_secs {
+            explicit.max(0.0)
+        } else if allow_resume
             && self.config.enable_playback_progress
             && !(prev_snap.has_track && prev_active_meta.is_some_and(|(id, _)| id == track.id))
         {

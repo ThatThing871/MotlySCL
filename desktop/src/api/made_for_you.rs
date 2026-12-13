@@ -59,6 +59,8 @@ pub struct MadeForYouMix {
     pub artwork_url: Option<String>,
     /// Validated SoundCloud `soundcloud:system-playlists:...` URN when provided by `/mixed-selections`.
     pub system_urn: Option<String>,
+    /// Numeric SoundCloud playlist ID when `/mixed-selections` returns a curated `kind: "playlist"` card.
+    pub playlist_id: Option<u64>,
     /// User seed tracks placed first in personalized mixes (same feel as SoundCloud Web).
     pub seed_tracks: Vec<Track>,
 }
@@ -68,6 +70,9 @@ pub struct MadeForYouMix {
 pub struct DiscoverShelf {
     pub title: String,
     pub subtitle: Option<String>,
+    /// `true` for account-personalized shelves (Daily, Weekly, More of what you like, Playback);
+    /// `false` for generic SoundCloud editorial shelves (*Curated by SoundCloud*, *Artists to watch*).
+    pub is_personalized: bool,
     pub items: Vec<MadeForYouMix>,
 }
 
@@ -183,11 +188,91 @@ pub fn assemble_personalized_mix_tracks(
     out
 }
 
-/// Parses authentic SoundCloud Discover shelves from `/mixed-selections`, preserving each
-/// shelf's title, optional description, and up to `MAX_CARDS_PER_SHELF` validated cards.
+/// Reranks a bucket of related tracks so candidates matching the user's seed genre(s)
+/// or carrying stronger engagement bubble up while maintaining diversity.
+pub fn rank_related_bucket(seeds: &[Track], bucket: Vec<Track>) -> Vec<Track> {
+    if bucket.len() <= 1 {
+        return bucket;
+    }
+    let base_score = bucket.len() as i64 * 2;
+    let seed_genres: HashSet<String> = seeds
+        .iter()
+        .filter_map(|t| t.genre.as_deref())
+        .map(|g| g.trim().to_ascii_lowercase())
+        .filter(|g| !g.is_empty())
+        .collect();
+    let seed_artists: HashSet<String> = seeds
+        .iter()
+        .map(|t| t.artist.trim().to_ascii_lowercase())
+        .filter(|a| !a.is_empty())
+        .collect();
+
+    let mut scored: Vec<(i64, usize, Track)> = bucket
+        .into_iter()
+        .enumerate()
+        .map(|(orig_idx, track)| {
+            let mut score: i64 = base_score.saturating_sub(orig_idx as i64 * 2);
+            if let Some(g) = track.genre.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+                if !g.is_empty() && seed_genres.contains(&g) {
+                    score += 40;
+                }
+            }
+            let artist_key = track.artist.trim().to_ascii_lowercase();
+            if !artist_key.is_empty() && seed_artists.contains(&artist_key) {
+                // Modest boost for same artist without flooding the entire mix.
+                score += 12;
+            }
+            if track.playback_count >= 50_000 {
+                score += 10;
+            } else if track.playback_count >= 5_000 {
+                score += 5;
+            }
+            if track.likes_count >= 1_000 {
+                score += 4;
+            }
+            (score, orig_idx, track)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, t)| t).collect()
+}
+
+fn looks_like_personalized_shelf(shelf: &serde_json::Value, shelf_title: &str) -> bool {
+    for key in ["urn", "id", "query_urn"] {
+        if let Some(raw) = shelf.get(key).and_then(|v| v.as_str()) {
+            let low = raw.to_ascii_lowercase();
+            if low.contains("personalized")
+                || low.contains("made-for")
+                || low.contains("made_for")
+                || low.contains("daily")
+                || low.contains("weekly")
+                || low.contains("playback")
+                || low.contains("replay")
+                || low.contains("mixed-for")
+            {
+                return true;
+            }
+        }
+    }
+    let low_title = shelf_title.to_ascii_lowercase();
+    low_title.contains("for you")
+        || low_title.contains("what you like")
+        || low_title.contains("daily")
+        || low_title.contains("weekly")
+        || low_title.contains("playback")
+        || low_title.contains("replay")
+        || low_title.contains("cho bạn")
+        || low_title.contains("bạn thích")
+}
+
+/// Parses authentic SoundCloud Discover shelves from `/mixed-selections`, supporting BOTH
+/// `system-playlist` URNs AND numeric curated `playlist` items while tagging personalized
+/// vs editorial shelves so personal taste always leads.
 pub fn parse_shelves_from_mixed_selections(val: &serde_json::Value) -> Vec<DiscoverShelf> {
     let mut shelves_out = Vec::new();
     let mut seen_urns = HashSet::new();
+    let mut seen_playlist_ids = HashSet::new();
     let Some(shelves) = val.get("collection").and_then(|v| v.as_array()) else {
         return shelves_out;
     };
@@ -213,21 +298,34 @@ pub fn parse_shelves_from_mixed_selections(val: &serde_json::Value) -> Vec<Disco
             .map(normalize_nfc)
             .filter(|d| !d.is_empty());
 
+        let mut is_personalized = looks_like_personalized_shelf(shelf, &shelf_title);
         let mut cards = Vec::new();
         for item in items {
-            let Some(raw_urn) = item
+            let raw_urn = item
                 .get("urn")
                 .and_then(|v| v.as_str())
-                .or_else(|| item.get("id").and_then(|v| v.as_str()))
-            else {
-                continue;
+                .or_else(|| item.get("id").and_then(|v| v.as_str()));
+            let system_urn = raw_urn.and_then(sanitize_system_playlist_urn);
+            let playlist_id = if system_urn.is_none() {
+                item.get("id")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&id| id > 0)
+            } else {
+                None
             };
-            let Some(urn) = sanitize_system_playlist_urn(raw_urn) else {
-                continue;
-            };
-            if !seen_urns.insert(urn.clone()) {
+
+            if let Some(ref urn) = system_urn {
+                if !seen_urns.insert(urn.clone()) {
+                    continue;
+                }
+            } else if let Some(pid) = playlist_id {
+                if !seen_playlist_ids.insert(pid) {
+                    continue;
+                }
+            } else {
                 continue;
             }
+
             let title_raw = item
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -236,11 +334,21 @@ pub fn parse_shelves_from_mixed_selections(val: &serde_json::Value) -> Vec<Disco
             if title.is_empty() {
                 continue;
             }
+            let has_made_for = item.get("made_for").is_some_and(|v| !v.is_null());
             let subtitle = item
                 .get("short_description")
                 .and_then(|v| v.as_str())
                 .or_else(|| item.get("description").and_then(|v| v.as_str()))
-                .or_else(|| item.get("made_for").and_then(|m| m.get("username")).and_then(|v| v.as_str()))
+                .or_else(|| {
+                    item.get("made_for")
+                        .and_then(|m| m.get("username"))
+                        .and_then(|v| v.as_str())
+                })
+                .or_else(|| {
+                    item.get("user")
+                        .and_then(|u| u.get("username"))
+                        .and_then(|v| v.as_str())
+                })
                 .map(normalize_nfc)
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| "SoundCloud".to_string());
@@ -262,7 +370,10 @@ pub fn parse_shelves_from_mixed_selections(val: &serde_json::Value) -> Vec<Disco
             );
 
             let lower_title = title.to_ascii_lowercase();
-            let lower_urn = urn.to_ascii_lowercase();
+            let lower_urn = system_urn
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let kind = if lower_title.contains("daily")
                 || lower_title.contains("upload")
                 || lower_urn.contains("daily")
@@ -277,12 +388,24 @@ pub fn parse_shelves_from_mixed_selections(val: &serde_json::Value) -> Vec<Disco
                 MadeForYouKind::SystemMix
             };
 
+            if has_made_for
+                || matches!(
+                    kind,
+                    MadeForYouKind::Daily
+                        | MadeForYouKind::Weekly
+                        | MadeForYouKind::PersonalizedTrack
+                )
+            {
+                is_personalized = true;
+            }
+
             cards.push(MadeForYouMix {
                 kind,
                 title,
                 subtitle,
                 artwork_url,
-                system_urn: Some(urn),
+                system_urn,
+                playlist_id,
                 seed_tracks: Vec::new(),
             });
             if cards.len() >= MAX_CARDS_PER_SHELF {
@@ -294,6 +417,7 @@ pub fn parse_shelves_from_mixed_selections(val: &serde_json::Value) -> Vec<Disco
             shelves_out.push(DiscoverShelf {
                 title: shelf_title,
                 subtitle: shelf_sub,
+                is_personalized,
                 items: cards,
             });
             if shelves_out.len() >= MAX_NATIVE_SHELVES {
@@ -350,6 +474,7 @@ fn build_more_like_cards(user_pool: &[Track]) -> Vec<MadeForYouMix> {
                 .clone()
                 .or_else(|| t.artist_avatar_url.clone()),
             system_urn: None,
+            playlist_id: None,
             seed_tracks: vec![t.clone()],
         })
         .collect()
@@ -395,6 +520,7 @@ fn build_artist_mix_cards(user_pool: &[Track], prefix: &str) -> Vec<MadeForYouMi
                 subtitle: format!("{prefix} · {first_title}"),
                 artwork_url: cover,
                 system_urn: None,
+                playlist_id: None,
                 seed_tracks: seeds,
             }
         })
@@ -427,12 +553,21 @@ pub fn build_discover_shelves(
             .any(|m| m.kind == MadeForYouKind::PersonalizedTrack)
     });
 
-    // 1. Native SoundCloud shelves first (authentic Web shelves).
+    let mut personalized_native: Vec<DiscoverShelf> = Vec::new();
+    let mut editorial_native: Vec<DiscoverShelf> = Vec::new();
     for shelf in native_shelves {
-        if !shelf.items.is_empty() {
-            out.push(shelf.clone());
+        if shelf.items.is_empty() {
+            continue;
+        }
+        if shelf.is_personalized {
+            personalized_native.push(shelf.clone());
+        } else {
+            editorial_native.push(shelf.clone());
         }
     }
+
+    // 1. Account-personalized native SoundCloud shelves first (authentic Web shelves).
+    out.extend(personalized_native);
 
     // 2. "More of what you like" (up to 12 single-track station mixes, like personalized-tracks::).
     if !has_native_personalized_tracks {
@@ -443,6 +578,7 @@ pub fn build_discover_shelves(
                 DiscoverShelf {
                     title: s.mfy_more_like_title.to_string(),
                     subtitle: None,
+                    is_personalized: true,
                     items: more_cards,
                 },
             );
@@ -503,6 +639,7 @@ pub fn build_discover_shelves(
                     .unwrap_or_else(|| seed_hint(&daily_seeds, s.mfy_daily_sub)),
                 artwork_url: cover_from(&daily_seeds, native_daily),
                 system_urn: native_daily.and_then(|m| m.system_urn.clone()),
+                playlist_id: native_daily.and_then(|m| m.playlist_id),
                 seed_tracks: daily_seeds,
             },
             MadeForYouMix {
@@ -513,6 +650,7 @@ pub fn build_discover_shelves(
                     .unwrap_or_else(|| seed_hint(&weekly_seeds, s.mfy_weekly_sub)),
                 artwork_url: cover_from(&weekly_seeds, native_weekly),
                 system_urn: native_weekly.and_then(|m| m.system_urn.clone()),
+                playlist_id: native_weekly.and_then(|m| m.playlist_id),
                 seed_tracks: weekly_seeds,
             },
             MadeForYouMix {
@@ -521,6 +659,7 @@ pub fn build_discover_shelves(
                 subtitle: seed_hint(&taste_seeds, s.mfy_taste_sub),
                 artwork_url: cover_from(&taste_seeds, None),
                 system_urn: None,
+                playlist_id: None,
                 seed_tracks: taste_seeds,
             },
         ];
@@ -530,9 +669,14 @@ pub fn build_discover_shelves(
         out.push(DiscoverShelf {
             title: s.mfy_section_title.to_string(),
             subtitle: None,
+            is_personalized: true,
             items: mfy_cards,
         });
     }
+
+    // 4. Generic SoundCloud editorial shelves (*Curated by SoundCloud*, *Artists to watch*)
+    //    always appear AFTER personalized shelves so user taste stays front-and-center.
+    out.extend(editorial_native);
 
     out
 }
@@ -612,8 +756,31 @@ impl SoundCloudClient {
             }
         }
 
-        // 2. Hybrid personalized mix via official SoundCloud `/tracks/{seed_id}/related`
-        //    with the user's seed track(s) placed at the top (same feel as SoundCloud Web mixes).
+        // 2. Curated numeric SoundCloud playlist returned inside `/mixed-selections`.
+        if let Some(pid) = mix.playlist_id.filter(|&id| id > 0) {
+            if let Ok(mut tracks) = self.fetch_playlist_tracks(pid).await {
+                if !tracks.is_empty() {
+                    tracks.truncate(MAX_MIX_TRACKS);
+                    let cover = mix
+                        .artwork_url
+                        .clone()
+                        .or_else(|| tracks.first().and_then(|t| t.artwork_url.clone()));
+                    return Ok(Playlist {
+                        id: pid,
+                        title: mix.title.clone(),
+                        creator: mix.subtitle.clone(),
+                        creator_id: None,
+                        is_album: false,
+                        artwork_url: cover,
+                        track_count: tracks.len(),
+                        tracks,
+                    });
+                }
+            }
+        }
+
+        // 3. Hybrid personalized mix via official SoundCloud `/tracks/{seed_id}/related`
+        //    with taste-aware ranking and the user's seed track(s) placed at the top.
         let valid_seeds: Vec<Track> = mix
             .seed_tracks
             .iter()
@@ -630,7 +797,7 @@ impl SoundCloudClient {
         for seed in &valid_seeds {
             if let Ok(related) = self.fetch_related_tracks(seed.id, per_seed_limit).await {
                 if !related.is_empty() {
-                    related_buckets.push(related);
+                    related_buckets.push(rank_related_bucket(&valid_seeds, related));
                 }
             }
         }
@@ -679,18 +846,7 @@ impl SoundCloudClient {
             tracks.extend(stub_ids.into_iter().map(|id| Track {
                 id,
                 urn: format!("soundcloud:tracks:{id}"),
-                title: String::new(),
-                artist: String::new(),
-                artist_id: None,
-                artist_urn: None,
-                artist_avatar_url: None,
-                duration_ms: 0,
-                artwork_url: None,
-                permalink_url: None,
-                track_authorization: None,
-                created_at: None,
-                is_go_plus: false,
-                liked: false,
+                ..Default::default()
             }));
         }
 
@@ -711,15 +867,9 @@ mod tests {
             title: title.to_string(),
             artist: format!("Artist {id}"),
             artist_id: Some(id * 10),
-            artist_urn: None,
-            artist_avatar_url: None,
             duration_ms: 180_000,
             artwork_url: Some(format!("https://i1.sndcdn.com/artworks-{id}-t200x200.jpg")),
-            permalink_url: None,
-            track_authorization: None,
-            created_at: None,
-            is_go_plus: false,
-            liked: false,
+            ..Default::default()
         }
     }
 
@@ -860,5 +1010,54 @@ mod tests {
         // Cold user with no history/likes/charts produces zero blank shelves.
         let cold = build_discover_shelves(Language::English, &[], &[], &[], &[]);
         assert!(cold.is_empty());
+    }
+
+    #[test]
+    fn parses_numeric_playlists_and_orders_editorial_shelves_after_personalized() {
+        let json = serde_json::json!({
+            "collection": [
+                {
+                    "title": "Curated by SoundCloud",
+                    "items": {
+                        "collection": [
+                            {
+                                "kind": "playlist",
+                                "id": 123456,
+                                "title": "Fresh Finds",
+                                "user": { "username": "SoundCloud" }
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+        let native = parse_shelves_from_mixed_selections(&json);
+        assert_eq!(native.len(), 1);
+        assert!(!native[0].is_personalized);
+        assert_eq!(native[0].items[0].playlist_id, Some(123_456));
+
+        let recent: Vec<Track> = (1..=5).map(|i| mk_track(i, &format!("Track {i}"))).collect();
+        let shelves = build_discover_shelves(Language::English, &native, &recent, &[], &[]);
+        assert_eq!(shelves.len(), 3);
+        assert!(shelves[0].is_personalized);
+        assert!(shelves[1].is_personalized);
+        assert_eq!(shelves[2].title, "Curated by SoundCloud");
+        assert!(!shelves[2].is_personalized);
+    }
+
+    #[test]
+    fn rank_related_bucket_boosts_matching_genre_and_popularity() {
+        let mut seed = mk_track(1, "Seed");
+        seed.genre = Some("Hip-Hop & Rap".to_string());
+
+        let mut other = mk_track(2, "Pop Song");
+        other.genre = Some("Pop".to_string());
+
+        let mut match_track = mk_track(3, "Rap Gem");
+        match_track.genre = Some("Hip-Hop & Rap".to_string());
+        match_track.playback_count = 80_000;
+
+        let ranked = rank_related_bucket(&[seed], vec![other, match_track]);
+        assert_eq!(ranked[0].id, 3);
     }
 }

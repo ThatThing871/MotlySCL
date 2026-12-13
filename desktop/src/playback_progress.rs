@@ -418,15 +418,8 @@ mod tests {
             title: format!("Track {id}"),
             artist: "Artist".to_string(),
             artist_id: Some(1),
-            artist_urn: None,
-            artist_avatar_url: None,
             duration_ms,
-            artwork_url: None,
-            permalink_url: None,
-            track_authorization: None,
-            created_at: None,
-            is_go_plus: false,
-            liked: false,
+            ..Default::default()
         }
     }
 

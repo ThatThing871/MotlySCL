@@ -97,15 +97,11 @@ mod tests {
             title: format!("Song {id}"),
             artist: "Artist".to_string(),
             artist_id: Some(7),
-            artist_urn: None,
-            artist_avatar_url: None,
             duration_ms: 180_000,
             artwork_url: Some("https://i1.sndcdn.com/artworks-1-t200x200.jpg".to_string()),
-            permalink_url: None,
-            track_authorization: None,
             created_at: Some("2025-01-01T00:00:00Z".to_string()),
-            is_go_plus: false,
             liked: true,
+            ..Default::default()
         }
     }
 

@@ -24,9 +24,11 @@ use crate::ui::theme::{
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::widgets::{
-    chip_toggle, empty_state, paint_artwork, paint_liquid_glass_card, paint_spinner, pill_button,
-    playlist_card, render_playlist_detail, soft_shadow, text_elided, track_row,
+    chip_toggle, empty_state, layout_mode_toggle, paint_artwork, paint_liquid_glass_card,
+    paint_spinner, pill_button, playlist_card, render_playlist_detail, render_tracks_in_layout,
+    soft_shadow, text_elided,
 };
+use crate::waveform::WaveformCache;
 
 pub struct ProfileViewProps<'a> {
     pub profile: Option<&'a UserProfile>,
@@ -47,9 +49,11 @@ pub struct ProfileViewProps<'a> {
     pub follow_busy: bool,
     pub current_track_id: Option<u64>,
     pub is_playing: bool,
+    pub active_pos_secs: f64,
     pub compact_rows: bool,
     pub track_layout: &'a mut TrackLayout,
     pub artwork: &'a mut ArtworkCache,
+    pub waveform: &'a mut WaveformCache,
     pub accent: Color32,
     pub time: f64,
     pub lang: Language,
@@ -64,6 +68,9 @@ pub struct ProfileViewAction {
     pub load_more_tracks: bool,
     pub load_more_likes: bool,
     pub play_track_in_list: Option<(usize, Vec<Track>)>,
+    pub play_track_in_list_at: Option<(usize, Vec<Track>, f64)>,
+    pub toggle_play_pause: bool,
+    pub seek_current_secs: Option<f64>,
     pub play_shuffled_list: Option<Vec<Track>>,
     pub toggle_like: Option<(u64, bool)>,
     pub enqueue_track: Option<Track>,
@@ -213,9 +220,11 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
             props.playlists_busy,
             props.current_track_id,
             props.is_playing,
+            props.active_pos_secs,
             props.compact_rows,
             props.track_layout,
             props.artwork,
+            props.waveform,
             props.accent,
             props.time,
             props.lang,
@@ -238,6 +247,15 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
         }
         if let Some(list) = d.play_shuffled {
             action.play_shuffled_list = Some(list);
+        }
+        if d.toggle_play_pause {
+            action.toggle_play_pause = true;
+        }
+        if d.seek_current_secs.is_some() {
+            action.seek_current_secs = d.seek_current_secs;
+        }
+        if let Some(triple) = d.play_track_at_secs {
+            action.play_track_in_list_at = Some(triple);
         }
         if let Some(pair) = d.play_track_at {
             action.play_track_in_list = Some(pair);
@@ -589,11 +607,19 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                 }
             }
         }
+        if *props.active_tab != ProfileTab::Playlists {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if layout_mode_toggle(ui, props.track_layout, props.accent, props.lang) {
+                    action.layout_changed = true;
+                }
+            });
+        }
     });
 
     ui.add_space(10.0);
 
     // ── Active Tab Content ────────────────────────────────────────────────────
+    let active_layout = *props.track_layout;
     match *props.active_tab {
         ProfileTab::Popular => {
             let list = if !props.popular.is_empty() {
@@ -611,8 +637,11 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                 s.prof_no_tracks_sub,
                 props.current_track_id,
                 props.is_playing,
+                props.active_pos_secs,
                 props.compact_rows,
+                active_layout,
                 props.artwork,
+                props.waveform,
                 props.accent,
                 props.time,
                 props.lang,
@@ -631,8 +660,11 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                 s.prof_no_uploads_sub,
                 props.current_track_id,
                 props.is_playing,
+                props.active_pos_secs,
                 props.compact_rows,
+                active_layout,
                 props.artwork,
+                props.waveform,
                 props.accent,
                 props.time,
                 props.lang,
@@ -693,8 +725,11 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                 s.prof_no_likes_sub,
                 props.current_track_id,
                 props.is_playing,
+                props.active_pos_secs,
                 props.compact_rows,
+                active_layout,
                 props.artwork,
+                props.waveform,
                 props.accent,
                 props.time,
                 props.lang,
@@ -720,8 +755,11 @@ fn render_profile_track_list(
     empty_sub: &str,
     current_id: Option<u64>,
     is_playing: bool,
+    active_pos_secs: f64,
     compact: bool,
+    layout: TrackLayout,
     artwork: &mut ArtworkCache,
+    waveform: &mut WaveformCache,
     accent: Color32,
     time: f64,
     lang: Language,
@@ -747,38 +785,48 @@ fn render_profile_track_list(
         .id_salt(scroll_id)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for (i, t) in tracks.iter().enumerate() {
-                let r = track_row(
-                    ui,
-                    (scroll_id, i, t.id),
-                    i,
-                    t,
-                    current_id == Some(t.id),
-                    is_playing,
-                    false,
-                    compact,
-                    artwork,
-                    accent,
-                    time,
-                    lang,
-                );
-                if r.play {
-                    action.play_track_in_list = Some((i, tracks.to_vec()));
-                }
-                if r.toggle_like {
-                    action.toggle_like = Some((t.id, !t.liked));
-                }
-                if r.enqueue {
-                    action.enqueue_track = Some(t.clone());
-                }
-                if r.play_next {
-                    action.play_next_track = Some(t.clone());
-                }
-                if r.copy_link {
-                    action.copy_track_link = t.permalink_url.clone();
-                }
-                if let Some(aid) = r.open_artist {
-                    action.open_artist = Some(aid);
+            if let Some((i, r)) = render_tracks_in_layout(
+                ui,
+                scroll_id,
+                layout,
+                tracks,
+                current_id,
+                is_playing,
+                active_pos_secs,
+                compact,
+                artwork,
+                waveform,
+                accent,
+                time,
+                lang,
+            ) {
+                if let Some(t) = tracks.get(i) {
+                    if r.toggle_play_pause {
+                        action.toggle_play_pause = true;
+                    } else if let Some(secs) = r.resolved_seek_secs(t) {
+                        if current_id == Some(t.id) {
+                            action.seek_current_secs = Some(secs);
+                        } else {
+                            action.play_track_in_list_at = Some((i, tracks.to_vec(), secs));
+                        }
+                    } else if r.play {
+                        action.play_track_in_list = Some((i, tracks.to_vec()));
+                    }
+                    if r.toggle_like {
+                        action.toggle_like = Some((t.id, !t.liked));
+                    }
+                    if r.enqueue {
+                        action.enqueue_track = Some(t.clone());
+                    }
+                    if r.play_next {
+                        action.play_next_track = Some(t.clone());
+                    }
+                    if r.copy_link {
+                        action.copy_track_link = t.permalink_url.clone();
+                    }
+                    if let Some(aid) = r.open_artist {
+                        action.open_artist = Some(aid);
+                    }
                 }
             }
             if show_more_btn && has_more {

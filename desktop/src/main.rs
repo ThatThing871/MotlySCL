@@ -19,6 +19,7 @@ mod presence;
 mod time_fmt;
 mod ui;
 mod updater;
+mod waveform;
 mod wrapped;
 
 use std::io::Write;

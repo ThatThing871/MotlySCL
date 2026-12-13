@@ -15,49 +15,17 @@ use crate::models::{FeedFilter, FeedItem, Track};
 use crate::ui::theme::{bold, regular, ERROR_RED, TEXT_PRIMARY, TEXT_SECONDARY};
 use crate::ui::widgets::{
     chip_toggle, empty_state, layout_mode_toggle, paint_spinner, pill_button,
-    render_track_grid_virtualized, track_row_with_repost, TrackRowAction,
+    render_tracks_virtualized, track_row_with_repost, TrackListActions,
 };
+use crate::waveform::WaveformCache;
 
 #[derive(Default)]
 pub struct FeedViewAction {
-    pub play_track_in_list: Option<(usize, Vec<Track>)>,
-    pub toggle_like: Option<(u64, bool)>,
-    pub enqueue_track: Option<Track>,
-    pub play_next_track: Option<Track>,
-    pub copy_track_link: Option<String>,
-    pub open_artist: Option<u64>,
+    pub track: TrackListActions,
     pub open_sign_in: bool,
     pub refresh: bool,
     pub load_more: bool,
     pub layout_changed: bool,
-}
-
-impl FeedViewAction {
-    fn apply_track_action(
-        &mut self,
-        track: &Track,
-        r: TrackRowAction,
-        make_queue: impl FnOnce() -> (usize, Vec<Track>),
-    ) {
-        if r.play {
-            self.play_track_in_list = Some(make_queue());
-        }
-        if r.toggle_like {
-            self.toggle_like = Some((track.id, !track.liked));
-        }
-        if r.enqueue {
-            self.enqueue_track = Some(track.clone());
-        }
-        if r.play_next {
-            self.play_next_track = Some(track.clone());
-        }
-        if r.copy_link {
-            self.copy_track_link = track.permalink_url.clone();
-        }
-        if let Some(aid) = r.open_artist {
-            self.open_artist = Some(aid);
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -71,9 +39,11 @@ pub fn render_following_view(
     error: Option<&str>,
     current_id: Option<u64>,
     is_playing: bool,
+    active_pos_secs: f64,
     compact: bool,
     track_layout: &mut TrackLayout,
     artwork: &mut ArtworkCache,
+    waveform: &mut WaveformCache,
     accent: Color32,
     time: f64,
     lang: Language,
@@ -176,22 +146,31 @@ pub fn render_following_view(
         return action;
     }
 
-    if *track_layout == TrackLayout::Grid {
+    if matches!(*track_layout, TrackLayout::Grid | TrackLayout::Wave) {
         let load_more_label = has_more.then_some(if busy { s.loading } else { s.feed_load_more });
-        let (hit, load_more_clicked) = render_track_grid_virtualized(
+        let (hit, load_more_clicked) = render_tracks_virtualized(
             ui,
-            "motly_following_feed_grid_scroll",
-            "ff_grid",
+            *track_layout,
+            "motly_following_feed_virt_scroll",
+            "ff_virt",
             visible.len(),
             |display_idx| {
                 visible
                     .get(display_idx)
                     .and_then(|&idx| items.get(idx))
-                    .map(|item| (&item.track, item.is_repost.then_some(s.feed_repost_badge)))
+                    .map(|item| {
+                        (
+                            &item.track,
+                            item.is_repost.then_some(s.feed_repost_badge),
+                            item.reposter.as_deref(),
+                        )
+                    })
             },
             current_id,
             is_playing,
+            active_pos_secs,
             artwork,
+            waveform,
             accent,
             time,
             lang,
@@ -200,7 +179,7 @@ pub fn render_following_view(
         );
         if let Some((row_idx, r)) = hit {
             if let Some(item) = visible.get(row_idx).and_then(|&idx| items.get(idx)) {
-                action.apply_track_action(&item.track, r, || {
+                action.track.apply(&item.track, current_id, r, || {
                     let list = visible.iter().map(|&i| items[i].track.clone()).collect();
                     (row_idx, list)
                 });
@@ -256,7 +235,7 @@ pub fn render_following_view(
                     repost_badge,
                     item.reposter.as_deref(),
                 );
-                action.apply_track_action(&item.track, r, || {
+                action.track.apply(&item.track, current_id, r, || {
                     let list: Vec<Track> =
                         visible.iter().map(|&idx| items[idx].track.clone()).collect();
                     (row_idx, list)

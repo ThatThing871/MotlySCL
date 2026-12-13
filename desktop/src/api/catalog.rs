@@ -73,6 +73,12 @@ pub(crate) struct RawTrackDto {
     pub track_authorization: Option<String>,
     pub created_at: Option<String>,
     pub display_date: Option<String>,
+    pub genre: Option<String>,
+    pub waveform_url: Option<String>,
+    pub playback_count: Option<u64>,
+    pub likes_count: Option<u64>,
+    pub reposts_count: Option<u64>,
+    pub comment_count: Option<u64>,
     pub policy: Option<String>,
     pub monetization_model: Option<String>,
     pub access: Option<String>,
@@ -288,6 +294,17 @@ pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let genre = raw
+        .genre
+        .as_deref()
+        .map(normalize_nfc)
+        .filter(|s| !s.is_empty());
+
+    let waveform_url = raw
+        .waveform_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     Some(Track {
         id: raw.id,
         urn: raw
@@ -303,6 +320,12 @@ pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track
         permalink_url: raw.permalink_url,
         track_authorization: raw.track_authorization,
         created_at,
+        genre,
+        waveform_url,
+        playback_count: raw.playback_count.unwrap_or(0),
+        likes_count: raw.likes_count.unwrap_or(0),
+        reposts_count: raw.reposts_count.unwrap_or(0),
+        comment_count: raw.comment_count.unwrap_or(0),
         is_go_plus,
         liked: force_liked || raw.user_favorite,
     })
