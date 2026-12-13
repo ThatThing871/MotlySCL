@@ -234,7 +234,7 @@ pub(crate) async fn try_stream_oauth_endpoint(
             // full download when the server ignores Range.
             if start_offset_secs > 0.5 {
                 if let Ok((_, complete)) = stream_progressive_from_offset(
-                    &sc.media_http,
+                    &sc.http,
                     &target_url,
                     start_offset_secs,
                     duration_hint_secs,
@@ -250,7 +250,7 @@ pub(crate) async fn try_stream_oauth_endpoint(
                 }
                 continue;
             }
-            if let Ok(media_resp) = sc.media_http.get(&target_url).send().await {
+            if let Ok(media_resp) = sc.http.get(&target_url).send().await {
                 if media_resp.status().is_success() {
                     if let Some(outcome) = consume_oauth_media_response(
                         sc,

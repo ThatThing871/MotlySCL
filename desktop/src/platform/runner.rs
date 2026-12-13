@@ -468,9 +468,10 @@ impl MotlyRunner {
             .viewports
             .insert(ViewportId::ROOT, st.viewport_info.clone());
 
-        if st.occluded {
-            st.suppress_repaint_cb.store(true, Ordering::Release);
-        }
+        // Suppress redundant UI-thread repaint proxy wakes during `egui_ctx.run`:
+        // `full_output.viewport_output` already carries the authoritative `repaint_delay`,
+        // while background threads (`thread::current().id() != ui_thread_id`) still wake normally.
+        st.suppress_repaint_cb.store(true, Ordering::Release);
         let full_output = st.egui_ctx.run(raw_input, |ctx| {
             st.app.update(ctx, win);
         });

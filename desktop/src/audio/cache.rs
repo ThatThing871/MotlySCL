@@ -63,10 +63,6 @@ pub fn track_filename(track_id: u64) -> String {
     format!("track_{track_id}.audio")
 }
 
-fn is_audio_file(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()) == Some("audio")
-}
-
 fn is_audio_file_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|s| s.ends_with(".audio"))
 }
@@ -100,7 +96,18 @@ pub fn is_valid_cached_file(path: &Path) -> bool {
     is_valid_audio(&sniff[..n], meta.len())
 }
 
+const MARK_USED_THROTTLE: Duration = Duration::from_secs(3600);
+const STARTUP_CHUNK_FLUSH_BYTES: usize = 8 * 1024;
+const ESTIMATED_BYTES_UNKNOWN: u64 = u64::MAX;
+
 fn mark_used(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        if let Ok(elapsed) = SystemTime::now().duration_since(last_used(&meta)) {
+            if elapsed < MARK_USED_THROTTLE {
+                return;
+            }
+        }
+    }
     let Ok(file) = OpenOptions::new().write(true).open(path) else {
         return;
     };
@@ -563,7 +570,8 @@ impl StreamSink for DiskStreamSink {
             *pending += bytes.len();
 
             let already_flushed = self.written_bytes.load(Ordering::Acquire);
-            let need_flush = already_flushed < STARTUP_FLUSH_BYTES
+            let need_flush = already_flushed == 0
+                || (already_flushed < STARTUP_FLUSH_BYTES && *pending >= STARTUP_CHUNK_FLUSH_BYTES)
                 || *pending >= WRITE_BUF_CAPACITY
                 || is_stream_waiting();
             if need_flush {
@@ -588,12 +596,16 @@ impl StreamSink for DiskStreamSink {
 #[derive(Clone)]
 pub struct AudioCache {
     pub dir: PathBuf,
+    estimated_bytes: Arc<AtomicU64>,
 }
 
 impl AudioCache {
     pub fn new(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&dir);
-        let cache = Self { dir };
+        let cache = Self {
+            dir,
+            estimated_bytes: Arc::new(AtomicU64::new(ESTIMATED_BYTES_UNKNOWN)),
+        };
         cache.sweep_temp_files();
         cache
     }
@@ -625,6 +637,8 @@ impl AudioCache {
             StreamQuality::Preview => "preview",
         };
         let _ = fs::write(self.quality_path(track_id), label);
+        self.estimated_bytes
+            .store(ESTIMATED_BYTES_UNKNOWN, Ordering::Release);
     }
 
     pub fn read_quality(&self, track_id: u64) -> StreamQuality {
@@ -660,7 +674,7 @@ impl AudioCache {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if entry.metadata().map(|m| m.is_file()).unwrap_or(false) && is_temp_file(&path) {
+            if is_temp_file(&path) && entry.metadata().map(|m| m.is_file()).unwrap_or(false) {
                 let _ = fs::remove_file(&path);
             }
         }
@@ -675,6 +689,10 @@ impl AudioCache {
             return;
         }
         let limit_bytes = limit_mb.saturating_mul(1024 * 1024);
+        let cached_est = self.estimated_bytes.load(Ordering::Acquire);
+        if cached_est != ESTIMATED_BYTES_UNKNOWN && cached_est <= limit_bytes {
+            return;
+        }
 
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
@@ -707,6 +725,7 @@ impl AudioCache {
         }
 
         if total <= limit_bytes {
+            self.estimated_bytes.store(total, Ordering::Release);
             return;
         }
 
@@ -722,6 +741,7 @@ impl AudioCache {
                     let _ = fs::remove_file(self.quality_path(tid));
                 }
             }
+            self.estimated_bytes.store(total, Ordering::Release);
             return;
         }
 
@@ -756,6 +776,7 @@ impl AudioCache {
                 }
             }
         }
+        self.estimated_bytes.store(total, Ordering::Release);
     }
 
     /// Returns `(total_bytes, cached_track_count)` for cached `.audio` files on disk.
@@ -787,26 +808,40 @@ impl AudioCache {
             fs::read_dir(&self.dir).map_err(|e| format!("Failed to read cache directory: {e}"))?;
         let mut removed = 0usize;
         for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let name = fname.to_string_lossy();
+            if protected_name.as_deref() == Some(name.as_ref()) {
+                continue;
+            }
             let path = entry.path();
+            let is_audio = is_audio_file_name(&fname);
+            let is_tmp = !is_audio && is_temp_file(&path);
+            if !is_audio && !is_tmp {
+                continue;
+            }
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if !meta.is_file() {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if protected_name.as_deref() == Some(name.as_str()) {
-                continue;
-            }
-            if is_audio_file(&path) {
+            if is_audio {
                 if fs::remove_file(&path).is_ok() {
                     removed += 1;
                     let _ = fs::remove_file(path.with_extension("q"));
                 }
-            } else if is_temp_file(&path) {
+            } else if is_tmp {
                 let _ = fs::remove_file(&path);
             }
         }
+        self.estimated_bytes.store(
+            if protected_track_id.is_some() {
+                ESTIMATED_BYTES_UNKNOWN
+            } else {
+                0
+            },
+            Ordering::Release,
+        );
         Ok(removed)
     }
 }

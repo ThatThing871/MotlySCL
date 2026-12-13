@@ -510,9 +510,23 @@ pub fn paint_heart(
     filled: bool,
     color: Color32,
 ) {
+    paint_heart_scaled(ctx, painter, center, size, size, filled, color);
+}
+
+/// Renders a cached heart texture rasterized at `base_size` and drawn at `display_size`,
+/// avoiding per-frame texture cache churn during smooth hover/press spring animations.
+pub fn paint_heart_scaled(
+    ctx: &egui::Context,
+    painter: &Painter,
+    center: Pos2,
+    base_size: f32,
+    display_size: f32,
+    filled: bool,
+    color: Color32,
+) {
     let ppp = ctx.pixels_per_point();
-    let side = size * 1.25;
-    let px = (((side * ppp) as usize + 1) & !1).clamp(12, 160);
+    let base_side = base_size * 1.25;
+    let px = (((base_side * ppp) as usize + 1) & !1).clamp(12, 160);
     let key = Id::new(("motly_heart", filled, px, (ppp * 100.0) as u32));
     let tex = ctx
         .data(|data| data.get_temp::<TextureHandle>(key))
@@ -523,8 +537,14 @@ pub fn paint_heart(
             record_icon_key(ctx, key);
             t
         });
-    let min = ((center.to_vec2() * ppp - Vec2::splat(px as f32 / 2.0)).round() / ppp).to_pos2();
-    let rect = Rect::from_min_size(min, Vec2::splat(px as f32 / ppp));
+    let draw_side = if (display_size - base_size).abs() < 1e-3 {
+        px as f32 / ppp
+    } else {
+        display_size * 1.25
+    };
+    let min = ((center.to_vec2() * ppp - Vec2::splat(draw_side * ppp / 2.0)).round() / ppp)
+        .to_pos2();
+    let rect = Rect::from_min_size(min, Vec2::splat(draw_side));
     painter.image(
         tex.id(),
         rect,
@@ -592,6 +612,20 @@ pub fn paint_repeat_one(
     );
 }
 
+fn quantize_placeholder_icon_size(raw: f32) -> f32 {
+    if raw < 20.0 {
+        16.0
+    } else if raw < 28.0 {
+        24.0
+    } else if raw < 36.0 {
+        32.0
+    } else if raw < 44.0 {
+        40.0
+    } else {
+        48.0
+    }
+}
+
 pub fn paint_music_placeholder(
     ctx: &egui::Context,
     painter: &Painter,
@@ -605,7 +639,7 @@ pub fn paint_music_placeholder(
         egui::Stroke::new(0.8_f32, crate::ui::theme::glass(0.09)),
         egui::StrokeKind::Inside,
     );
-    let icon_sz = (rect.width().min(rect.height()) * 0.42).clamp(14.0, 48.0);
+    let icon_sz = quantize_placeholder_icon_size(rect.width().min(rect.height()) * 0.42);
     paint_lucide(
         ctx,
         painter,
@@ -614,4 +648,18 @@ pub fn paint_music_placeholder(
         icon_sz,
         crate::ui::theme::TEXT_MUTED,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_icon_size_snaps_to_bounded_buckets() {
+        assert_eq!(quantize_placeholder_icon_size(14.0), 16.0);
+        assert_eq!(quantize_placeholder_icon_size(23.5), 24.0);
+        assert_eq!(quantize_placeholder_icon_size(31.2), 32.0);
+        assert_eq!(quantize_placeholder_icon_size(41.8), 40.0);
+        assert_eq!(quantize_placeholder_icon_size(64.0), 48.0);
+    }
 }

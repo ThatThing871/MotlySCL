@@ -49,7 +49,6 @@ pub fn resolve_session_host(pinned_host: Option<&str>) -> String {
 #[derive(Clone)]
 pub struct SoundCloudClient {
     pub(crate) http: Client,
-    pub(crate) media_http: Client,
     pub(crate) no_redirect_http: Arc<OnceLock<Client>>,
     pub(crate) oauth_token: Arc<RwLock<Option<String>>>,
     pub(crate) oauth_session_id: Arc<RwLock<Option<String>>>,
@@ -61,14 +60,12 @@ pub struct SoundCloudClient {
 
 impl SoundCloudClient {
     pub fn new(oauth_token: Option<String>, client_id: Option<String>) -> Result<Self, String> {
+        // Single clean neutral HTTP client (zero default Authorization/Origin/Referer headers)
+        // shared across API, CDN media, artwork, and gateway traffic so only one TLS root-cert
+        // store and connection pool lives in RAM, and credentials can never leak to external hosts.
         let mut default_headers = HeaderMap::new();
         default_headers.insert(USER_AGENT, HeaderValue::from_static(SC_USER_AGENT));
-        default_headers.insert(
-            ACCEPT,
-            HeaderValue::from_static("application/json, text/javascript, */*; q=0.01"),
-        );
-        default_headers.insert(ORIGIN, HeaderValue::from_static(SC_BASE_URL));
-        default_headers.insert(REFERER, HeaderValue::from_static("https://soundcloud.com/"));
+        default_headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
 
         let http = Client::builder()
             .https_only(true)
@@ -82,22 +79,6 @@ impl SoundCloudClient {
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
-        let mut media_headers = HeaderMap::new();
-        media_headers.insert(USER_AGENT, HeaderValue::from_static(SC_USER_AGENT));
-        media_headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
-
-        let media_http = Client::builder()
-            .https_only(true)
-            .default_headers(media_headers)
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(2)
-            .pool_idle_timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(6))
-            .read_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| format!("Failed to build media HTTP client: {e}"))?;
-
         let clean_token = oauth_token.as_deref().and_then(normalize_oauth_token);
         let clean_cid = client_id
             .map(|c| c.trim().to_string())
@@ -105,7 +86,6 @@ impl SoundCloudClient {
 
         Ok(Self {
             http,
-            media_http,
             no_redirect_http: Arc::new(OnceLock::new()),
             oauth_token: Arc::new(RwLock::new(clean_token)),
             oauth_session_id: Arc::new(RwLock::new(None)),
@@ -116,12 +96,25 @@ impl SoundCloudClient {
         })
     }
 
+    /// Builds a request attaching SoundCloud API headers (`Accept`, `Origin`, `Referer`)
+    /// strictly when `url` points to a verified SoundCloud origin.
+    pub(crate) fn sc_api_request(&self, method: Method, url: &str) -> reqwest::RequestBuilder {
+        let mut req = self.http.request(method, url);
+        if is_trusted_soundcloud_auth_url(url) {
+            req = req
+                .header(ACCEPT, "application/json, text/javascript, */*; q=0.01")
+                .header(ORIGIN, SC_BASE_URL)
+                .header(REFERER, "https://soundcloud.com/");
+        }
+        req
+    }
+
     pub fn http_client(&self) -> Client {
         self.http.clone()
     }
 
     pub fn media_http_client(&self) -> Client {
-        self.media_http.clone()
+        self.http.clone()
     }
 
     pub fn no_redirect_http_client(&self) -> Client {
@@ -140,7 +133,7 @@ impl SoundCloudClient {
                     .connect_timeout(Duration::from_secs(6))
                     .read_timeout(Duration::from_secs(12))
                     .build()
-                    .unwrap_or_else(|_| self.media_http.clone())
+                    .unwrap_or_else(|_| self.http.clone())
             })
             .clone()
     }
@@ -304,7 +297,7 @@ impl SoundCloudClient {
         let full_url = append_client_id(url, cid);
         let tail = strip_https_prefix(&full_url).map_err(|e| (None, e))?;
         let https_url = format!("https://{tail}");
-        let mut req = self.http.request(method, &https_url);
+        let mut req = self.sc_api_request(method, &https_url);
         if is_trusted_soundcloud_auth_url(&https_url) {
             if let Some(tok) = self.oauth_token.read().await.as_deref() {
                 req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
@@ -340,7 +333,7 @@ impl SoundCloudClient {
         let full_url = append_client_id(url, cid);
         let tail = strip_https_prefix(&full_url).map_err(|e| (None, e))?;
         let https_url = format!("https://{tail}");
-        let mut req = self.http.request(method, &https_url);
+        let mut req = self.sc_api_request(method, &https_url);
         if is_trusted_soundcloud_auth_url(&https_url) {
             if let Some(tok) = self.oauth_token.read().await.as_deref() {
                 req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
@@ -573,5 +566,28 @@ mod tests {
         assert!(strip_https_prefix("https://").is_err());
         assert!(strip_https_prefix("https://motlysuana.org/a b").is_err());
         assert!(strip_https_prefix("https://motlysuana.org\r\n").is_err());
+    }
+
+    #[test]
+    fn shared_http_client_attaches_soundcloud_headers_only_to_trusted_origins() {
+        let client = SoundCloudClient::new(Some("secret-token".to_string()), None).unwrap();
+
+        let sc_req = client
+            .sc_api_request(Method::GET, "https://api-v2.soundcloud.com/me")
+            .build()
+            .unwrap();
+        assert_eq!(
+            sc_req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()),
+            Some(SC_BASE_URL)
+        );
+        assert!(sc_req.headers().get(AUTHORIZATION).is_none());
+
+        let cdn_req = client
+            .sc_api_request(Method::GET, "https://i1.sndcdn.com/artworks-123-t200x200.jpg")
+            .build()
+            .unwrap();
+        assert!(cdn_req.headers().get(ORIGIN).is_none());
+        assert!(cdn_req.headers().get(REFERER).is_none());
+        assert!(cdn_req.headers().get(AUTHORIZATION).is_none());
     }
 }

@@ -3,6 +3,8 @@
 
 use std::sync::OnceLock;
 
+use futures_util::stream::FuturesUnordered;
+use futures_util::StreamExt;
 use reqwest::{Client, Method};
 use serde::Deserialize;
 
@@ -188,29 +190,40 @@ pub async fn scrape_client_id(client: &Client) -> Result<String, String> {
         return Ok(cid);
     }
 
-    // Fetch the last 6 candidate JS bundles concurrently with a 10 s deadline.
+    // Fetch up to 6 candidate JS bundles concurrently, stopping immediately on the first match
+    // (dropping `FuturesUnordered` cancels remaining downloads) and capping each bundle at 4 MiB.
+    const MAX_JS_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
     let scripts = extract_asset_script_urls(&html);
-    let candidates: Vec<_> = scripts.into_iter().rev().take(6).collect();
-    let fetches = candidates.into_iter().map(|script_url| {
-        let client = client.clone();
-        async move {
-            let Ok(resp) = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                client.get(&script_url).send(),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .ok_or(()) else {
-                return None;
-            };
-            let js = resp.text().await.ok()?;
-            extract_client_id_from_js(&js)
+    let mut fetches: FuturesUnordered<_> = scripts
+        .into_iter()
+        .rev()
+        .take(6)
+        .map(|script_url| {
+            let client = client.clone();
+            async move {
+                let mut resp = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    client.get(&script_url).send(),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                let mut buf = Vec::new();
+                while let Some(chunk) = resp.chunk().await.ok()? {
+                    if buf.len().saturating_add(chunk.len()) > MAX_JS_BUNDLE_BYTES {
+                        return None;
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                let js = String::from_utf8_lossy(&buf);
+                extract_client_id_from_js(&js)
+            }
+        })
+        .collect();
+    while let Some(found) = fetches.next().await {
+        if let Some(cid) = found {
+            return Ok(cid);
         }
-    });
-    let results = futures_util::future::join_all(fetches).await;
-    if let Some(cid) = results.into_iter().flatten().next() {
-        return Ok(cid);
     }
 
     Err("Could not extract SoundCloud client_id from homepage".to_string())

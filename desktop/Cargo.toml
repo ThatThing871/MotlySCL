@@ -33,7 +33,7 @@ url = "2"
 urlencoding = "2"
 regex = { version = "1", default-features = false, features = ["std"] }
 unicode-normalization = "0.1"
-rodio = { version = "0.22.2", default-features = false, features = ["playback", "mp3", "mp4", "vorbis", "symphonia-ogg"] }
+rodio = { version = "0.22.2", default-features = false, features = ["playback", "mp3", "mp4"] }
 cpal = "0.17"
 ogg = "0.9.2"
 opus-decoder = "0.1"

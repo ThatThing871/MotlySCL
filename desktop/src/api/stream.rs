@@ -579,9 +579,9 @@ async fn fetch_hls_aes_key(sc: &SoundCloudClient, key_url: &str) -> Result<[u8; 
         || host.ends_with(".soundcloud.com")
         || host.ends_with(".soundcloud.cloud");
     let mut req = if is_sc_host {
-        sc.http.get(&target)
+        sc.sc_api_request(Method::GET, &target)
     } else {
-        sc.media_http.get(&target)
+        sc.http.get(&target)
     };
     if is_sc_host && crate::api::is_trusted_soundcloud_auth_url(&target) {
         if let Some(tok) = sc.oauth_token_value().await {
@@ -817,14 +817,14 @@ async fn stream_hls_from_offset_inner(
     }
 
     let mut playlist_url = m3u8_url.to_string();
-    let m3u8_bytes = fetch_segment_with_retry(&sc.media_http, &playlist_url).await?;
+    let m3u8_bytes = fetch_segment_with_retry(&sc.http, &playlist_url).await?;
     let mut m3u8_text = String::from_utf8_lossy(&m3u8_bytes).into_owned();
 
     if let Some(variant_url) = resolve_master_m3u8_variant(&m3u8_text, &playlist_url) {
         if !allow_preview && is_preview_url(&variant_url) {
             return Err("Rejected 30s preview HLS variant".to_string());
         }
-        let variant_bytes = fetch_segment_with_retry(&sc.media_http, &variant_url).await?;
+        let variant_bytes = fetch_segment_with_retry(&sc.http, &variant_url).await?;
         playlist_url = variant_url;
         m3u8_text = String::from_utf8_lossy(&variant_bytes).into_owned();
     }
@@ -877,7 +877,7 @@ async fn stream_hls_from_offset_inner(
 
     let mut emitted_audio_header = false;
     if let Some(ref init) = playlist.init_url {
-        let mut init_data = fetch_segment_with_retry(&sc.media_http, init).await?;
+        let mut init_data = fetch_segment_with_retry(&sc.http, init).await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.init_key {
             let key = key_cache
                 .get(uri)
@@ -892,7 +892,7 @@ async fn stream_hls_from_offset_inner(
         sink.on_chunk(&init_data)?;
     } else if !is_complete {
         // Check whether segment 0 contains Ogg Opus headers needed when jumping mid-stream.
-        let mut seg0 = fetch_segment_with_retry(&sc.media_http, &playlist.segments[0].url).await?;
+        let mut seg0 = fetch_segment_with_retry(&sc.http, &playlist.segments[0].url).await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[0].key {
             let key = if let Some(k) = key_cache.get(uri) {
                 *k
@@ -923,7 +923,7 @@ async fn stream_hls_from_offset_inner(
 
     loop {
         while next_idx < total_segs && inflight.len() < HLS_PREFETCH_SEGMENTS {
-            let c = sc.media_http.clone();
+            let c = sc.http.clone();
             let u = playlist.segments[next_idx].url.clone();
             let idx = next_idx;
             inflight.push_back(async move { (idx, fetch_segment_with_retry(&c, &u).await) });
@@ -958,6 +958,14 @@ async fn stream_hls_from_offset_inner(
     Ok((actual_start_secs, is_complete, resolved_dur))
 }
 
+struct PreviewFallbackCtx<'a> {
+    track_id: u64,
+    initial_transcodings: &'a [Transcoding],
+    initial_auth: Option<&'a str>,
+    initial_doc_dur_ms: Option<u64>,
+    prefetched_anon: Option<ResolvedTrackDto>,
+}
+
 impl SoundCloudClient {
     async fn resolve_transcoding_media_url_inner(
         &self,
@@ -967,7 +975,7 @@ impl SoundCloudClient {
     ) -> Result<String, String> {
         let cid = self.get_or_fetch_client_id().await?;
         let target = build_transcoding_target(transcoding_url, &cid, track_auth);
-        let mut req = self.http.get(&target);
+        let mut req = self.sc_api_request(Method::GET, &target);
         if send_auth && crate::api::is_trusted_soundcloud_auth_url(&target) {
             if let Some(tok) = self.oauth_token.read().await.as_deref() {
                 req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
@@ -994,7 +1002,7 @@ impl SoundCloudClient {
             if let Ok(new_cid) = self.coalesced_refresh_client_id(Some(&cid)).await {
                 if new_cid != cid {
                     let retry_url = build_transcoding_target(transcoding_url, &new_cid, track_auth);
-                    let mut retry_req = self.http.get(&retry_url);
+                    let mut retry_req = self.sc_api_request(Method::GET, &retry_url);
                     if send_auth && crate::api::is_trusted_soundcloud_auth_url(&retry_url) {
                         if let Some(tok) = self.oauth_token.read().await.as_deref() {
                             retry_req = retry_req.header(AUTHORIZATION, format!("OAuth {tok}"));
@@ -1022,8 +1030,7 @@ impl SoundCloudClient {
         let base_url = format!("{SC_API_V2}/tracks/{track_id}?access=playable,preview,blocked");
         let cid = self.get_or_fetch_client_id().await?;
         let resp = self
-            .http
-            .get(append_client_id(&base_url, &cid))
+            .sc_api_request(Method::GET, &append_client_id(&base_url, &cid))
             .send()
             .await
             .map_err(|e| format!("Anonymous track lookup error: {e}"))?;
@@ -1038,8 +1045,7 @@ impl SoundCloudClient {
             if let Ok(new_cid) = self.coalesced_refresh_client_id(Some(&cid)).await {
                 if new_cid != cid {
                     let retry = self
-                        .http
-                        .get(append_client_id(&base_url, &new_cid))
+                        .sc_api_request(Method::GET, &append_client_id(&base_url, &new_cid))
                         .send()
                         .await
                         .map_err(|e| format!("Anonymous track retry error: {e}"))?;
@@ -1085,7 +1091,7 @@ impl SoundCloudClient {
             sink.on_preview_mode(preview_dur_secs);
             let res = if is_progressive_protocol(proto) {
                 stream_progressive_from_offset_inner(
-                    &self.media_http,
+                    &self.http,
                     &media_url,
                     preview_offset,
                     preview_dur_secs,
@@ -1120,13 +1126,17 @@ impl SoundCloudClient {
 
     async fn try_stream_preview_fallback(
         &self,
-        track_id: u64,
-        initial_transcodings: &[Transcoding],
-        initial_auth: Option<&str>,
-        initial_doc_dur_ms: Option<u64>,
+        ctx: PreviewFallbackCtx<'_>,
         start_offset_secs: f64,
         sink: &dyn StreamSink,
     ) -> Option<OffsetStreamOutcome> {
+        let PreviewFallbackCtx {
+            track_id,
+            initial_transcodings,
+            initial_auth,
+            initial_doc_dur_ms,
+            prefetched_anon,
+        } = ctx;
         let hint_secs = initial_doc_dur_ms
             .filter(|&ms| (5_000..=45_000).contains(&ms))
             .map(|ms| ms as f64 / 1000.0)
@@ -1150,9 +1160,15 @@ impl SoundCloudClient {
         }
 
         // Paid Go+ OAuth tokens receive only CENC transcodings on authenticated `/tracks/{id}`.
-        // Retry unauthenticated `api-v2` lookup once to fetch the public unencrypted 30s preview.
-        if self.has_direct_token().await || initial_transcodings.is_empty() {
-            if let Ok(anon_track) = self.fetch_anonymous_track_dto(track_id).await {
+        // Reuse the already-fetched anonymous track DTO when present, otherwise fetch once.
+        let anon_opt = if prefetched_anon.is_some() {
+            prefetched_anon
+        } else if self.has_direct_token().await || initial_transcodings.is_empty() {
+            self.fetch_anonymous_track_dto(track_id).await.ok()
+        } else {
+            None
+        };
+        if let Some(anon_track) = anon_opt {
                 let anon_dur = anon_track
                     .duration
                     .filter(|&ms| (5_000..=45_000).contains(&ms))
@@ -1182,7 +1198,6 @@ impl SoundCloudClient {
                     }
                 }
             }
-        }
 
         None
     }
@@ -1351,7 +1366,7 @@ impl SoundCloudClient {
                 let is_progressive = is_progressive_protocol(proto);
                 let res = if is_progressive {
                     stream_progressive_from_offset(
-                        &self.media_http,
+                        &self.http,
                         &media_url,
                         start_offset_secs,
                         effective_duration_secs,
@@ -1409,6 +1424,7 @@ impl SoundCloudClient {
         // Anonymous full-track fallback: some tracks playable on soundcloud.com return
         // non-playable or restricted transcodings when queried with an OAuth header,
         // but succeed cleanly via anonymous api-v2 lookup with a fresh client_id.
+        let mut prefetched_anon: Option<ResolvedTrackDto> = None;
         if self.has_direct_token().await || initial_transcodings.is_empty() {
             if let Ok(anon_track) = self.fetch_anonymous_track_dto(track_id).await {
                 if let Some(fd) = anon_track.full_duration.filter(|&d| d > 0) {
@@ -1416,11 +1432,12 @@ impl SoundCloudClient {
                 }
                 let anon_list = anon_track
                     .media
-                    .and_then(|m| m.transcodings)
-                    .unwrap_or_default();
+                    .as_ref()
+                    .and_then(|m| m.transcodings.as_deref())
+                    .unwrap_or(&[]);
                 let seeking_mid = start_offset_secs > 0.5;
                 let anon_ranked = rank_transcodings_with_mode(
-                    &anon_list,
+                    anon_list,
                     prefer_hq,
                     seeking_mid,
                     prefer_mp3_for_dlna,
@@ -1443,7 +1460,7 @@ impl SoundCloudClient {
                         .unwrap_or("");
                     let res = if is_progressive_protocol(proto) {
                         stream_progressive_from_offset(
-                            &self.media_http,
+                            &self.http,
                             &media_url,
                             start_offset_secs,
                             effective_duration_secs,
@@ -1471,15 +1488,19 @@ impl SoundCloudClient {
                         });
                     }
                 }
+                prefetched_anon = Some(anon_track);
             }
         }
 
         if let Some(preview_outcome) = self
             .try_stream_preview_fallback(
-                track_id,
-                &initial_transcodings,
-                initial_auth.as_deref(),
-                initial_dur_ms,
+                PreviewFallbackCtx {
+                    track_id,
+                    initial_transcodings: &initial_transcodings,
+                    initial_auth: initial_auth.as_deref(),
+                    initial_doc_dur_ms: initial_dur_ms,
+                    prefetched_anon,
+                },
                 start_offset_secs,
                 sink,
             )

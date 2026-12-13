@@ -109,8 +109,7 @@ impl SoundCloudClient {
             let https_url = format!("https://{tail}");
             let payload = format!(r#"{{"track_urn":"soundcloud:tracks:{track_id}"}}"#);
             let _ = self
-                .http
-                .post(&https_url)
+                .sc_api_request(Method::POST, &https_url)
                 .header(AUTHORIZATION, format!("OAuth {tok}"))
                 .header(CONTENT_TYPE, "application/json")
                 .timeout(Duration::from_secs(6))

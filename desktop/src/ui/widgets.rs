@@ -22,8 +22,8 @@ use crate::models::{Playlist, StreamQuality, Track};
 use crate::playback_progress::PlaybackProgressStore;
 use crate::ui::display_text::{display_rich_text, display_text, display_tooltip, elided_text};
 use crate::ui::icons::{
-    paint_heart, paint_lucide, paint_music_placeholder, paint_pause, paint_play,
-    LUCIDE_LAYOUT_GRID, LUCIDE_LIST, LUCIDE_PLUS, LUCIDE_X,
+    paint_heart, paint_heart_scaled, paint_lucide, paint_music_placeholder, paint_pause,
+    paint_play, LUCIDE_LAYOUT_GRID, LUCIDE_LIST, LUCIDE_PLUS, LUCIDE_X,
 };
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, format_duration_ms, glass, lerp_color, regular, semibold,
@@ -1019,10 +1019,11 @@ pub fn track_row_with_repost(
         } else {
             14.0 + 1.5 * lh
         };
-        paint_heart(
+        paint_heart_scaled(
             ui.ctx(),
             ui.painter(),
             like_center,
+            15.0,
             heart_sz,
             track.liked,
             heart_col,

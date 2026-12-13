@@ -453,30 +453,26 @@ impl SoundCloudClient {
         }
 
         if !stub_ids.is_empty() {
-            let mut stub_tracks: Vec<Track> = stub_ids
-                .into_iter()
-                .map(|id| Track {
-                    id,
-                    urn: format!("soundcloud:tracks:{id}"),
-                    title: String::new(),
-                    artist: String::new(),
-                    artist_id: None,
-                    artist_urn: None,
-                    artist_avatar_url: None,
-                    duration_ms: 0,
-                    artwork_url: None,
-                    permalink_url: None,
-                    track_authorization: None,
-                    created_at: None,
-                    is_go_plus: false,
-                    liked: false,
-                })
-                .collect();
-            self.hydrate_stub_or_preview_tracks(&mut stub_tracks).await;
-            tracks.extend(stub_tracks.into_iter().filter(|t| !t.title.is_empty()));
+            tracks.extend(stub_ids.into_iter().map(|id| Track {
+                id,
+                urn: format!("soundcloud:tracks:{id}"),
+                title: String::new(),
+                artist: String::new(),
+                artist_id: None,
+                artist_urn: None,
+                artist_avatar_url: None,
+                duration_ms: 0,
+                artwork_url: None,
+                permalink_url: None,
+                track_authorization: None,
+                created_at: None,
+                is_go_plus: false,
+                liked: false,
+            }));
         }
 
         self.hydrate_stub_or_preview_tracks(&mut tracks).await;
+        tracks.retain(|t| !t.title.is_empty());
         tracks
     }
 }
