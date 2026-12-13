@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,7 @@ struct WaveformJsonDto {
 
 struct LoadedWaveform {
     track_id: u64,
+    gen: u64,
     bars: Option<Arc<[u8; WAVEFORM_BARS]>>,
 }
 
@@ -138,6 +139,7 @@ pub struct WaveformCache {
     rt: tokio::runtime::Handle,
     sem: Arc<Semaphore>,
     window_hidden: Arc<AtomicBool>,
+    fetch_gen: Arc<AtomicU64>,
 }
 
 impl WaveformCache {
@@ -157,13 +159,18 @@ impl WaveformCache {
             rt,
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             window_hidden,
+            fetch_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 
     /// Drains any completed waveform fetches into the bounded LRU cache.
     pub fn poll(&mut self, ctx: &Context) {
+        let current_gen = self.fetch_gen.load(Ordering::Acquire);
         let mut updated = false;
         while let Ok(msg) = self.rx.try_recv() {
+            if msg.gen != current_gen {
+                continue;
+            }
             self.inflight.remove(&msg.track_id);
             if let Some(bars) = msg.bars {
                 self.failed.remove(&msg.track_id);
@@ -209,32 +216,50 @@ impl WaveformCache {
         }
 
         self.inflight.insert(track_id);
+        let my_gen = self.fetch_gen.load(Ordering::Acquire);
         let url = raw_url.trim().to_string();
         let http = self.http.clone();
         let tx = self.tx.clone();
         let sem = Arc::clone(&self.sem);
         let hidden = Arc::clone(&self.window_hidden);
+        let fetch_gen = Arc::clone(&self.fetch_gen);
         let ctx_clone = ctx.clone();
 
         self.rt.spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
-                let _ = tx.send(LoadedWaveform {
-                    track_id,
-                    bars: None,
-                });
+                if fetch_gen.load(Ordering::Acquire) == my_gen {
+                    let _ = tx.send(LoadedWaveform {
+                        track_id,
+                        gen: my_gen,
+                        bars: None,
+                    });
+                }
                 return;
             };
+            if fetch_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
             if hidden.load(Ordering::Relaxed) {
                 let _ = tx.send(LoadedWaveform {
                     track_id,
+                    gen: my_gen,
                     bars: None,
                 });
                 return;
             }
 
             let bars = fetch_and_downsample(&http, &url).await.map(Arc::new);
-            let _ = tx.send(LoadedWaveform { track_id, bars });
-            ctx_clone.request_repaint();
+            if fetch_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            let _ = tx.send(LoadedWaveform {
+                track_id,
+                gen: my_gen,
+                bars,
+            });
+            if !hidden.load(Ordering::Relaxed) {
+                ctx_clone.request_repaint();
+            }
         });
 
         None
@@ -242,6 +267,7 @@ impl WaveformCache {
 
     /// Drops all cached waveform arrays and failure state (0 bytes retained in Tray or off-Wave).
     pub fn clear(&mut self) {
+        self.fetch_gen.fetch_add(1, Ordering::AcqRel);
         self.entries.clear();
         self.inflight.clear();
         self.failed.clear();
@@ -250,25 +276,26 @@ impl WaveformCache {
 }
 
 async fn fetch_and_downsample(http: &reqwest::Client, url: &str) -> Option<[u8; WAVEFORM_BARS]> {
-    let mut resp = tokio::time::timeout(Duration::from_secs(6), http.get(url).send())
-        .await
-        .ok()?
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(8192);
-    while let Some(chunk) = resp.chunk().await.ok()? {
-        if buf.len().saturating_add(chunk.len()) > MAX_WAVEFORM_JSON_BYTES {
+    tokio::time::timeout(Duration::from_secs(8), async move {
+        let mut resp = http.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
             return None;
         }
-        buf.extend_from_slice(&chunk);
-    }
-    let dto: WaveformJsonDto = serde_json::from_slice(&buf).ok()?;
-    if dto.samples.is_empty() {
-        return None;
-    }
-    Some(downsample_waveform_samples(&dto.samples))
+        let mut buf = Vec::with_capacity(8192);
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if buf.len().saturating_add(chunk.len()) > MAX_WAVEFORM_JSON_BYTES {
+                return None;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let dto: WaveformJsonDto = serde_json::from_slice(&buf).ok()?;
+        if dto.samples.is_empty() {
+            return None;
+        }
+        Some(downsample_waveform_samples(&dto.samples))
+    })
+    .await
+    .ok()?
 }
 
 #[cfg(test)]
@@ -326,5 +353,37 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert!(a.iter().all(|&v| v >= 20));
+    }
+
+    #[test]
+    fn clear_bumps_generation_and_drops_stale_waveform_messages() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let http = reqwest::Client::new();
+        let hidden = Arc::new(AtomicBool::new(false));
+        let mut cache = WaveformCache::new(rt.handle().clone(), http, hidden);
+        let ctx = Context::default();
+
+        let old_gen = cache.fetch_gen.load(Ordering::Acquire);
+        cache.clear();
+        let new_gen = cache.fetch_gen.load(Ordering::Acquire);
+        assert_eq!(new_gen, old_gen + 1);
+
+        // A stale message arriving after `clear()` must be ignored cleanly.
+        let _ = cache.tx.send(LoadedWaveform {
+            track_id: 42,
+            gen: old_gen,
+            bars: Some(Arc::new([128u8; WAVEFORM_BARS])),
+        });
+        cache.poll(&ctx);
+        assert!(cache.entries.get(&42).is_none());
+
+        // A current-generation message populates the cache normally.
+        let _ = cache.tx.send(LoadedWaveform {
+            track_id: 42,
+            gen: new_gen,
+            bars: Some(Arc::new([200u8; WAVEFORM_BARS])),
+        });
+        cache.poll(&ctx);
+        assert!(cache.entries.get(&42).is_some());
     }
 }

@@ -101,53 +101,11 @@ impl MotlyApp {
         self.trigger_verify_auth();
     }
 
-    /// Clears dead/revoked saved credentials and cached account library after a
-    /// definitive HTTP 401 Unauthorized response so startup does not dead-loop
-    /// 401 errors forever while pretending the user is still signed in.
-    pub(super) fn clear_expired_auth_session(&mut self) {
-        self.oauth_cancel.store(true, Ordering::Release);
-        self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
-        self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
-        self.oauth_waiting_url = None;
-        self.oauth_waiting_host = None;
-        self.auth_busy = false;
-        self.user = None;
-        self.show_token_plain = false;
-        self.config.oauth_token = None;
-        self.config.oauth_session_id = None;
-        self.config.oauth_api_host = None;
-        self.has_session_auth = false;
-        self.token_pending_persist = false;
-        crate::platform::secrets::delete_secret("oauth_token");
-        crate::platform::secrets::delete_secret("oauth_session_id");
-        clear_library_cache(&self.cfg_path);
-        self.save_config();
-        let _ = std::fs::remove_file(self.cfg_path.with_extension("json.bak"));
-        self.likes_tracks.clear();
-        self.likes_tracks.shrink_to_fit();
-        self.likes_rev = self.likes_rev.wrapping_add(1);
-        self.likes_filtered_cache = None;
-        self.likes_next_href = None;
-        self.likes_busy = false;
-        self.waveform.clear();
-        self.clear_feed_state();
-        self.playlists_busy = false;
-        self.playlists = self.imported_playlists.clone();
-        if self
-            .selected_playlist_id
-            .is_some_and(|id| !self.playlists.iter().any(|p| p.id == id))
-        {
-            self.selected_playlist_id = None;
-        }
-        let client = self.client.clone();
-        self.rt.block_on(async {
-            client.set_oauth_token(None).await;
-            client.set_oauth_session_id(None).await;
-            client.set_oauth_api_host(None).await;
-        });
-    }
-
-    pub(super) fn logout(&mut self, ctx: &egui::Context) {
+    /// Shared account-session teardown used by both explicit [`Self::logout`] and automatic
+    /// [`Self::clear_expired_auth_session`], ensuring all per-account caches (Likes, Feed,
+    /// Discover, Profile, Waveform, pending imports/syncs) are wiped symmetrically while
+    /// preserving local user-imported playlists.
+    fn clear_account_session_state(&mut self) -> (Option<String>, Option<String>) {
         self.oauth_cancel.store(true, Ordering::Release);
         self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
         self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
@@ -166,29 +124,20 @@ impl MotlyApp {
         clear_library_cache(&self.cfg_path);
         self.save_config();
         let _ = std::fs::remove_file(self.cfg_path.with_extension("json.bak"));
-        self.token_input.clear();
-        self.token_input.shrink_to_fit();
         self.likes_tracks.clear();
         self.likes_tracks.shrink_to_fit();
-        self.likes_filter.clear();
-        self.likes_filter.shrink_to_fit();
         self.likes_rev = self.likes_rev.wrapping_add(1);
         self.likes_filtered_cache = None;
         self.likes_next_href = None;
         self.likes_busy = false;
+        self.play_history_busy = false;
         self.waveform.clear();
         self.clear_feed_state();
+        self.clear_discover_state();
         self.playlists_busy = false;
         self.import_cancel.store(true, Ordering::Release);
         self.import_gen = self.import_gen.wrapping_add(1);
-        self.import_open = false;
         self.import_busy = false;
-        self.import_progress = None;
-        self.import_error = None;
-        self.import_input.clear();
-        self.import_input.shrink_to_fit();
-        self.import_name.clear();
-        self.import_name.shrink_to_fit();
         self.profile_view_open = false;
         self.clear_profile_state();
         self.playlists = self.imported_playlists.clone();
@@ -199,13 +148,36 @@ impl MotlyApp {
             self.selected_playlist_id = None;
         }
         self.pending_play_playlist_id = None;
-        self.auth_error = None;
         let client = self.client.clone();
         self.rt.block_on(async {
             client.set_oauth_token(None).await;
             client.set_oauth_session_id(None).await;
             client.set_oauth_api_host(None).await;
         });
+        (prev_sid, prev_host)
+    }
+
+    /// Clears dead/revoked saved credentials and cached account library after a
+    /// definitive HTTP 401 Unauthorized response so startup does not dead-loop
+    /// 401 errors forever while pretending the user is still signed in.
+    pub(super) fn clear_expired_auth_session(&mut self) {
+        let _ = self.clear_account_session_state();
+    }
+
+    pub(super) fn logout(&mut self, ctx: &egui::Context) {
+        let (prev_sid, prev_host) = self.clear_account_session_state();
+        self.token_input.clear();
+        self.token_input.shrink_to_fit();
+        self.likes_filter.clear();
+        self.likes_filter.shrink_to_fit();
+        self.import_open = false;
+        self.import_progress = None;
+        self.import_error = None;
+        self.import_input.clear();
+        self.import_input.shrink_to_fit();
+        self.import_name.clear();
+        self.import_name.shrink_to_fit();
+        self.auth_error = None;
         if let Some(sid) = prev_sid {
             let http = self.client.http_client();
             self.rt.spawn(async move {

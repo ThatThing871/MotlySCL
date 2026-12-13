@@ -330,10 +330,7 @@ impl CastManager {
                 prev.live.abort();
                 prev.abort_handle.abort();
                 let part = prev.live.part_path.clone();
-                self.rt.spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    let _ = tokio::fs::remove_file(&part).await;
-                });
+                self.rt.spawn(remove_part_with_retry(part));
             }
             let _ = sess.cmd_tx.send(CastSessionCmd::Disconnect);
             let _ = sess.shutdown_tx.send(true);
@@ -419,10 +416,7 @@ impl CastManager {
             prev.live.abort();
             prev.abort_handle.abort();
             let part = prev.live.part_path.clone();
-            self.rt.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                let _ = tokio::fs::remove_file(&part).await;
-            });
+            self.rt.spawn(remove_part_with_retry(part));
         }
         let cancel = Arc::new(AtomicBool::new(false));
         *lock_unpoisoned(&dl_cancel) = Some(cancel.clone());
@@ -506,9 +500,11 @@ impl CastManager {
             let part_path = cache.part_path(req.track_id, seq);
             let guard = register_live(req.track_id, part_path.clone());
             let live = guard.live.clone();
-            let sink = match DiskStreamSink::create(part_path.clone(), live.clone()) {
+            let dl_sink = match DiskStreamSink::create(part_path.clone(), live.clone()) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
+                    drop(guard);
+                    remove_part_with_retry(part_path).await;
                     if still_active() {
                         lock_unpoisoned(&snap).loading_gen = 0;
                         let _ = event_tx.send(AppEvent::TrackLoadFailed {
@@ -522,7 +518,6 @@ impl CastManager {
             };
 
             let dl_client = client.clone();
-            let dl_sink = sink.clone();
             let dl_live = live.clone();
             let dl_cancel = cancel.clone();
             let dl_part = part_path.clone();
@@ -543,19 +538,22 @@ impl CastManager {
                     )
                     .await;
                 if dl_cancel.load(Ordering::Acquire) {
+                    drop(dl_sink);
+                    drop(guard);
                     dl_live.abort();
-                    let _ = tokio::fs::remove_file(&dl_part).await;
+                    remove_part_with_retry(dl_part).await;
                     return Err("Cancelled".to_string());
                 }
                 match res {
                     Ok(outcome) => {
                         let _ = dl_sink.flush_remaining();
                         guard.complete();
-                        Ok(outcome)
+                        Ok((outcome, dl_sink))
                     }
                     Err(e) => {
+                        drop(dl_sink);
                         drop(guard);
-                        let _ = tokio::fs::remove_file(&dl_part).await;
+                        remove_part_with_retry(dl_part).await;
                         Err(e)
                     }
                 }
@@ -565,7 +563,7 @@ impl CastManager {
                 cancel.store(true, Ordering::Release);
                 live.abort();
                 dl_handle.abort();
-                let _ = tokio::fs::remove_file(&part_path).await;
+                remove_part_with_retry(part_path).await;
                 return;
             }
             {
@@ -577,6 +575,7 @@ impl CastManager {
                 }) {
                     prev.live.abort();
                     prev.abort_handle.abort();
+                    tokio::spawn(remove_part_with_retry(prev.live.part_path.clone()));
                 }
             }
 
@@ -587,7 +586,7 @@ impl CastManager {
                     cancel.store(true, Ordering::Release);
                     live.abort();
                     dl_handle.abort();
-                    let _ = tokio::fs::remove_file(&part_path).await;
+                    remove_part_with_retry(part_path).await;
                     return;
                 }
                 if live.written() >= CAST_STARTUP_BYTES || !live.is_running() {
@@ -603,7 +602,7 @@ impl CastManager {
                 cancel.store(true, Ordering::Release);
                 live.abort();
                 dl_handle.abort();
-                let _ = tokio::fs::remove_file(&part_path).await;
+                remove_part_with_retry(part_path).await;
                 return;
             }
             if live.written() == 0 {
@@ -645,7 +644,7 @@ impl CastManager {
             // Wait for download completion to report final quality and finalize into cache.
             if let Ok(res) = dl_handle.await {
                 match res {
-                    Ok(outcome) => {
+                    Ok((outcome, sink)) => {
                         if let Some(resolved_dur) = outcome.resolved_duration_secs {
                             let mut st = lock_unpoisoned(&snap);
                             if st.active_gen == gen && resolved_dur > 1.0 {
@@ -1412,6 +1411,16 @@ async fn run_dlna_session(
             reason: disconnect_reason,
         });
         (repaint)();
+    }
+}
+
+async fn remove_part_with_retry(path: std::path::PathBuf) {
+    for _ in 0..6 {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => tokio::time::sleep(Duration::from_millis(80)).await,
+        }
     }
 }
 

@@ -1493,9 +1493,11 @@ impl AudioEngine {
 
         let live_guard = register_live(track_id, part_path.clone());
         let live_ref = live_guard.live.clone();
-        let sink = match DiskStreamSink::create(part_path.clone(), live_ref.clone()) {
+        let dl_sink = match DiskStreamSink::create(part_path.clone(), live_ref.clone()) {
             Ok(s) => Arc::new(s),
             Err(err) => {
+                drop(live_guard);
+                self.remove_part_file_with_retry(part_path);
                 self.clear_loading_if(generation);
                 let _ = self.event_tx.send(AppEvent::TrackLoadFailed {
                     generation,
@@ -1507,7 +1509,6 @@ impl AudioEngine {
         };
 
         let dl_client = client.clone();
-        let dl_sink = sink.clone();
         let dl_final = final_path.clone();
         let dl_part = part_path.clone();
         let dl_task = tokio::spawn(async move {
@@ -1530,6 +1531,7 @@ impl AudioEngine {
                     Ok(outcome)
                 }
                 Err(e) => {
+                    drop(dl_sink);
                     drop(live_guard);
                     let _ = std::fs::remove_file(&dl_part);
                     Err(e)
@@ -1556,7 +1558,7 @@ impl AudioEngine {
                 live_ref.abort();
                 dl_task.abort();
                 self.clear_loading_if(generation);
-                let _ = std::fs::remove_file(&part_path);
+                self.remove_part_file_with_retry(part_path);
                 return;
             }
 
@@ -1613,11 +1615,12 @@ impl AudioEngine {
                         {
                             if let Ok((p, _, _, _)) = built {
                                 p.stop();
+                                drop(p);
                             }
                             live_ref.abort();
                             dl_task.abort();
                             self.clear_loading_if(generation);
-                            let _ = std::fs::remove_file(&part_path);
+                            self.remove_part_file_with_retry(part_path);
                             return;
                         }
 
@@ -1684,7 +1687,7 @@ impl AudioEngine {
         match dl_task.await {
             Ok(Ok(outcome)) => {
                 if self.load_gen.load(Ordering::Acquire) != generation {
-                    let _ = std::fs::remove_file(&part_path);
+                    self.remove_part_file_with_retry(part_path);
                     return;
                 }
                 active_quality = outcome.quality;
@@ -1830,7 +1833,7 @@ impl AudioEngine {
             }
             Ok(Err(err)) => {
                 self.clear_loading_if(generation);
-                let _ = std::fs::remove_file(&part_path);
+                self.remove_part_file_with_retry(part_path);
                 if self.load_gen.load(Ordering::Acquire) == generation && !stream_started {
                     let _ = self.event_tx.send(AppEvent::TrackLoadFailed {
                         generation,
@@ -1841,7 +1844,7 @@ impl AudioEngine {
             }
             Err(err) => {
                 self.clear_loading_if(generation);
-                let _ = std::fs::remove_file(&part_path);
+                self.remove_part_file_with_retry(part_path);
                 if self.load_gen.load(Ordering::Acquire) == generation && !stream_started {
                     let _ = self.event_tx.send(AppEvent::TrackLoadFailed {
                         generation,
@@ -2154,14 +2157,26 @@ impl AudioEngine {
         }
     }
 
-    fn remove_part_file_with_retry(&self, path: PathBuf) {
-        let _ = std::fs::remove_file(&path);
-        if path.exists() {
-            self.rt.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(65)).await;
-                let _ = std::fs::remove_file(&path);
-            });
+    fn try_remove_part_once(path: &std::path::Path) -> bool {
+        match std::fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
         }
+    }
+
+    fn remove_part_file_with_retry(&self, path: PathBuf) {
+        if Self::try_remove_part_once(&path) {
+            return;
+        }
+        self.rt.spawn(async move {
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(65)).await;
+                if Self::try_remove_part_once(&path) {
+                    return;
+                }
+            }
+        });
     }
 
     fn cleanup_fading_out(&self) {
@@ -2353,6 +2368,7 @@ impl AudioEngine {
             let mut in_cached_path: Option<PathBuf> = engine.cache.resolve_valid_cached(hint.track_id);
             let mut in_part_path: Option<PathBuf> = None;
             let mut in_live: Option<Arc<LiveDownload>> = None;
+            let mut in_dl_abort: Option<tokio::task::AbortHandle> = None;
             let mut in_quality = if in_cached_path.is_some() {
                 engine.cache.read_quality(hint.track_id)
             } else if hint.prefer_hq {
@@ -2372,16 +2388,15 @@ impl AudioEngine {
                 let final_path = engine.cache.track_path(hint.track_id);
                 let live_guard = register_live(hint.track_id, part_path.clone());
                 let live_ref = live_guard.live.clone();
-                let Ok(sink) = DiskStreamSink::create(part_path.clone(), live_ref.clone()) else {
+                let Ok(dl_sink) = DiskStreamSink::create(part_path.clone(), live_ref.clone()) else {
                     drop(live_guard);
-                    let _ = std::fs::remove_file(&part_path);
+                    engine.remove_part_file_with_retry(part_path);
                     engine.set_prefetch_failed_if_loading(&cancel, hint.track_id, hint.queue_index);
                     return;
                 };
-                let sink = Arc::new(sink);
+                let dl_sink = Arc::new(dl_sink);
 
                 let dl_client = hint.client.clone();
-                let dl_sink = sink.clone();
                 let dl_final = final_path.clone();
                 let dl_part = part_path.clone();
                 let dl_cache = engine.cache.clone();
@@ -2406,6 +2421,7 @@ impl AudioEngine {
                     match res {
                         Ok(outcome) => {
                             if dl_cancel.load(Ordering::Acquire) {
+                                drop(dl_sink);
                                 drop(live_guard);
                                 let _ = std::fs::remove_file(&dl_part);
                                 return Err("Prefetch cancelled".to_string());
@@ -2442,12 +2458,14 @@ impl AudioEngine {
                             Ok(outcome)
                         }
                         Err(e) => {
+                            drop(dl_sink);
                             drop(live_guard);
                             let _ = std::fs::remove_file(&dl_part);
                             Err(e)
                         }
                     }
                 });
+                let dl_abort = dl_task.abort_handle();
 
                 // Wait up to ~6s for complete download (fast networks get full file + AutoMix),
                 // or promote live streaming `.part` once >= STREAM_START_BYTES is buffered.
@@ -2510,12 +2528,16 @@ impl AudioEngine {
                     }
                     in_part_path = Some(part_path);
                     in_live = Some(live_ref);
+                    in_dl_abort = Some(dl_abort);
                 }
             }
 
             if engine.clear_prefetch_if_cancelled(&cancel)
                 || engine.load_gen.load(Ordering::Acquire) != expected_load_gen
             {
+                if let Some(abort) = in_dl_abort {
+                    abort.abort();
+                }
                 if let Some(live) = in_live {
                     live.abort();
                 }
@@ -2559,6 +2581,9 @@ impl AudioEngine {
                 || engine.load_gen.load(Ordering::Acquire) != expected_load_gen
             {
                 drop(pf);
+                if let Some(abort) = in_dl_abort {
+                    abort.abort();
+                }
                 if let Some(live) = in_live {
                     live.abort();
                 }

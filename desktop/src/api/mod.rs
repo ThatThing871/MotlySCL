@@ -310,7 +310,7 @@ impl SoundCloudClient {
             .map_err(|e| (None, format!("Network error: {e}")))?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_truncated_text(resp, MAX_API_ERROR_BYTES).await;
             let detail = if body.trim().is_empty() {
                 format!("HTTP {status}")
             } else {
@@ -412,20 +412,45 @@ impl SoundCloudClient {
 }
 
 const MAX_API_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_API_ERROR_BYTES: usize = 8 * 1024;
 
-async fn read_bounded_json_bytes(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+pub(crate) async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     while let Some(chunk) = resp
         .chunk()
         .await
         .map_err(|e| format!("Network error reading response body: {e}"))?
     {
-        if buf.len().saturating_add(chunk.len()) > MAX_API_JSON_BYTES {
-            return Err("Response body exceeded 16 MiB safety limit".to_string());
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "Response body exceeded {max_bytes} byte safety limit"
+            ));
         }
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
+}
+
+async fn read_bounded_json_bytes(resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    read_bounded_bytes(resp, MAX_API_JSON_BYTES).await
+}
+
+async fn read_truncated_text(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let rem = max_bytes.saturating_sub(buf.len());
+        if rem == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn decode_json_body<T: DeserializeOwned>(status: StatusCode, bytes: &[u8]) -> Result<T, String> {

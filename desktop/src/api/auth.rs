@@ -112,14 +112,32 @@ pub fn extract_client_id_from_js(js: &str) -> Option<String> {
 }
 
 pub async fn scrape_client_id(client: &Client) -> Result<String, String> {
-    let html = client
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        scrape_client_id_inner(client),
+    )
+    .await
+    .map_err(|_| "Timed out scraping SoundCloud client_id".to_string())?
+}
+
+async fn scrape_client_id_inner(client: &Client) -> Result<String, String> {
+    // 6 MiB ceiling comfortably accommodates SoundCloud's homepage hydration payload
+    // while preventing unbounded memory allocation on unexpected responses.
+    const MAX_HOMEPAGE_HTML_BYTES: usize = 6 * 1024 * 1024;
+    const MAX_JS_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+
+    let resp = client
         .get(SC_BASE_URL)
         .send()
         .await
-        .map_err(|e| format!("Failed to reach soundcloud.com: {e}"))?
-        .text()
+        .map_err(|e| format!("Failed to reach soundcloud.com: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("soundcloud.com returned HTTP {}", resp.status()));
+    }
+    let html_bytes = super::read_bounded_bytes(resp, MAX_HOMEPAGE_HTML_BYTES)
         .await
         .map_err(|e| format!("Failed to read soundcloud.com body: {e}"))?;
+    let html = String::from_utf8_lossy(&html_bytes);
 
     if let Some(cid) = extract_client_id_from_hydration(&html) {
         return Ok(cid);
@@ -127,7 +145,6 @@ pub async fn scrape_client_id(client: &Client) -> Result<String, String> {
 
     // Fetch up to 6 candidate JS bundles concurrently, stopping immediately on the first match
     // (dropping `FuturesUnordered` cancels remaining downloads) and capping each bundle at 4 MiB.
-    const MAX_JS_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
     let scripts = extract_asset_script_urls(&html);
     let mut fetches: FuturesUnordered<_> = scripts
         .into_iter()
@@ -136,20 +153,23 @@ pub async fn scrape_client_id(client: &Client) -> Result<String, String> {
         .map(|script_url| {
             let client = client.clone();
             async move {
-                let mut resp = tokio::time::timeout(
+                let resp = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
                     client.get(&script_url).send(),
                 )
                 .await
                 .ok()?
                 .ok()?;
-                let mut buf = Vec::new();
-                while let Some(chunk) = resp.chunk().await.ok()? {
-                    if buf.len().saturating_add(chunk.len()) > MAX_JS_BUNDLE_BYTES {
-                        return None;
-                    }
-                    buf.extend_from_slice(&chunk);
+                if !resp.status().is_success() {
+                    return None;
                 }
+                let buf = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    super::read_bounded_bytes(resp, MAX_JS_BUNDLE_BYTES),
+                )
+                .await
+                .ok()?
+                .ok()?;
                 let js = String::from_utf8_lossy(&buf);
                 extract_client_id_from_js(&js)
             }

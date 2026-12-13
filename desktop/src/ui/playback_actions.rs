@@ -184,6 +184,7 @@ impl MotlyApp {
         let should_log_wrapped = !self.config.is_ultra_lite();
         let wrapped_track = should_log_wrapped.then(|| track.clone());
         record_recent_track(&mut self.recent_history, track);
+        self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
         let _ = save_recent_history(&self.cfg_path, &self.recent_history);
         if let Some(wrapped_track) = wrapped_track {
             let cfg_path = self.cfg_path.clone();

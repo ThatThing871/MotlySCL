@@ -377,20 +377,18 @@ impl MotlyApp {
     }
 
     pub(super) fn trigger_play_history_sync(&mut self) {
-        if self.user.is_none() {
+        if self.user.is_none() || self.play_history_busy {
             return;
         }
+        self.play_history_busy = true;
         let auth_gen = self.auth_session_gen;
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
         self.rt.spawn(async move {
-            if let Ok(tracks) = client.fetch_play_history().await {
-                if !tracks.is_empty() {
-                    let _ = tx.send(AppEvent::PlayHistorySynced { auth_gen, tracks });
-                    wake();
-                }
-            }
+            let tracks = client.fetch_play_history().await.unwrap_or_default();
+            let _ = tx.send(AppEvent::PlayHistorySynced { auth_gen, tracks });
+            wake();
         });
     }
 
@@ -578,11 +576,38 @@ impl MotlyApp {
         });
     }
 
+    pub(super) fn clear_discover_state(&mut self) {
+        self.discover_gen = self.discover_gen.wrapping_add(1);
+        self.mfy_gen = self.mfy_gen.wrapping_add(1);
+        self.discover_rev = self.discover_rev.wrapping_add(1);
+        self.discover_busy = false;
+        self.discover_inflight_key = None;
+        self.mfy_inflight_id = None;
+        self.discover_error = None;
+        self.discover_tracks.clear();
+        self.discover_tracks.shrink_to_fit();
+        self.discover_playlists.clear();
+        self.discover_playlists.shrink_to_fit();
+        self.discover_system_shelves.clear();
+        self.discover_system_shelves.shrink_to_fit();
+        self.selected_discover_playlist = None;
+        self.discover_shelves_cache = None;
+    }
+
     pub(super) fn trigger_discover(&mut self) {
         if !self.config.enable_discover {
             return;
         }
+        if self.discover_busy
+            && self
+                .discover_inflight_key
+                .as_ref()
+                .is_some_and(|(k, g)| k == &self.discover_kind && g == &self.discover_genre)
+        {
+            return;
+        }
         self.discover_busy = true;
+        self.discover_inflight_key = Some((self.discover_kind.clone(), self.discover_genre.clone()));
         self.discover_error = None;
         self.discover_gen = self.discover_gen.wrapping_add(1);
         let gen = self.discover_gen;
@@ -634,9 +659,21 @@ impl MotlyApp {
         if !self.config.enable_discover {
             return;
         }
+        let mix_key = mix
+            .system_urn
+            .clone()
+            .or_else(|| mix.playlist_id.map(|id| format!("pl:{id}")))
+            .unwrap_or_else(|| {
+                let seed0 = mix.seed_tracks.first().map_or(0, |t| t.id);
+                format!("{:?}:{seed0}:{}", mix.kind, mix.title)
+            });
+        if self.playlists_busy && self.mfy_inflight_id.as_deref() == Some(mix_key.as_str()) {
+            return;
+        }
         self.mfy_gen = self.mfy_gen.wrapping_add(1);
         let gen = self.mfy_gen;
         self.playlists_busy = true;
+        self.mfy_inflight_id = Some(mix_key);
         if !autoplay {
             self.selected_discover_playlist = Some(Playlist {
                 id: 0,

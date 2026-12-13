@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 use crate::api::catalog::compact_artwork_url;
 use crate::config::ArtworkMode;
 
-pub const ARTWORK_LRU_CAPACITY: usize = 22;
+pub const ARTWORK_LRU_CAPACITY: usize = 48;
 pub const THUMB_SIZE_LIST_PX: u32 = 96;
 pub const THUMB_SIZE_GRID_PX: u32 = 128;
 const HERO_SIZE_PX: u32 = 320;
@@ -70,11 +70,12 @@ struct CachedThumb {
     last_seen_frame: u64,
 }
 
-/// Asynchronous cover-art loader backed by a strict 22-entry LRU texture cache
-/// (`96×96` in List mode ≈ 36 KB/img, `128×128` in Grid mode ≈ 64 KB/img) with
-/// buffered viewport eviction (keeps ~1 row above/below scroll area, drops scrolled-away
-/// textures) plus at most 1 active `320×320` hero texture (≈ 400 KB) and tiny
-/// `ArtworkPalette` structs (12 bytes/track) for the moving Liquid Glass backdrop.
+/// Asynchronous cover-art loader backed by a strict 48-entry LRU texture cache
+/// (`96×96` in List mode ≈ 36 KB/img, `128×128` in Grid/Wave mode ≈ 64 KB/img, ≤ ~3 MiB
+/// max even on wide multi-shelf Discover / Grid views) with buffered viewport eviction
+/// (keeps ~1 row above/below scroll area, drops scrolled-away textures) plus at most 1
+/// active `320×320` hero texture (≈ 400 KB) and tiny `ArtworkPalette` structs (12 bytes/track)
+/// for the moving Liquid Glass backdrop.
 pub struct ArtworkCache {
     textures: lru::LruCache<String, CachedThumb>,
     /// Bounded LRU of extracted colors: an unbounded `HashMap` here grew

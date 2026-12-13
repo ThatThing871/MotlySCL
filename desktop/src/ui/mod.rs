@@ -87,7 +87,9 @@ use crate::presence::discord::{
 };
 use crate::presence::PresenceController;
 use crate::ui::backdrop::DynamicBackdrop;
-use crate::ui::main_view::{render_main_view, LikesFilterCache, MainViewProps};
+use crate::ui::main_view::{
+    render_main_view, DiscoverShelvesCache, LikesFilterCache, MainViewProps,
+};
 use crate::ui::miniplayer::{render_miniplayer, MiniplayerLayout, MiniplayerProps};
 use crate::ui::overlays::{
     render_bookmarks_popover, render_cast_popover, render_queue_drawer, render_quick_audio_popover,
@@ -217,9 +219,14 @@ pub struct MotlyApp {
     discover_system_shelves: Vec<DiscoverShelf>,
     selected_discover_playlist: Option<Playlist>,
     discover_busy: bool,
+    discover_inflight_key: Option<(String, String)>,
+    mfy_inflight_id: Option<String>,
     discover_gen: u64,
+    discover_rev: u64,
+    discover_shelves_cache: DiscoverShelvesCache,
     mfy_gen: u64,
     discover_error: Option<String>,
+    play_history_busy: bool,
 
     // Following Feed (strictly on-demand, cleared on tab leave / tray / disable)
     feed_items: Vec<crate::models::FeedItem>,
@@ -258,6 +265,7 @@ pub struct MotlyApp {
     queue: Vec<Track>,
     queue_index: Option<usize>,
     recent_history: Vec<Track>,
+    recent_history_rev: u64,
     progress: Arc<Mutex<PlaybackProgressStore>>,
     progress_saver: ProgressDiskSaver,
     restored_resume_secs: Option<f64>,
@@ -597,9 +605,14 @@ impl MotlyApp {
             discover_system_shelves: Vec::new(),
             selected_discover_playlist: None,
             discover_busy: false,
+            discover_inflight_key: None,
+            mfy_inflight_id: None,
             discover_gen: 0,
+            discover_rev: 0,
+            discover_shelves_cache: None,
             mfy_gen: 0,
             discover_error: None,
+            play_history_busy: false,
             feed_items: Vec::new(),
             feed_filter: crate::models::FeedFilter::All,
             feed_next_href: None,
@@ -627,6 +640,7 @@ impl MotlyApp {
             queue: initial_queue,
             queue_index: initial_queue_index,
             recent_history,
+            recent_history_rev: 0,
             progress,
             progress_saver,
             restored_resume_secs,
@@ -696,8 +710,10 @@ impl MotlyApp {
             app.discover_tracks = d.discover_tracks;
             app.discover_playlists = d.discover_playlists;
             app.discover_busy = false;
+            app.discover_rev = app.discover_rev.wrapping_add(1);
             app.playlists_busy = false;
             app.recent_history = d.tracks.clone();
+            app.recent_history_rev = app.recent_history_rev.wrapping_add(1);
             if let Some(prof) = d.profile {
                 app.profile_view_open = true;
                 app.active_profile = Some(prof);
@@ -862,6 +878,16 @@ impl MotlyApp {
         self.profile_likes.shrink_to_fit();
     }
 
+    fn clear_recent_history(&mut self) {
+        self.recent_history.clear();
+        self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+        let _ = save_recent_history(&self.cfg_path, &self.recent_history);
+        let cfg_path = self.cfg_path.clone();
+        self.rt.spawn_blocking(move || {
+            crate::wrapped::clear_wrapped_stats(&cfg_path);
+        });
+    }
+
     fn release_idle_ui_resources(&mut self, ctx: &egui::Context) {
         self.sync_headless();
         self.quick_audio_open = false;
@@ -872,6 +898,7 @@ impl MotlyApp {
         self.update_status_msg = None;
         self.toast = None;
         self.likes_filtered_cache = None;
+        self.discover_shelves_cache = None;
         self.artwork.release_gpu_textures();
         self.waveform.clear();
         self.backdrop.release_texture();
@@ -889,17 +916,7 @@ impl MotlyApp {
             self.clear_search_state();
         }
         if self.active_tab != NavTab::Discover {
-            self.discover_gen = self.discover_gen.wrapping_add(1);
-            self.mfy_gen = self.mfy_gen.wrapping_add(1);
-            self.discover_busy = false;
-            self.discover_error = None;
-            self.discover_tracks.clear();
-            self.discover_tracks.shrink_to_fit();
-            self.discover_playlists.clear();
-            self.discover_playlists.shrink_to_fit();
-            self.discover_system_shelves.clear();
-            self.discover_system_shelves.shrink_to_fit();
-            self.selected_discover_playlist = None;
+            self.clear_discover_state();
         }
         // Always release Following Feed buffer on tray/minimize idle (zero background RAM).
         self.clear_feed_state();
@@ -1205,17 +1222,7 @@ impl MotlyApp {
         }
 
         if !self.config.enable_discover {
-            self.discover_gen = self.discover_gen.wrapping_add(1);
-            self.mfy_gen = self.mfy_gen.wrapping_add(1);
-            self.discover_busy = false;
-            self.discover_error = None;
-            self.discover_tracks.clear();
-            self.discover_tracks.shrink_to_fit();
-            self.discover_playlists.clear();
-            self.discover_playlists.shrink_to_fit();
-            self.discover_system_shelves.clear();
-            self.discover_system_shelves.shrink_to_fit();
-            self.selected_discover_playlist = None;
+            self.clear_discover_state();
             if self.active_tab == NavTab::Discover {
                 self.active_tab = if self.user.is_some() {
                     NavTab::Likes
@@ -2091,13 +2098,7 @@ impl NativeApp for MotlyApp {
                 let left_following =
                     page_before_sidebar.tab == NavTab::Following && tab != NavTab::Following;
                 if left_discover {
-                    self.discover_tracks.clear();
-                    self.discover_tracks.shrink_to_fit();
-                    self.discover_playlists.clear();
-                    self.discover_playlists.shrink_to_fit();
-                    self.discover_system_shelves.clear();
-                    self.discover_system_shelves.shrink_to_fit();
-                    self.selected_discover_playlist = None;
+                    self.clear_discover_state();
                 }
                 if left_following {
                     self.clear_feed_state();
@@ -2202,6 +2203,10 @@ impl NativeApp for MotlyApp {
                 selected_discover_playlist: self.selected_discover_playlist.as_ref(),
                 discover_busy: self.discover_busy,
                 discover_error: self.discover_error.as_deref(),
+                auth_session_gen: self.auth_session_gen,
+                discover_rev: self.discover_rev,
+                recent_history_rev: self.recent_history_rev,
+                discover_shelves_cache: &mut self.discover_shelves_cache,
                 feed_items: &self.feed_items,
                 feed_filter: &mut self.feed_filter,
                 feed_has_more: self.feed_next_href.is_some()
@@ -2421,12 +2426,7 @@ impl NativeApp for MotlyApp {
             self.clear_queue_and_stop();
         }
         if main_action.clear_recent_history {
-            self.recent_history.clear();
-            let _ = save_recent_history(&self.cfg_path, &self.recent_history);
-            let cfg_path = self.cfg_path.clone();
-            self.rt.spawn_blocking(move || {
-                crate::wrapped::clear_wrapped_stats(&cfg_path);
-            });
+            self.clear_recent_history();
         }
         if let Some(track) = main_action
             .play_next_track
@@ -2916,12 +2916,7 @@ impl NativeApp for MotlyApp {
                 self.clear_queue_and_stop();
             }
             if qd.clear_recent_history {
-                self.recent_history.clear();
-                let _ = save_recent_history(&self.cfg_path, &self.recent_history);
-                let cfg_path = self.cfg_path.clone();
-                self.rt.spawn_blocking(move || {
-                    crate::wrapped::clear_wrapped_stats(&cfg_path);
-                });
+                self.clear_recent_history();
             }
             if qd.close {
                 self.queue_drawer_open = false;

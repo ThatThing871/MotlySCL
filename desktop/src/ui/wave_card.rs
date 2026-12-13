@@ -330,12 +330,12 @@ pub fn track_wave_card(
             let down_h = (max_down * amp).max(1.5);
             painter.rect_filled(
                 Rect::from_min_max(pos2(x, baseline_y - up_h), pos2(x + bar_w, baseline_y - 0.5)),
-                CornerRadius::same(1),
+                CornerRadius::ZERO,
                 top_col,
             );
             painter.rect_filled(
                 Rect::from_min_max(pos2(x, baseline_y + 1.0), pos2(x + bar_w, baseline_y + 1.0 + down_h)),
-                CornerRadius::same(1),
+                CornerRadius::ZERO,
                 bot_col,
             );
         }

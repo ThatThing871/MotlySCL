@@ -319,6 +319,10 @@ impl MotlyApp {
                     if auth_gen != self.auth_session_gen {
                         continue;
                     }
+                    self.play_history_busy = false;
+                    if tracks.is_empty() {
+                        continue;
+                    }
                     let mut synced = tracks;
                     for t in &mut synced {
                         if self.likes_tracks.iter().any(|l| l.id == t.id) {
@@ -327,6 +331,7 @@ impl MotlyApp {
                     }
                     self.scan_tracks_scripts(&synced);
                     if merge_remote_history(&mut self.recent_history, synced) {
+                        self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
                         let _ = save_recent_history(&self.cfg_path, &self.recent_history);
                     }
                 }
@@ -481,18 +486,22 @@ impl MotlyApp {
                         continue;
                     }
                     self.discover_busy = false;
+                    self.discover_inflight_key = None;
                     self.discover_error = None;
                     self.scan_tracks_scripts(&tracks);
                     self.scan_playlists_scripts(&playlists);
                     self.discover_tracks = tracks;
                     self.discover_playlists = playlists;
                     self.discover_system_shelves = system_shelves;
+                    self.discover_rev = self.discover_rev.wrapping_add(1);
+                    self.discover_shelves_cache = None;
                 }
                 AppEvent::DiscoverFailed { gen, error } => {
                     if gen != self.discover_gen || !self.config.enable_discover {
                         continue;
                     }
                     self.discover_busy = false;
+                    self.discover_inflight_key = None;
                     self.discover_error = Some(error.clone());
                     self.show_toast(ctx, ToastKind::Error, error);
                 }
@@ -505,6 +514,7 @@ impl MotlyApp {
                         continue;
                     }
                     self.playlists_busy = false;
+                    self.mfy_inflight_id = None;
                     for t in &mut playlist.tracks {
                         if self.likes_tracks.iter().any(|lt| lt.id == t.id) {
                             t.liked = true;
@@ -525,6 +535,7 @@ impl MotlyApp {
                         continue;
                     }
                     self.playlists_busy = false;
+                    self.mfy_inflight_id = None;
                     if self
                         .selected_discover_playlist
                         .as_ref()

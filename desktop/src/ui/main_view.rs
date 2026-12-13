@@ -26,6 +26,12 @@ use crate::models::{
 /// Recomputed only when the filter string or likes list revision changes.
 /// Stores indices rather than cloning `Track` structs on every filter keystroke/frame.
 pub type LikesFilterCache = Option<(String, u64, Vec<usize>)>;
+
+/// Memoized Discover shelves cache keyed by `(lang, auth_session_gen, discover_rev,
+/// recent_history_rev, likes_rev)`. Recomputed only when an input revision changes
+/// instead of cloning shelves and tracks every rendered frame.
+pub type DiscoverShelvesCacheKey = (Language, u64, u64, u64, u64);
+pub type DiscoverShelvesCache = Option<(DiscoverShelvesCacheKey, Vec<DiscoverShelf>)>;
 use crate::ui::discover_shelf::{render_horizontal_shelf, web_shelf_card, SHELF_CARD_W};
 use crate::ui::feed_view::render_following_view;
 use crate::ui::icons::{
@@ -89,6 +95,10 @@ pub struct MainViewProps<'a> {
     pub selected_discover_playlist: Option<&'a Playlist>,
     pub discover_busy: bool,
     pub discover_error: Option<&'a str>,
+    pub auth_session_gen: u64,
+    pub discover_rev: u64,
+    pub recent_history_rev: u64,
+    pub discover_shelves_cache: &'a mut DiscoverShelvesCache,
     pub feed_items: &'a [FeedItem],
     pub feed_filter: &'a mut FeedFilter,
     pub feed_has_more: bool,
@@ -468,6 +478,14 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.discover_system_shelves,
                     props.recent_history,
                     props.likes_tracks,
+                    (
+                        lang,
+                        props.auth_session_gen,
+                        props.discover_rev,
+                        props.recent_history_rev,
+                        props.likes_rev,
+                    ),
+                    props.discover_shelves_cache,
                     props.selected_discover_playlist,
                     props.playlists_busy,
                     props.discover_busy,
@@ -1433,6 +1451,8 @@ fn render_discover_tab(
     discover_system_shelves: &[DiscoverShelf],
     recent_history: &[Track],
     likes_tracks: &[Track],
+    shelves_cache_key: DiscoverShelvesCacheKey,
+    discover_shelves_cache: &mut DiscoverShelvesCache,
     selected_discover_playlist: Option<&Playlist>,
     pl_tracks_busy: bool,
     busy: bool,
@@ -1527,13 +1547,24 @@ fn render_discover_tab(
     }
     ui.add_space(10.0);
 
-    let discover_shelves = build_discover_shelves(
-        lang,
-        discover_system_shelves,
-        recent_history,
-        likes_tracks,
-        tracks,
-    );
+    let cache_hit = discover_shelves_cache
+        .as_ref()
+        .is_some_and(|(k, _)| *k == shelves_cache_key);
+    if !cache_hit {
+        *discover_shelves_cache = Some((
+            shelves_cache_key,
+            build_discover_shelves(
+                lang,
+                discover_system_shelves,
+                recent_history,
+                likes_tracks,
+                tracks,
+            ),
+        ));
+    }
+    let discover_shelves: &[DiscoverShelf] = discover_shelves_cache
+        .as_ref()
+        .map_or(&[], |(_, shelves)| shelves.as_slice());
     let recent_slice = &recent_history[..recent_history.len().min(15)];
     let has_shelves = !discover_shelves.is_empty() || !recent_slice.is_empty();
 
