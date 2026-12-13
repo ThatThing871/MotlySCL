@@ -12,7 +12,7 @@ By downloading, running, or accessing `MotlySCL` or `https://motlysuana.org`, yo
 <a id="english"></a>
 ## 1. Open-Source License & Attribution
 
-- Both **MotlySCL** and **motly-auth-api** are free, open-source software released under the **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**. Your rights to inspect, copy, modify, and redistribute source code are governed strictly by GPL-3.0.
+- **MotlySCL** is free, open-source software released under the **[GNU General Public License v3.0 (GPL-3.0-only)](LICENSE)**, and the companion OAuth gateway **motly-auth-api** is released under the **[GNU Affero General Public License v3.0 (AGPL-3.0-only)](https://github.com/motly-suana/motly-auth-api/blob/main/LICENSE)**. Your rights to inspect, copy, modify, and redistribute source code are governed strictly by those licenses.
 - Original MIT notices for foundational components adapted from `LazerProOk1/soundcloud_mod` and all bundled third-party dependency notices are preserved in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## 2. Independent Project & Trademark Disclaimer
@@ -30,7 +30,7 @@ By downloading, running, or accessing `MotlySCL` or `https://motlysuana.org`, yo
 
 - **Best-Effort Public Service (Zero SLA):** `https://motlysuana.org` is provided free of charge for 1-click OAuth 2.1 + PKCE convenience without any uptime guarantee or Service Level Agreement.
 - **Rate Limits & Suspension:** The gateway enforces per-IP and per-session rate limits (`AuthLimiter`, `StatusLimiter`, `SessionLimiter`). The operator reserves the right to throttle abusive clients, purge inactive sessions (default `SESSION_TTL_DAYS = 90`), rotate keys, or shut down/modify the hosted service at any time without prior notice.
-- **Alternatives Always Available:** Because `motly-auth-api` is open source (GPL-3.0), you can self-host your own OAuth gateway (via `custom_oauth_api_host` or `MOTLY_AUTH_API_HOST`) or use MotlySCL without any hosted gateway via Direct Mode. MotlySCL ships zero third-party fallback OAuth hosts.
+- **Alternatives Always Available:** Because `motly-auth-api` is open source (AGPL-3.0-only), you can self-host your own OAuth gateway (via `custom_oauth_api_host` or `MOTLY_AUTH_API_HOST`) or use MotlySCL without any hosted gateway via Direct Mode. MotlySCL ships zero third-party fallback OAuth hosts.
 
 ## 5. No Warranty (GPL-3.0 Sections 15–16)
 
@@ -51,7 +51,7 @@ We may update these Terms and [`PRIVACY.md`](PRIVACY.md) as features evolve; all
 
 Khi tải về hoặc sử dụng ứng dụng **MotlySCL** hay cổng OAuth **`motlysuana.org`**, bạn đồng ý với các điều khoản sau cùng [Chính sách Quyền riêng tư](PRIVACY.md):
 
-1. **Giấy phép Mã nguồn mở (GPL-3.0):** Cả `MotlySCL` và `motly-auth-api` được phát hành miễn phí theo **GNU GPL v3.0** ([LICENSE](LICENSE)), giữ nguyên các thông báo bản quyền bên thứ ba trong [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+1. **Giấy phép Mã nguồn mở (GPL-3.0 & AGPL-3.0):** `MotlySCL` được phát hành miễn phí theo **GNU GPL v3.0 (`GPL-3.0-only`)** ([LICENSE](LICENSE)), giữ nguyên các thông báo bản quyền bên thứ ba trong [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md); cổng OAuth `motly-auth-api` phát hành theo **GNU Affero GPL v3.0 (`AGPL-3.0-only`)** ([motly-auth-api LICENSE](https://github.com/motly-suana/motly-auth-api/blob/main/LICENSE)).
 2. **Dự án Độc lập & Nhãn hiệu:** MotlySCL là dự án cộng đồng **không liên kết, không đại diện và không được bảo trợ bởi SoundCloud**. Mọi tên gọi/nhãn hiệu thuộc về chủ sở hữu tương ứng.
 3. **Trách nhiệm người dùng & Tôn trọng DRM:**
    - Bạn tự chịu trách nhiệm tuân thủ Điều khoản Sử dụng của SoundCloud (và các dịch vụ bạn chủ động mở như LRCLib hoặc URL playlist công khai) cũng như luật bản quyền tại nơi cư trú.

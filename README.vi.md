@@ -142,7 +142,7 @@ Bạn có thể tìm kiếm và nghe nhạc công khai ngay mà không cần tà
 - **Dán token thủ công (`F12`):** Dán `oauth_token` (hoặc Cookie header / cURL) lấy từ [soundcloud.com](https://soundcloud.com).
 
 ### Cách B — Đăng nhập 1 chạm trên trình duyệt (`motlysuana.org` hoặc tự host)
-Do quy trình OAuth 2.1 + PKCE của SoundCloud yêu cầu `client_secret` phía máy chủ, đăng nhập 1 chạm sử dụng cổng Go mã nguồn mở [`motly-auth-api`](https://github.com/motly-suana/motly-auth-api) (GPL-3.0):
+Do quy trình OAuth 2.1 + PKCE của SoundCloud yêu cầu `client_secret` phía máy chủ, đăng nhập 1 chạm sử dụng cổng Go mã nguồn mở [`motly-auth-api`](https://github.com/motly-suana/motly-auth-api) (AGPL-3.0):
 1. **Mật khẩu nằm hoàn toàn ở SoundCloud:** Trình duyệt mở thẳng trang đăng nhập và cấp quyền chính thức của SoundCloud.
 2. **Trao đổi & mã hóa phiên:** Sau khi bạn bấm **Allow**, `motlysuana.org` đổi mã OAuth và lưu phiên đã mã hóa bằng AES-256-GCM sau một `session_id` ngẫu nhiên.
 3. **Âm thanh không đi qua cổng trung gian:** Mọi yêu cầu phát nhạc trả về chuyển hướng HTTP `302` thẳng tới CDN của SoundCloud.

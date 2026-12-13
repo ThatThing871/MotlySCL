@@ -2,9 +2,9 @@
 
 [English](#english) · [Tiếng Việt](#tiếng-việt) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Terms of Use](TERMS.md) · [Security Policy](SECURITY.md) · [Website (`motlysuana.org/privacy`)](https://motlysuana.org/privacy)
 
-**Last Updated:** December 12, 2026  
-**Project:** MotlySCL (Desktop App) & Motly Auth API (`motlysuana.org`)  
-**Maintainer:** Motlysuana (Open Source, GPL-3.0)
+**Last Updated:** December 13, 2026  
+**Project:** MotlySCL (Desktop App, GPL-3.0) & Motly Auth API (`motlysuana.org`, AGPL-3.0)  
+**Maintainer:** Motlysuana (Open Source)
 
 MotlySCL is an independent open-source desktop SoundCloud client. We built MotlySCL and its optional OAuth gateway (`motly-auth-api`) around data minimization: **zero analytics, zero telemetry, zero ads, and full source-code transparency**.
 
@@ -69,7 +69,7 @@ For full trust boundaries, code signing governance, and release checksum verific
 <a id="tiếng-việt"></a>
 ## Tóm tắt Tiếng Việt (Chính sách Quyền riêng tư)
 
-**MotlySCL** và cổng đăng nhập mở **Motly Auth API (`motlysuana.org`)** là phần mềm mã nguồn mở độc lập theo giấy phép GPL-3.0, vận hành theo nguyên tắc **thu thập dữ liệu tối thiểu**:
+**MotlySCL** (GPL-3.0) và cổng đăng nhập mở **Motly Auth API (`motlysuana.org`, AGPL-3.0)** là phần mềm mã nguồn mở độc lập, vận hành theo nguyên tắc **thu thập dữ liệu tối thiểu**:
 
 1. **Không Telemetry, Không Quảng cáo, Không Cookie theo dõi:**
    - Ứng dụng desktop không gắn SDK phân tích hành vi, không tự gửi báo cáo lỗi (`crash.log` và tối đa 50 bài lịch sử `recent_history.json` chỉ nằm cục bộ trên máy bạn).

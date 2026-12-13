@@ -142,7 +142,7 @@ Talks **only** to SoundCloud directly from your PC — `motlysuana.org` is never
 - **Manual Token (`F12`):** Paste your SoundCloud `oauth_token` (or a Cookie header / cURL snippet) from [soundcloud.com](https://soundcloud.com).
 
 ### Option B — 1-Click Browser Sign-In (`motlysuana.org` or Self-Hosted)
-Because SoundCloud's OAuth 2.1 + PKCE flow requires a server-side `client_secret`, one-click sign-in uses the open-source Go gateway [`motly-auth-api`](https://github.com/motly-suana/motly-auth-api) (GPL-3.0):
+Because SoundCloud's OAuth 2.1 + PKCE flow requires a server-side `client_secret`, one-click sign-in uses the open-source Go gateway [`motly-auth-api`](https://github.com/motly-suana/motly-auth-api) (AGPL-3.0):
 1. **Your password stays with SoundCloud:** Your browser opens SoundCloud's official login and permission page directly.
 2. **Encrypted session exchange:** After you click **Allow**, `motlysuana.org` completes the OAuth code exchange and stores your session encrypted with AES-256-GCM behind an opaque `session_id`.
 3. **Audio never transits the gateway:** Playback requests return an HTTP `302` redirect straight to SoundCloud's CDN.
