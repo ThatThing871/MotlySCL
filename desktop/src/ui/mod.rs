@@ -69,7 +69,7 @@ use crate::i18n::{
     playback_failed_toast, signed_in_oauth_toast, signed_in_toast, tr, update_available_label,
     wrapped_export_failed_toast, wrapped_export_saved_toast,
 };
-use crate::library_cache::{clear_library_cache, load_library_cache, save_library_cache};
+use crate::library_cache::{clear_library_cache, load_library_cache, save_library_cache_refs};
 use crate::models::{
     AppEvent, LoginBrowserTab, NavTab, Playlist, ProfileTab, RepeatMode, SearchMode, SettingsTab,
     StreamQuality, Toast, ToastKind, Track, User, UserProfile,
@@ -2752,7 +2752,10 @@ impl NativeApp for MotlyApp {
             self.sync_headless();
         }
 
-        if !self.now_playing_open && now_playing_t <= 0.01 {
+        if self.config.artwork_mode != ArtworkMode::NowPlayingOnly
+            && !self.now_playing_open
+            && now_playing_t <= 0.01
+        {
             self.artwork.release_hero();
         }
         if !self.show_lyrics && self.lyrics.is_some() {
@@ -3065,11 +3068,17 @@ impl NativeApp for MotlyApp {
         // ── 5. Frameless Window Controls + Toast Overlay ─────────────────────
         render_window_controls(ctx, self.frameless, self.config.language);
         let toast_active = self.render_toast(ctx, now);
-        self.artwork.evict_offscreen(
-            current_track_cloned
-                .as_ref()
-                .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref())),
-        );
+        if !self.now_playing_open
+            && now_playing_t <= 0.01
+            && !self.miniplayer_mode
+            && self.active_tab != NavTab::Settings
+        {
+            self.artwork.evict_offscreen(
+                current_track_cloned
+                    .as_ref()
+                    .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref())),
+            );
+        }
 
         // ── 6. Ultra-Low-CPU Frame Pacing ────────────────────────────────────
         // Never uses ControlFlow::Poll; idles at 0.0% CPU when paused or in System Tray.

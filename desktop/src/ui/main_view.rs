@@ -42,7 +42,8 @@ use crate::ui::theme::{
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
     chip_toggle, empty_state, layout_mode_toggle, paint_artwork, paint_liquid_glass_panel,
-    paint_spinner, pill_button, playlist_card, render_playlist_detail, render_track_grid,
+    paint_spinner, pill_button, playlist_card, render_playlist_detail,
+    render_track_grid_virtualized,
     render_tracks_in_layout, text_elided, track_row, TrackRowAction,
 };
 use crate::updater::{InstallChannel, UpdateInfo};
@@ -1224,58 +1225,77 @@ fn render_likes_tab(
         return;
     }
 
+    if *track_layout == TrackLayout::Grid {
+        let load_more_label = has_more.then_some(if busy { s.loading } else { s.load_more_likes });
+        let (hit, load_more_clicked) = render_track_grid_virtualized(
+            ui,
+            "motly_likes_grid_scroll",
+            "lk_grid",
+            visible_indices.len(),
+            |display_idx| {
+                visible_indices
+                    .get(display_idx)
+                    .and_then(|&orig_idx| tracks.get(orig_idx))
+                    .map(|t| (t, None))
+            },
+            current_id,
+            is_playing,
+            artwork,
+            accent,
+            time,
+            lang,
+            load_more_label,
+            busy,
+        );
+        if let Some((display_idx, r)) = hit {
+            if let Some(track) = visible_indices
+                .get(display_idx)
+                .and_then(|&orig_idx| tracks.get(orig_idx))
+            {
+                action.apply_track_action(track, r, || {
+                    let list: Vec<Track> = visible_indices
+                        .iter()
+                        .filter_map(|&i| tracks.get(i).cloned())
+                        .collect();
+                    (display_idx, list)
+                });
+            }
+        }
+        if load_more_clicked {
+            action.load_more_likes = true;
+        }
+        return;
+    }
+
     ScrollArea::vertical()
         .id_salt("motly_likes_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if *track_layout == TrackLayout::Grid {
-                let grid_tracks: Vec<Track> = visible_indices
-                    .iter()
-                    .filter_map(|&i| tracks.get(i).cloned())
-                    .collect();
-                if let Some((display_idx, r)) = render_track_grid(
+            for (display_idx, &orig_idx) in visible_indices.iter().enumerate() {
+                let Some(track) = tracks.get(orig_idx) else {
+                    continue;
+                };
+                let r = track_row(
                     ui,
-                    "lk_grid",
-                    &grid_tracks,
-                    None,
-                    current_id,
+                    ("lk", orig_idx, track.id),
+                    display_idx,
+                    track,
+                    current_id == Some(track.id),
                     is_playing,
+                    false,
+                    compact,
                     artwork,
                     accent,
                     time,
                     lang,
-                ) {
-                    if let Some(track) = grid_tracks.get(display_idx) {
-                        action.apply_track_action(track, r, || (display_idx, grid_tracks.clone()));
-                    }
-                }
-            } else {
-                for (display_idx, &orig_idx) in visible_indices.iter().enumerate() {
-                    let Some(track) = tracks.get(orig_idx) else {
-                        continue;
-                    };
-                    let r = track_row(
-                        ui,
-                        ("lk", orig_idx, track.id),
-                        display_idx,
-                        track,
-                        current_id == Some(track.id),
-                        is_playing,
-                        false,
-                        compact,
-                        artwork,
-                        accent,
-                        time,
-                        lang,
-                    );
-                    action.apply_track_action(track, r, || {
-                        let list: Vec<Track> = visible_indices
-                            .iter()
-                            .filter_map(|&i| tracks.get(i).cloned())
-                            .collect();
-                        (display_idx, list)
-                    });
-                }
+                );
+                action.apply_track_action(track, r, || {
+                    let list: Vec<Track> = visible_indices
+                        .iter()
+                        .filter_map(|&i| tracks.get(i).cloned())
+                        .collect();
+                    (display_idx, list)
+                });
             }
             if has_more {
                 ui.add_space(12.0);

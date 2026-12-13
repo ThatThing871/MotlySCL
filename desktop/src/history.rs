@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::write_atomic_private;
+use crate::config::write_atomic_private_opts;
 use crate::models::Track;
 
 pub const MAX_RECENT_TRACKS: usize = 50;
@@ -30,13 +30,13 @@ pub fn load_recent_history(cfg_path: &Path) -> Vec<Track> {
     tracks
 }
 
-/// Atomically writes recent tracks using `write_atomic_private` (`0o600` on Unix + `sync_all`).
+/// Atomically writes recent tracks using `write_atomic_private_opts` (`0o600` on Unix, no UI-blocking `sync_all`).
 pub fn save_recent_history(cfg_path: &Path, tracks: &[Track]) -> Result<(), String> {
     let path = recent_history_path(cfg_path);
     let slice = &tracks[..tracks.len().min(MAX_RECENT_TRACKS)];
     let bytes = serde_json::to_vec(slice)
         .map_err(|e| format!("Failed to serialize history: {e}"))?;
-    write_atomic_private(&path, &bytes, false)
+    write_atomic_private_opts(&path, &bytes, false, false)
 }
 
 /// Inserts `track` at the front (most recent), deduplicating earlier entries and keeping <= 50.

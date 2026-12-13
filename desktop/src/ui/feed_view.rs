@@ -14,8 +14,8 @@ use crate::i18n::{tr, Language};
 use crate::models::{FeedFilter, FeedItem, Track};
 use crate::ui::theme::{bold, regular, ERROR_RED, TEXT_PRIMARY, TEXT_SECONDARY};
 use crate::ui::widgets::{
-    chip_toggle, empty_state, layout_mode_toggle, paint_spinner, pill_button, render_track_grid,
-    track_row_with_repost, TrackRowAction,
+    chip_toggle, empty_state, layout_mode_toggle, paint_spinner, pill_button,
+    render_track_grid_virtualized, track_row_with_repost, TrackRowAction,
 };
 
 #[derive(Default)]
@@ -177,49 +177,38 @@ pub fn render_following_view(
     }
 
     if *track_layout == TrackLayout::Grid {
-        let grid_tracks: Vec<Track> = visible.iter().map(|&idx| items[idx].track.clone()).collect();
-        let badges: Vec<Option<&str>> = visible
-            .iter()
-            .map(|&idx| items[idx].is_repost.then_some(s.feed_repost_badge))
-            .collect();
-        ScrollArea::vertical()
-            .id_salt("motly_following_feed_grid_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if let Some((row_idx, r)) = render_track_grid(
-                    ui,
-                    "ff_grid",
-                    &grid_tracks,
-                    Some(&badges),
-                    current_id,
-                    is_playing,
-                    artwork,
-                    accent,
-                    time,
-                    lang,
-                ) {
-                    if let Some(track) = grid_tracks.get(row_idx) {
-                        action.apply_track_action(track, r, || (row_idx, grid_tracks.clone()));
-                    }
-                }
-                if has_more {
-                    ui.add_space(8.0);
-                    ui.vertical_centered(|ui| {
-                        if pill_button(
-                            ui,
-                            if busy { s.loading } else { s.feed_load_more },
-                            false,
-                            accent,
-                        )
-                        .clicked()
-                            && !busy
-                        {
-                            action.load_more = true;
-                        }
-                    });
-                }
-                ui.add_space(16.0);
-            });
+        let load_more_label = has_more.then_some(if busy { s.loading } else { s.feed_load_more });
+        let (hit, load_more_clicked) = render_track_grid_virtualized(
+            ui,
+            "motly_following_feed_grid_scroll",
+            "ff_grid",
+            visible.len(),
+            |display_idx| {
+                visible
+                    .get(display_idx)
+                    .and_then(|&idx| items.get(idx))
+                    .map(|item| (&item.track, item.is_repost.then_some(s.feed_repost_badge)))
+            },
+            current_id,
+            is_playing,
+            artwork,
+            accent,
+            time,
+            lang,
+            load_more_label,
+            busy,
+        );
+        if let Some((row_idx, r)) = hit {
+            if let Some(item) = visible.get(row_idx).and_then(|&idx| items.get(idx)) {
+                action.apply_track_action(&item.track, r, || {
+                    let list = visible.iter().map(|&i| items[i].track.clone()).collect();
+                    (row_idx, list)
+                });
+            }
+        }
+        if load_more_clicked {
+            action.load_more = true;
+        }
         return action;
     }
 

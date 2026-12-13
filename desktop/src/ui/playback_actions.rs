@@ -165,13 +165,12 @@ impl MotlyApp {
         {
             return;
         }
-        let sc_playlists: Vec<Playlist> = self
+        let sc_playlists: Vec<&Playlist> = self
             .playlists
             .iter()
             .filter(|pl| !self.imported_playlists.iter().any(|ip| ip.id == pl.id))
-            .cloned()
             .collect();
-        let _ = save_library_cache(
+        let _ = save_library_cache_refs(
             &self.cfg_path,
             self.user.as_ref(),
             &self.likes_tracks,

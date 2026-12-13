@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Mesh, Painter, Pos2, Rect,
-    Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+    Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::artwork::ArtworkCache;
@@ -1637,6 +1637,18 @@ pub fn track_grid_card(
     act
 }
 
+/// Computes responsive grid layout metrics `(cols, card_w, gap, card_h)` matching `track_grid_card`.
+pub fn track_grid_metrics(avail_w: f32) -> (usize, f32, f32, f32) {
+    let gap = 12.0;
+    let avail_w = avail_w.max(180.0);
+    let cols = ((avail_w + gap) / (174.0 + gap)).floor().clamp(2.0, 7.0) as usize;
+    let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(132.0);
+    let pad = 10.0;
+    let art_sz = (card_w - pad * 2.0).max(96.0);
+    let card_h = pad + art_sz + 58.0;
+    (cols, card_w, gap, card_h)
+}
+
 /// Renders a responsive multi-column grid of large Web-style track cards.
 #[allow(clippy::too_many_arguments)]
 pub fn render_track_grid(
@@ -1651,10 +1663,7 @@ pub fn render_track_grid(
     time: f64,
     lang: Language,
 ) -> Option<(usize, TrackRowAction)> {
-    let gap = 12.0;
-    let avail_w = ui.available_width().max(180.0);
-    let cols = ((avail_w + gap) / (174.0 + gap)).floor().clamp(2.0, 7.0) as usize;
-    let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(132.0);
+    let (cols, card_w, gap, _card_h) = track_grid_metrics(ui.available_width());
     let mut hit: Option<(usize, TrackRowAction)> = None;
 
     for (row_idx, chunk) in tracks.chunks(cols).enumerate() {
@@ -1685,6 +1694,87 @@ pub fn render_track_grid(
     }
 
     hit
+}
+
+/// Renders a virtualized, zero-clone multi-column track grid inside its own `ScrollArea::show_rows`.
+/// Returns `(first_triggered_item_action, load_more_clicked)`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_track_grid_virtualized<'a, F>(
+    ui: &mut Ui,
+    scroll_id: impl std::hash::Hash,
+    id_prefix: impl std::hash::Hash + Copy,
+    count: usize,
+    mut get_item: F,
+    current_id: Option<u64>,
+    is_playing: bool,
+    artwork: &mut ArtworkCache,
+    accent: Color32,
+    time: f64,
+    lang: Language,
+    load_more_label: Option<&str>,
+    load_more_busy: bool,
+) -> (Option<(usize, TrackRowAction)>, bool)
+where
+    F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>)>,
+{
+    let (cols, card_w, gap, card_h) = track_grid_metrics(ui.available_width());
+    let grid_rows = count.div_ceil(cols);
+    let total_rows = grid_rows + usize::from(load_more_label.is_some());
+    let mut hit: Option<(usize, TrackRowAction)> = None;
+    let mut load_more_clicked = false;
+
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = gap;
+        ScrollArea::vertical()
+            .id_salt(scroll_id)
+            .auto_shrink([false, false])
+            .show_rows(ui, card_h, total_rows, |ui, row_range| {
+                for row_idx in row_range {
+                    if row_idx == grid_rows {
+                        if let Some(label) = load_more_label {
+                            ui.allocate_ui(vec2(ui.available_width(), card_h), |ui| {
+                                ui.add_space(12.0);
+                                ui.vertical_centered(|ui| {
+                                    if pill_button(ui, label, false, accent).clicked()
+                                        && !load_more_busy
+                                    {
+                                        load_more_clicked = true;
+                                    }
+                                });
+                            });
+                        }
+                        continue;
+                    }
+                    let start = row_idx * cols;
+                    let end = (start + cols).min(count);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for idx in start..end {
+                            if let Some((t, badge)) = get_item(idx) {
+                                let r = track_grid_card(
+                                    ui,
+                                    (id_prefix, idx, t.id),
+                                    card_w,
+                                    t,
+                                    current_id == Some(t.id),
+                                    is_playing,
+                                    badge,
+                                    artwork,
+                                    accent,
+                                    time,
+                                    lang,
+                                );
+                                if r.any_triggered() {
+                                    hit = Some((idx, r));
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+    });
+
+    (hit, load_more_clicked)
 }
 
 /// Renders a slice of tracks using either the Web-style Grid layout or compact List rows,

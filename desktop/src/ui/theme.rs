@@ -388,13 +388,20 @@ fn apply_system_fonts(
     script_mask: u8,
     include_ui_symbols: bool,
     prefer_cn: bool,
-) {
+) -> bool {
+    let key = (script_mask, include_ui_symbols, prefer_cn);
+    let key_id = egui::Id::new("motly_applied_font_key");
+    if ctx.data(|d| d.get_temp::<(u8, bool, bool)>(key_id)) == Some(key) {
+        return false;
+    }
     ctx.set_fonts(build_font_definitions(
         script_mask,
         include_ui_symbols,
         prefer_cn,
     ));
+    ctx.data_mut(|d| d.insert_temp(key_id, key));
     crate::ui::display_text::clear_wrapped_text_cache(ctx);
+    true
 }
 
 fn build_font_definitions(
@@ -734,8 +741,11 @@ mod tests {
         let mut loaded = 0u8;
         sync_script_fonts(&ctx, &mut loaded, SCRIPT_CN, true);
         assert_eq!(loaded, SCRIPT_CN);
+        assert!(!apply_system_fonts(&ctx, SCRIPT_CN, true, true));
         sync_script_fonts(&ctx, &mut loaded, 0, false);
         assert_eq!(loaded, 0);
+        assert!(!apply_system_fonts(&ctx, 0, true, false));
+        assert!(apply_system_fonts(&ctx, 0, false, false));
     }
 
     #[test]

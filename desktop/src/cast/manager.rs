@@ -18,7 +18,7 @@ use crossbeam_channel::Sender as CbSender;
 use tokio::sync::{mpsc, watch};
 
 use crate::api::SoundCloudClient;
-use crate::audio::cache::{register_live, AudioCache, DiskStreamSink};
+use crate::audio::cache::{register_live, AudioCache, DiskStreamSink, LiveDownload};
 use crate::audio::{PlayTrackRequest, PlaybackSnapshot};
 use crate::cast::cast_proto::CastMessage;
 use crate::cast::dlna::{build_lan_http_client, discover_dlna, DlnaClient, DlnaTransportState};
@@ -114,6 +114,12 @@ pub fn compute_interpolated_position(
     }
 }
 
+struct ActiveCastLoad {
+    gen: u64,
+    live: Arc<LiveDownload>,
+    abort_handle: tokio::task::AbortHandle,
+}
+
 struct ActiveCastSession {
     session_id: u64,
     state: CastConnectionState,
@@ -124,6 +130,7 @@ struct ActiveCastSession {
     load_gen: Arc<AtomicU64>,
     part_seq: Arc<AtomicU64>,
     download_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    active_load: Arc<Mutex<Option<ActiveCastLoad>>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -259,6 +266,7 @@ impl CastManager {
                 load_gen: self.load_gen.clone(),
                 part_seq: Arc::new(AtomicU64::new(1)),
                 download_cancel: Arc::new(Mutex::new(None)),
+                active_load: Arc::new(Mutex::new(None)),
                 shutdown_tx,
             });
         }
@@ -318,6 +326,15 @@ impl CastManager {
             if let Some(cancel) = lock_unpoisoned(&sess.download_cancel).take() {
                 cancel.store(true, Ordering::Release);
             }
+            if let Some(prev) = lock_unpoisoned(&sess.active_load).take() {
+                prev.live.abort();
+                prev.abort_handle.abort();
+                let part = prev.live.part_path.clone();
+                self.rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let _ = tokio::fs::remove_file(&part).await;
+                });
+            }
             let _ = sess.cmd_tx.send(CastSessionCmd::Disconnect);
             let _ = sess.shutdown_tx.send(true);
             sess.relay.shutdown();
@@ -352,7 +369,18 @@ impl CastManager {
         req: PlayTrackRequest,
         start_secs: f64,
     ) -> u64 {
-        let (session_id, prefer_mp3, lan_ip, relay, cmd_tx, snap, load_gen, part_seq, dl_cancel) = {
+        let (
+            session_id,
+            prefer_mp3,
+            lan_ip,
+            relay,
+            cmd_tx,
+            snap,
+            load_gen,
+            part_seq,
+            dl_cancel,
+            active_load,
+        ) = {
             let guard = lock_unpoisoned(&self.active);
             let Some(sess) = guard.as_ref() else {
                 return 0;
@@ -379,12 +407,22 @@ impl CastManager {
                 sess.load_gen.clone(),
                 sess.part_seq.clone(),
                 sess.download_cancel.clone(),
+                sess.active_load.clone(),
             )
         };
 
         let gen = load_gen.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(prev) = lock_unpoisoned(&dl_cancel).take() {
             prev.store(true, Ordering::Release);
+        }
+        if let Some(prev) = lock_unpoisoned(&active_load).take() {
+            prev.live.abort();
+            prev.abort_handle.abort();
+            let part = prev.live.part_path.clone();
+            self.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let _ = tokio::fs::remove_file(&part).await;
+            });
         }
         let cancel = Arc::new(AtomicBool::new(false));
         *lock_unpoisoned(&dl_cancel) = Some(cancel.clone());
@@ -523,6 +561,25 @@ impl CastManager {
                 }
             });
 
+            if !still_active() {
+                cancel.store(true, Ordering::Release);
+                live.abort();
+                dl_handle.abort();
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return;
+            }
+            {
+                let mut slot = lock_unpoisoned(&active_load);
+                if let Some(prev) = slot.replace(ActiveCastLoad {
+                    gen,
+                    live: live.clone(),
+                    abort_handle: dl_handle.abort_handle(),
+                }) {
+                    prev.live.abort();
+                    prev.abort_handle.abort();
+                }
+            }
+
             // Wait until initial audio header bytes hit disk (`>= 16 KiB` or download finished).
             let startup_wait = Instant::now();
             loop {
@@ -631,6 +688,10 @@ impl CastManager {
                         }
                     }
                 }
+            }
+            let mut slot = lock_unpoisoned(&active_load);
+            if slot.as_ref().is_some_and(|cur| cur.gen == gen) {
+                slot.take();
             }
         });
 

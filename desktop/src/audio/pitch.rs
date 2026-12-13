@@ -22,7 +22,7 @@
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,8 +33,10 @@ use rodio::Source;
 pub struct TimePitchParams {
     speed_bits: AtomicU32,
     pitch_semitones_bits: AtomicU32,
+    pitch_ratio_bits: AtomicU32,
     stretch_bits: AtomicU32,
     passthrough: AtomicBool,
+    param_gen: AtomicU64,
 }
 
 impl Default for TimePitchParams {
@@ -42,21 +44,26 @@ impl Default for TimePitchParams {
         Self {
             speed_bits: AtomicU32::new(1.0f32.to_bits()),
             pitch_semitones_bits: AtomicU32::new(0.0f32.to_bits()),
+            pitch_ratio_bits: AtomicU32::new(1.0f32.to_bits()),
             stretch_bits: AtomicU32::new(1.0f32.to_bits()),
             passthrough: AtomicBool::new(true),
+            param_gen: AtomicU64::new(0),
         }
     }
 }
 
 impl TimePitchParams {
     fn recompute_cached(&self) {
-        let pitch_ratio = self.pitch_ratio();
+        let pitch_ratio = 2.0_f32.powf(self.pitch_semitones() / 12.0).clamp(0.25, 4.0);
         let stretch = (self.speed() / pitch_ratio).clamp(0.25, 4.0);
+        self.pitch_ratio_bits
+            .store(pitch_ratio.to_bits(), Ordering::Relaxed);
         self.stretch_bits.store(stretch.to_bits(), Ordering::Relaxed);
         self.passthrough.store(
             (stretch - 1.0).abs() < 0.005 && (pitch_ratio - 1.0).abs() < 0.0005,
             Ordering::Relaxed,
         );
+        self.param_gen.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_speed(&self, speed: f32) {
@@ -88,9 +95,9 @@ impl TimePitchParams {
         f32::from_bits(self.pitch_semitones_bits.load(Ordering::Relaxed)).clamp(-12.0, 12.0)
     }
 
-    /// Frequency multiplier `2^(semitones / 12)`.
+    /// Cached frequency multiplier `2^(semitones / 12)`.
     pub fn pitch_ratio(&self) -> f32 {
-        2.0_f32.powf(self.pitch_semitones() / 12.0)
+        f32::from_bits(self.pitch_ratio_bits.load(Ordering::Relaxed)).clamp(0.25, 4.0)
     }
 
     /// Cached time-stretch factor for the WSOLA stage (`speed / pitch_ratio`).
@@ -100,6 +107,11 @@ impl TimePitchParams {
 
     pub fn is_passthrough(&self) -> bool {
         self.passthrough.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn generation(&self) -> u64 {
+        self.param_gen.load(Ordering::Acquire)
     }
 }
 
@@ -197,6 +209,7 @@ pub struct TimePitchSource<S: Source> {
     resamp_tail_frames: usize,
     cached_wsola_bypass: bool,
     cached_resample_ratio: f32,
+    last_param_gen: u64,
     check_counter: u8,
 }
 
@@ -220,6 +233,7 @@ impl<S: Source> TimePitchSource<S> {
         let seek_radius = ((sample_rate as usize) * 12 / 1000).clamp(128, 768);
         let resample_ratio = Self::compute_resample_ratio(&params, nudge_bits.as_deref());
         let wsola_bypass = Self::is_wsola_bypass(params.stretch_ratio());
+        let last_param_gen = params.generation();
 
         Self {
             inner,
@@ -251,6 +265,7 @@ impl<S: Source> TimePitchSource<S> {
             resamp_tail_frames: 0,
             cached_wsola_bypass: wsola_bypass,
             cached_resample_ratio: resample_ratio,
+            last_param_gen,
             check_counter: 0,
         }
     }
@@ -277,6 +292,7 @@ impl<S: Source> TimePitchSource<S> {
 
     #[inline]
     fn refresh_params(&mut self) {
+        self.last_param_gen = self.params.generation();
         if self.nudge_bits.is_none() && self.params.is_passthrough() {
             self.cached_wsola_bypass = true;
             self.cached_resample_ratio = 1.0;
@@ -838,16 +854,16 @@ impl<S: Source> Iterator for TimePitchSource<S> {
             return Some(s);
         }
 
-        // Refresh atomics immediately whenever buffered stage empties or every 64 samples in bypass.
-        if self.out_buf.is_empty() || !self.cached_wsola_bypass {
+        // Fast-path passthrough: only one atomic generation load per sample unless
+        // speed/pitch changed (immediate refresh) or AutoMix/WSOLA is active (every 64 samples).
+        let cur_gen = self.params.generation();
+        if cur_gen != self.last_param_gen
+            || (self.check_counter == 0
+                && (self.nudge_bits.is_some() || !self.cached_wsola_bypass))
+        {
             self.refresh_params();
-            self.check_counter = 1;
-        } else {
-            if self.check_counter == 0 {
-                self.refresh_params();
-            }
-            self.check_counter = self.check_counter.wrapping_add(1) & 63;
         }
+        self.check_counter = self.check_counter.wrapping_add(1) & 63;
 
         let resamp_bypass = Self::is_resamp_bypass(self.cached_resample_ratio);
         if resamp_bypass {
@@ -1195,5 +1211,33 @@ mod tests {
         let out: Vec<f32> = src.collect();
         assert!(!out.is_empty());
         assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn cached_pitch_ratio_and_gen_wakeup_respond_immediately_from_passthrough() {
+        let params = Arc::new(TimePitchParams::default());
+        assert_eq!(params.generation(), 0);
+        assert!((params.pitch_ratio() - 1.0).abs() < 1e-6);
+
+        let sr = 48_000u32;
+        let samples = stereo_sine(440.0, 0.5, sr, 0.25);
+        let mut src =
+            TimePitchSource::new(SamplesBuffer::new(nz!(2), nz!(48000), samples), params.clone());
+
+        // Consume a few samples in 1.0x passthrough so check_counter != 0.
+        for _ in 0..17 {
+            assert!(src.next().is_some());
+        }
+        assert!(src.cached_wsola_bypass);
+        assert!((src.cached_resample_ratio - 1.0).abs() < 1e-6);
+
+        // Live pitch change must bump generation and refresh on the very next sample.
+        params.set_pitch_semitones(12.0);
+        assert_eq!(params.generation(), 1);
+        assert!((params.pitch_ratio() - 2.0).abs() < 1e-5);
+        assert!(src.next().is_some());
+        assert_eq!(src.last_param_gen, 1);
+        assert!((src.cached_resample_ratio - 2.0).abs() < 1e-5);
+        assert!(!src.cached_wsola_bypass);
     }
 }

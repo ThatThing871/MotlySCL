@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use futures_util::stream::FuturesOrdered;
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use reqwest::{Client, Method, StatusCode};
@@ -916,70 +917,41 @@ async fn stream_hls_from_offset_inner(
         }
     }
 
-    type SegmentFetchTask = (usize, tokio::task::JoinHandle<Result<Vec<u8>, String>>);
-    let mut inflight: Vec<SegmentFetchTask> = Vec::new();
+    let mut inflight = FuturesOrdered::new();
     let mut next_idx = start_idx;
     let total_segs = playlist.segments.len();
 
-    let fill_window = |inflight: &mut Vec<SegmentFetchTask>, next_idx: &mut usize| {
-        while *next_idx < total_segs && inflight.len() < HLS_PREFETCH_SEGMENTS {
+    loop {
+        while next_idx < total_segs && inflight.len() < HLS_PREFETCH_SEGMENTS {
             let c = sc.media_http.clone();
-            let u = playlist.segments[*next_idx].url.clone();
-            let idx = *next_idx;
-            inflight.push((
-                idx,
-                tokio::spawn(async move { fetch_segment_with_retry(&c, &u).await }),
-            ));
-            *next_idx += 1;
+            let u = playlist.segments[next_idx].url.clone();
+            let idx = next_idx;
+            inflight.push_back(async move { (idx, fetch_segment_with_retry(&c, &u).await) });
+            next_idx += 1;
         }
-    };
 
-    fill_window(&mut inflight, &mut next_idx);
+        let Some((orig_idx, seg_res)) = inflight.next().await else {
+            break;
+        };
 
-    while !inflight.is_empty() {
-        let (orig_idx, handle) = inflight.remove(0);
-        match handle.await {
-            Ok(Ok(mut segment)) => {
-                if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[orig_idx].key {
-                    let key = key_cache
-                        .get(uri)
-                        .ok_or_else(|| "Missing cached AES-128 key".to_string())?;
-                    let computed_iv = segment_iv(*iv, playlist.media_sequence, orig_idx);
-                    segment = decrypt_aes128_cbc_pkcs7(&segment, key, &computed_iv)?;
-                }
-                if let Some(stripped) = unwrap_mpeg_ts_audio(&segment) {
-                    segment = stripped;
-                }
-                if !emitted_audio_header {
-                    if !is_streamable_audio_prefix(&segment) {
-                        for (_, pending) in inflight {
-                            pending.abort();
-                        }
-                        return Err("HLS segment is not decodable audio".to_string());
-                    }
-                    emitted_audio_header = true;
-                }
-                if let Err(e) = sink.on_chunk(&segment) {
-                    for (_, pending) in inflight {
-                        pending.abort();
-                    }
-                    return Err(e);
-                }
-            }
-            Ok(Err(e)) => {
-                for (_, pending) in inflight {
-                    pending.abort();
-                }
-                return Err(format!("HLS segment failed: {e}"));
-            }
-            Err(e) => {
-                for (_, pending) in inflight {
-                    pending.abort();
-                }
-                return Err(format!("HLS task panicked: {e}"));
-            }
+        let mut segment = seg_res.map_err(|e| format!("HLS segment failed: {e}"))?;
+        if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[orig_idx].key {
+            let key = key_cache
+                .get(uri)
+                .ok_or_else(|| "Missing cached AES-128 key".to_string())?;
+            let computed_iv = segment_iv(*iv, playlist.media_sequence, orig_idx);
+            segment = decrypt_aes128_cbc_pkcs7(&segment, key, &computed_iv)?;
         }
-        fill_window(&mut inflight, &mut next_idx);
+        if let Some(stripped) = unwrap_mpeg_ts_audio(&segment) {
+            segment = stripped;
+        }
+        if !emitted_audio_header {
+            if !is_streamable_audio_prefix(&segment) {
+                return Err("HLS segment is not decodable audio".to_string());
+            }
+            emitted_audio_header = true;
+        }
+        sink.on_chunk(&segment)?;
     }
 
     let resolved_dur = (total_dur > 1.0).then_some(total_dur);

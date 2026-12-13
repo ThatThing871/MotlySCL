@@ -160,6 +160,17 @@ impl Drop for CastRelayServer {
     }
 }
 
+fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+    )
+}
+
 async fn accept_loop(
     listener: TcpListener,
     state: Arc<RelayState>,
@@ -176,8 +187,13 @@ async fn accept_loop(
                 }
             }
             accepted = listener.accept() => {
-                let Ok((stream, _peer)) = accepted else {
-                    break;
+                let (stream, _peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) if is_transient_accept_error(&err) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    Err(_) => break,
                 };
                 let Ok(permit) = state.conn_limit.clone().try_acquire_owned() else {
                     drop(stream);
@@ -719,5 +735,30 @@ mod tests {
         writer_handle.await.expect("writer task");
         server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_accept_errors_are_classified_separately_from_fatal_errors() {
+        for kind in [
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::TimedOut,
+        ] {
+            assert!(is_transient_accept_error(&std::io::Error::new(
+                kind,
+                "transient"
+            )));
+        }
+        for kind in [
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::BrokenPipe,
+        ] {
+            assert!(!is_transient_accept_error(&std::io::Error::new(
+                kind, "fatal"
+            )));
+        }
     }
 }

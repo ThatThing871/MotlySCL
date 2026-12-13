@@ -959,19 +959,22 @@ impl AudioEngine {
             *guard = Some(new_player);
         }
         self.player_mixer_gen.store(mixer_gen, Ordering::Release);
-        let mut active = lock_unpoisoned(&self.active);
-        if let Some(old) = active.take() {
-            if let Some(part) = old.part_path.as_ref().filter(|p| {
-                meta.part_path
-                    .as_ref()
-                    .map(|m| m.as_path() != p.as_path())
-                    .unwrap_or(true)
-            }) {
-                let _ = std::fs::remove_file(part);
-            }
+        let stale_part = {
+            let mut active = lock_unpoisoned(&self.active);
+            let removed = active.take().and_then(|old| {
+                old.part_path.filter(|p| {
+                    meta.part_path
+                        .as_ref()
+                        .map(|m| m.as_path() != p.as_path())
+                        .unwrap_or(true)
+                })
+            });
+            *active = Some(meta);
+            removed
+        };
+        if let Some(part) = stale_part {
+            self.remove_part_file_with_retry(part);
         }
-        *active = Some(meta);
-        drop(active);
         *lock_unpoisoned(&self.position_secs) = initial_pos_secs;
         self.has_track.store(true, Ordering::Relaxed);
         self.ended_notified.store(false, Ordering::Relaxed);
@@ -1750,9 +1753,10 @@ impl AudioEngine {
                     if self.load_gen.load(Ordering::Acquire) != generation {
                         if let Ok((p, _, _, _)) = built {
                             p.stop();
+                            drop(p);
                         }
                         if !outcome.is_complete_from_zero {
-                            let _ = std::fs::remove_file(&part_path);
+                            self.remove_part_file_with_retry(part_path);
                         }
                         return;
                     }
@@ -1784,7 +1788,8 @@ impl AudioEngine {
                                     cached_path: outcome
                                         .is_complete_from_zero
                                         .then_some(final_path),
-                                    part_path: None,
+                                    part_path: (!outcome.is_complete_from_zero)
+                                        .then_some(part_path),
                                     duration_secs: dur,
                                     base_offset_secs: origin,
                                     last_wall_pos_secs: 0.0,
@@ -1803,15 +1808,15 @@ impl AudioEngine {
                             });
                         }
                         Err(e) => {
+                            if !outcome.is_complete_from_zero {
+                                self.remove_part_file_with_retry(part_path);
+                            }
                             self.clear_loading_if(generation);
                             let _ = self.event_tx.send(AppEvent::TrackLoadFailed {
                                 generation,
                                 error: e,
                             });
                         }
-                    }
-                    if !outcome.is_complete_from_zero {
-                        let _ = std::fs::remove_file(&part_path);
                     }
                     (self.repaint_notify)();
                 }
@@ -2630,7 +2635,8 @@ impl AudioEngine {
                 .clone()
                 .or_else(|| engine.cache.resolve_valid_cached(prep.hint.track_id));
             let live_opt = prep.source.live.clone();
-            let from_cache = cached.is_some() && live_opt.is_none();
+            let from_cache = cached.is_some();
+            let used_growing_reader = cached.is_none() && live_opt.is_some();
             let in_start_secs = if cached.is_some() {
                 prep.plan.in_start_secs
             } else {
@@ -2731,9 +2737,11 @@ impl AudioEngine {
             };
             if let Some(resolved_cache) = engine.cache.resolve_valid_cached(prep.hint.track_id) {
                 prep.source.cached_path = Some(resolved_cache);
-                prep.source.part_path = None;
-                prep.source.live = None;
-                prep.source.download_cancel = None;
+                if !used_growing_reader {
+                    prep.source.part_path = None;
+                    prep.source.live = None;
+                    prep.source.download_cancel = None;
+                }
             }
             prep.source.base_offset_secs = applied_seek;
 

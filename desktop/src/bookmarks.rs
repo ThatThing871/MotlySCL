@@ -470,7 +470,7 @@ impl BookmarkStore {
         }
         let json = serde_json::to_vec(self)
             .map_err(|e| format!("Failed to serialize bookmarks: {e}"))?;
-        write_atomic_private_opts(&path, &json, false, false)
+        write_atomic_private_opts(&path, &json, false, true)
     }
 
     /// Drops all in-memory bookmark allocations immediately (used when disabling feature toggle).

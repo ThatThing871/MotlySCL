@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::write_atomic_private;
+use crate::config::write_atomic_private_opts;
 use crate::models::{Playlist, Track, User};
 
 pub const MAX_CACHED_LIKES: usize = 200;
@@ -50,19 +50,20 @@ pub fn load_library_cache(cfg_path: &Path) -> Option<CachedLibrary> {
     Some(cached)
 }
 
-/// Atomically persists a bounded snapshot of the signed-in user's likes & playlists.
-pub fn save_library_cache(
+/// Atomically persists a bounded library snapshot from borrowed playlist references,
+/// avoiding redundant intermediate `Vec<Playlist>` clones and UI-blocking `sync_all`.
+pub fn save_library_cache_refs(
     cfg_path: &Path,
     user: Option<&User>,
     likes: &[Track],
-    playlists: &[Playlist],
+    playlists: &[&Playlist],
 ) -> Result<(), String> {
     let likes_tracks = likes[..likes.len().min(MAX_CACHED_LIKES)].to_vec();
     let playlists = playlists
         .iter()
         .take(MAX_CACHED_PLAYLISTS)
         .map(|pl| {
-            let mut copy = pl.clone();
+            let mut copy = (*pl).clone();
             copy.tracks.truncate(MAX_CACHED_TRACKS_PER_PLAYLIST);
             copy
         })
@@ -74,7 +75,7 @@ pub fn save_library_cache(
     };
     let bytes = serde_json::to_vec(&payload)
         .map_err(|e| format!("Failed to serialize library cache: {e}"))?;
-    write_atomic_private(&library_cache_path(cfg_path), &bytes, false)
+    write_atomic_private_opts(&library_cache_path(cfg_path), &bytes, false, false)
 }
 
 /// Removes the local library cache from disk (called on logout).
@@ -124,7 +125,7 @@ mod tests {
             is_go_plus: false,
         };
         let likes: Vec<Track> = (1..=250).map(sample_track).collect();
-        let playlists = vec![Playlist {
+        let playlist = Playlist {
             id: 99,
             title: "My Mix".to_string(),
             creator: "Tester".to_string(),
@@ -133,9 +134,10 @@ mod tests {
             artwork_url: None,
             track_count: 80,
             tracks: (1..=80).map(sample_track).collect(),
-        }];
+        };
 
-        save_library_cache(&cfg_path, Some(&user), &likes, &playlists).expect("save cache");
+        save_library_cache_refs(&cfg_path, Some(&user), &likes, &[&playlist])
+            .expect("save cache");
         let loaded = load_library_cache(&cfg_path).expect("load cache");
         assert_eq!(loaded.user.as_ref().map(|u| u.id), Some(42));
         assert_eq!(loaded.likes_tracks.len(), MAX_CACHED_LIKES);
