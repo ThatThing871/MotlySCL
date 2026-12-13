@@ -96,6 +96,39 @@ impl SoundCloudClient {
         Ok(Vec::new())
     }
 
+    /// Posts one lightweight (~300 byte, 0 audio bytes) `POST api-v2.soundcloud.com/me/play-history`
+    /// signal strictly for direct manual `oauth_token` sessions (because api-v2 CDN streams do not
+    /// auto-record SoundCloud Listening History the way Official OAuth API streams do).
+    pub async fn report_direct_token_play(&self, track_id: u64) {
+        if track_id == 0 {
+            return;
+        }
+        let Some(tok) = self.oauth_token_value().await else {
+            return;
+        };
+        let Ok(cid) = self.get_or_fetch_client_id().await else {
+            return;
+        };
+        let base = format!("{SC_API_V2}/me/play-history");
+        if !is_trusted_soundcloud_auth_url(&base) {
+            return;
+        }
+        let full = append_client_id(&base, &cid);
+        let Ok(tail) = strip_https_prefix(&full) else {
+            return;
+        };
+        let https_url = format!("https://{tail}");
+        let payload = format!(r#"{{"track_urn":"soundcloud:tracks:{track_id}"}}"#);
+        let _ = self
+            .sc_api_request(Method::POST, &https_url)
+            .header(AUTHORIZATION, format!("OAuth {tok}"))
+            .header(CONTENT_TYPE, "application/json")
+            .timeout(Duration::from_secs(6))
+            .body(payload)
+            .send()
+            .await;
+    }
+
     /// Sends one ultra-lightweight (~300 byte, 0 audio bytes) play signal for a track played
     /// from local disk cache so repeated listens still sync to SoundCloud Listening History.
     pub async fn report_cached_play(&self, track_id: u64) {
@@ -104,28 +137,8 @@ impl SoundCloudClient {
         }
 
         // 1. Direct `oauth_token`: POST `api-v2.soundcloud.com/me/play-history`.
-        if let Some(tok) = self.oauth_token_value().await {
-            let Ok(cid) = self.get_or_fetch_client_id().await else {
-                return;
-            };
-            let base = format!("{SC_API_V2}/me/play-history");
-            if !is_trusted_soundcloud_auth_url(&base) {
-                return;
-            }
-            let full = append_client_id(&base, &cid);
-            let Ok(tail) = strip_https_prefix(&full) else {
-                return;
-            };
-            let https_url = format!("https://{tail}");
-            let payload = format!(r#"{{"track_urn":"soundcloud:tracks:{track_id}"}}"#);
-            let _ = self
-                .sc_api_request(Method::POST, &https_url)
-                .header(AUTHORIZATION, format!("OAuth {tok}"))
-                .header(CONTENT_TYPE, "application/json")
-                .timeout(Duration::from_secs(6))
-                .body(payload)
-                .send()
-                .await;
+        if self.has_direct_token().await {
+            self.report_direct_token_play(track_id).await;
             return;
         }
 

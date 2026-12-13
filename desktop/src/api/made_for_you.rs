@@ -681,6 +681,24 @@ pub fn build_discover_shelves(
     out
 }
 
+fn build_mix_playlist(mix: &MadeForYouMix, id: u64, mut tracks: Vec<Track>) -> Playlist {
+    tracks.truncate(MAX_MIX_TRACKS);
+    let cover = mix
+        .artwork_url
+        .clone()
+        .or_else(|| tracks.first().and_then(|t| t.artwork_url.clone()));
+    Playlist {
+        id,
+        title: mix.title.clone(),
+        creator: mix.subtitle.clone(),
+        creator_id: None,
+        is_album: false,
+        artwork_url: cover,
+        track_count: tracks.len(),
+        tracks,
+    }
+}
+
 impl SoundCloudClient {
     /// Fetches native SoundCloud Discover shelves from `/mixed-selections` via direct
     /// `oauth_token` OR via the authenticated `motly-auth-api` OAuth 1-click proxy
@@ -714,67 +732,56 @@ impl SoundCloudClient {
         &self,
         mix: &MadeForYouMix,
     ) -> Result<Playlist, String> {
+        let mut had_native_source = false;
+        let mut last_native_err: Option<String> = None;
+
         // 1. Prefer native SoundCloud System Playlist when a validated URN is available.
         if let Some(clean_urn) = mix
             .system_urn
             .as_deref()
             .and_then(sanitize_system_playlist_urn)
         {
+            had_native_source = true;
             let encoded = urlencoding::encode(&clean_urn);
-            let native_val = if self.oauth_token.read().await.is_some() {
+            let native_res = if self.oauth_token.read().await.is_some() {
                 let url = format!("{SC_API_V2}/system-playlists/{encoded}");
-                self.api_request_json::<serde_json::Value>(Method::GET, &url)
-                    .await
-                    .ok()
+                Some(
+                    self.api_request_json::<serde_json::Value>(Method::GET, &url)
+                        .await,
+                )
             } else if self.current_session_id().await.is_some() {
                 let path = format!("/discover/system-playlists/{encoded}");
-                self.scnative_request_json::<serde_json::Value>(Method::GET, &path, None)
-                    .await
-                    .ok()
+                Some(
+                    self.scnative_request_json::<serde_json::Value>(Method::GET, &path, None)
+                        .await,
+                )
             } else {
                 None
             };
-            if let Some(val) = native_val {
-                let mut tracks = self.parse_and_hydrate_system_tracks(&val).await;
-                if !tracks.is_empty() {
-                    tracks.truncate(MAX_MIX_TRACKS);
-                    let cover = mix
-                        .artwork_url
-                        .clone()
-                        .or_else(|| tracks.first().and_then(|t| t.artwork_url.clone()));
-                    return Ok(Playlist {
-                        id: 0,
-                        title: mix.title.clone(),
-                        creator: mix.subtitle.clone(),
-                        creator_id: None,
-                        is_album: false,
-                        artwork_url: cover,
-                        track_count: tracks.len(),
-                        tracks,
-                    });
+            match native_res {
+                Some(Ok(val)) => {
+                    let tracks = self.parse_and_hydrate_system_tracks(&val).await;
+                    if !tracks.is_empty() {
+                        return Ok(build_mix_playlist(mix, 0, tracks));
+                    }
                 }
+                Some(Err(err)) => {
+                    last_native_err = Some(err);
+                }
+                None => {}
             }
         }
 
         // 2. Curated numeric SoundCloud playlist returned inside `/mixed-selections`.
         if let Some(pid) = mix.playlist_id.filter(|&id| id > 0) {
-            if let Ok(mut tracks) = self.fetch_playlist_tracks(pid).await {
-                if !tracks.is_empty() {
-                    tracks.truncate(MAX_MIX_TRACKS);
-                    let cover = mix
-                        .artwork_url
-                        .clone()
-                        .or_else(|| tracks.first().and_then(|t| t.artwork_url.clone()));
-                    return Ok(Playlist {
-                        id: pid,
-                        title: mix.title.clone(),
-                        creator: mix.subtitle.clone(),
-                        creator_id: None,
-                        is_album: false,
-                        artwork_url: cover,
-                        track_count: tracks.len(),
-                        tracks,
-                    });
+            had_native_source = true;
+            match self.fetch_playlist_tracks(pid).await {
+                Ok(tracks) if !tracks.is_empty() => {
+                    return Ok(build_mix_playlist(mix, pid, tracks));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    last_native_err = Some(err);
                 }
             }
         }
@@ -789,6 +796,11 @@ impl SoundCloudClient {
             .cloned()
             .collect();
         if valid_seeds.is_empty() {
+            if had_native_source {
+                return Err(last_native_err.unwrap_or_else(|| {
+                    "Could not load tracks for this SoundCloud playlist.".to_string()
+                }));
+            }
             return Err("Play or like a track first to personalize your mix.".to_string());
         }
 
@@ -804,20 +816,7 @@ impl SoundCloudClient {
 
         let tracks =
             assemble_personalized_mix_tracks(&valid_seeds, related_buckets, MAX_MIX_TRACKS);
-        let cover = mix
-            .artwork_url
-            .clone()
-            .or_else(|| tracks.first().and_then(|t| t.artwork_url.clone()));
-        Ok(Playlist {
-            id: 0,
-            title: mix.title.clone(),
-            creator: mix.subtitle.clone(),
-            creator_id: None,
-            is_album: false,
-            artwork_url: cover,
-            track_count: tracks.len(),
-            tracks,
-        })
+        Ok(build_mix_playlist(mix, 0, tracks))
     }
 
     async fn parse_and_hydrate_system_tracks(&self, val: &serde_json::Value) -> Vec<Track> {
@@ -825,7 +824,6 @@ impl SoundCloudClient {
             return Vec::new();
         };
         let mut tracks: Vec<Track> = Vec::with_capacity(raw_tracks.len().min(MAX_MIX_TRACKS));
-        let mut stub_ids: Vec<u64> = Vec::new();
 
         for item in raw_tracks.iter().take(MAX_MIX_TRACKS) {
             if let Some(track) = serde_json::from_value::<RawTrackDto>(item.clone())
@@ -838,16 +836,14 @@ impl SoundCloudClient {
                 }
             }
             if let Some(id) = item.get("id").and_then(|v| v.as_u64()).filter(|&id| id > 0) {
-                stub_ids.push(id);
+                // Keep stub tracks in their original slot so seed track #1 stays at the top
+                // after batch hydration via `/tracks?ids=...`.
+                tracks.push(Track {
+                    id,
+                    urn: format!("soundcloud:tracks:{id}"),
+                    ..Default::default()
+                });
             }
-        }
-
-        if !stub_ids.is_empty() {
-            tracks.extend(stub_ids.into_iter().map(|id| Track {
-                id,
-                urn: format!("soundcloud:tracks:{id}"),
-                ..Default::default()
-            }));
         }
 
         self.hydrate_stub_or_preview_tracks(&mut tracks).await;

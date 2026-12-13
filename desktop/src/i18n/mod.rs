@@ -354,6 +354,7 @@ pub struct Strings {
     pub toast_signed_out: &'static str,
     pub toast_signin_to_follow: &'static str,
     pub toast_signin_to_like: &'static str,
+    pub toast_direct_token_like_blocked: &'static str,
     pub toast_queue_shuffled: &'static str,
     pub toast_link_copied: &'static str,
     pub toast_track_link_copied: &'static str,

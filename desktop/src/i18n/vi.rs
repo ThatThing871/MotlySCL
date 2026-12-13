@@ -224,6 +224,7 @@ pub(super) static STRINGS: Strings = Strings {
     toast_signed_out: "Đã đăng xuất",
     toast_signin_to_follow: "Hãy đăng nhập để theo dõi nghệ sĩ",
     toast_signin_to_like: "Hãy đăng nhập để thích bài hát",
+    toast_direct_token_like_blocked: "SoundCloud chặn bấm Thích bằng token dán tay — hãy dùng đăng nhập OAuth 1-click để đồng bộ Thích ổn định",
     toast_queue_shuffled: "Đã trộn hàng đợi",
     toast_link_copied: "Đã sao chép liên kết",
     toast_track_link_copied: "Đã sao chép liên kết bài hát",

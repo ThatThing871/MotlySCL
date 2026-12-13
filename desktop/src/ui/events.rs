@@ -415,7 +415,14 @@ impl MotlyApp {
                     error,
                 } => {
                     self.apply_like_state(track_id, revert_to);
-                    self.show_toast(ctx, ToastKind::Error, error);
+                    let msg = if error == crate::api::catalog::DIRECT_TOKEN_LIKE_BLOCKED_ERR {
+                        tr(self.config.language)
+                            .toast_direct_token_like_blocked
+                            .to_string()
+                    } else {
+                        error
+                    };
+                    self.show_toast(ctx, ToastKind::Error, msg);
                 }
                 AppEvent::TrackBuffering {
                     generation,

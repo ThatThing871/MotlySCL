@@ -224,6 +224,7 @@ pub(super) static STRINGS: Strings = Strings {
     toast_signed_out: "Sesión cerrada",
     toast_signin_to_follow: "Inicia sesión para seguir creadores",
     toast_signin_to_like: "Inicia sesión para dar Me gusta",
+    toast_direct_token_like_blocked: "SoundCloud bloqueó Me gusta con token manual — inicia sesión con OAuth en 1 clic para sincronizar Me gusta",
     toast_queue_shuffled: "Cola mezclada",
     toast_link_copied: "Enlace copiado al portapapeles",
     toast_track_link_copied: "Enlace de la pista copiado",

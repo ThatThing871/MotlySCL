@@ -380,18 +380,26 @@ pub(crate) fn map_playlists_from_dtos(items: Vec<(RawPlaylistDto, bool)>) -> Vec
     playlists
 }
 
+pub const DIRECT_TOKEN_LIKE_BLOCKED_ERR: &str = "DIRECT_TOKEN_LIKE_BLOCKED";
+
 impl SoundCloudClient {
     fn needs_hydration(track: &Track) -> bool {
-        track.duration_ms == 0
+        track.title.is_empty()
+            || track.duration_ms == 0
             || (track.is_go_plus && track.duration_ms <= 30_500)
             || (29_500..=30_500).contains(&track.duration_ms)
     }
 
     fn apply_hydrated_track(target: &mut Track, hydrated: &Track) {
+        if target.title.is_empty() && !hydrated.title.is_empty() {
+            target.title = hydrated.title.clone();
+        }
         if hydrated.duration_ms > target.duration_ms {
             target.duration_ms = hydrated.duration_ms;
         }
-        if !hydrated.artist.is_empty() && hydrated.artist != "Unknown Artist" {
+        if !hydrated.artist.is_empty()
+            && (hydrated.artist != "Unknown Artist" || target.artist.is_empty())
+        {
             target.artist = hydrated.artist.clone();
         }
         if target.artist_id.is_none() {
@@ -413,11 +421,56 @@ impl SoundCloudClient {
         if target.created_at.is_none() {
             target.created_at = hydrated.created_at.clone();
         }
+        if target.genre.is_none() {
+            target.genre = hydrated.genre.clone();
+        }
+        if target.waveform_url.is_none() {
+            target.waveform_url = hydrated.waveform_url.clone();
+        }
+        target.playback_count = target.playback_count.max(hydrated.playback_count);
+        target.likes_count = target.likes_count.max(hydrated.likes_count);
+        target.reposts_count = target.reposts_count.max(hydrated.reposts_count);
+        target.comment_count = target.comment_count.max(hydrated.comment_count);
         target.is_go_plus |= hydrated.is_go_plus;
+        target.liked |= hydrated.liked;
+    }
+
+    async fn fetch_tracks_by_ids(&self, ids: &[u64]) -> HashMap<u64, Track> {
+        let mut by_id: HashMap<u64, Track> = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(50) {
+            let ids_csv = chunk
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let batch_url =
+                format!("{SC_API_V2}/tracks?ids={ids_csv}&access=playable,preview,blocked");
+            let hydrated_res = match self
+                .api_request_json::<Vec<RawTrackDto>>(Method::GET, &batch_url)
+                .await
+            {
+                Ok(items) => Ok(items),
+                Err(_) => {
+                    let fallback = format!("{SC_API_V2}/tracks?ids={ids_csv}");
+                    self.api_request_json::<Vec<RawTrackDto>>(Method::GET, &fallback)
+                        .await
+                }
+            };
+            if let Ok(items) = hydrated_res {
+                for raw in items {
+                    let id = raw.id;
+                    if let Some(track) = map_raw_track(raw, false) {
+                        by_id.insert(id, track);
+                    }
+                }
+            }
+        }
+        by_id
     }
 
     /// Enriches unhydrated OAuth catalog entries (which often report a 30s preview duration
-    /// without `full_duration` or `publisher_metadata`) via SoundCloud `api-v2/tracks?ids=`.
+    /// without `full_duration` or `publisher_metadata`) and stub playlist entries via
+    /// SoundCloud `api-v2/tracks?ids=`.
     pub(crate) async fn hydrate_stub_or_preview_tracks(&self, tracks: &mut [Track]) {
         let mut seen = HashSet::new();
         let ids: Vec<u64> = tracks
@@ -429,28 +482,7 @@ impl SoundCloudClient {
             return;
         }
 
-        let mut hydrated_map: HashMap<u64, Track> = HashMap::with_capacity(ids.len());
-        for chunk in ids.chunks(50) {
-            let ids_csv = chunk
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let batch_url =
-                format!("{SC_API_V2}/tracks?ids={ids_csv}&access=playable,preview,blocked");
-            if let Ok(items) = self
-                .api_request_json::<Vec<RawTrackDto>>(Method::GET, &batch_url)
-                .await
-            {
-                for raw in items {
-                    let id = raw.id;
-                    if let Some(track) = map_raw_track(raw, false) {
-                        hydrated_map.insert(id, track);
-                    }
-                }
-            }
-        }
-
+        let hydrated_map = self.fetch_tracks_by_ids(&ids).await;
         for t in tracks.iter_mut() {
             if let Some(h) = hydrated_map.get(&t.id) {
                 Self::apply_hydrated_track(t, h);
@@ -528,10 +560,38 @@ impl SoundCloudClient {
         track_id: u64,
         liked: bool,
     ) -> Result<(), String> {
-        if self.has_direct_token().await {
+        if let Some(tok) = self.oauth_token_value().await {
             let url = format!("{SC_API_V2}/users/{user_id}/track_likes/{track_id}");
             let method = if liked { Method::PUT } else { Method::DELETE };
-            return self.api_send_empty(method, &url).await;
+            match self.api_send_empty(method, &url).await {
+                Ok(()) => return Ok(()),
+                Err(v2_err) => {
+                    // SoundCloud's api-v2 write routes can return 403 DataDome challenges for
+                    // non-browser clients; fall back once to the documented Official API v1
+                    // likes endpoint (which does not sit behind DataDome) before rolling back.
+                    let official_url = format!(
+                        "https://api.soundcloud.com/likes/tracks/soundcloud%3Atracks%3A{track_id}"
+                    );
+                    let official_method = if liked { Method::POST } else { Method::DELETE };
+                    let mut req = self
+                        .http
+                        .request(official_method, &official_url)
+                        .header(reqwest::header::ACCEPT, "application/json; charset=utf-8")
+                        .body(Vec::new())
+                        .timeout(std::time::Duration::from_secs(10));
+                    if crate::api::is_trusted_soundcloud_auth_url(&official_url) {
+                        req = req.header(reqwest::header::AUTHORIZATION, format!("OAuth {tok}"));
+                    }
+                    let official_ok = req.send().await.is_ok_and(|r| r.status().is_success());
+                    if official_ok {
+                        return Ok(());
+                    }
+                    if v2_err.contains("403") || v2_err.contains("401") {
+                        return Err(DIRECT_TOKEN_LIKE_BLOCKED_ERR.to_string());
+                    }
+                    return Err(v2_err);
+                }
+            }
         }
         if self.current_session_id().await.is_some() {
             let path = format!("/likes/tracks/soundcloud%3Atracks%3A{track_id}");
@@ -606,34 +666,8 @@ impl SoundCloudClient {
         };
 
         let (ordered_ids, mut by_id, missing_ids) = collect_playlist_hydration_plan(raw.tracks);
-
-        for chunk in missing_ids.chunks(50) {
-            let ids_csv = chunk
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let batch_url =
-                format!("{SC_API_V2}/tracks?ids={ids_csv}&access=playable,preview,blocked");
-            let hydrated_res = match self
-                .api_request_json::<Vec<RawTrackDto>>(Method::GET, &batch_url)
-                .await
-            {
-                Ok(items) => Ok(items),
-                Err(_) => {
-                    let fallback = format!("{SC_API_V2}/tracks?ids={ids_csv}");
-                    self.api_request_json::<Vec<RawTrackDto>>(Method::GET, &fallback)
-                        .await
-                }
-            };
-            if let Ok(hydrated) = hydrated_res {
-                for item in hydrated {
-                    let id = item.id;
-                    if let Some(track) = map_raw_track(item, false) {
-                        by_id.insert(id, track);
-                    }
-                }
-            }
+        if !missing_ids.is_empty() {
+            by_id.extend(self.fetch_tracks_by_ids(&missing_ids).await);
         }
 
         let mut tracks = assemble_ordered_playlist_tracks(ordered_ids, &by_id);
@@ -1038,5 +1072,46 @@ mod tests {
         complete.tracks = assembled;
         complete.track_count = complete.tracks.len();
         assert!(!playlist_needs_full_fetch(&complete));
+    }
+
+    #[test]
+    fn apply_hydrated_track_populates_stub_title_and_wave_metadata() {
+        let mut stub = Track {
+            id: 2450704560,
+            urn: "soundcloud:tracks:2450704560".to_string(),
+            ..Default::default()
+        };
+        assert!(SoundCloudClient::needs_hydration(&stub));
+
+        let hydrated = Track {
+            id: 2450704560,
+            urn: "soundcloud:tracks:2450704560".to_string(),
+            title: "Hydrated System Track".to_string(),
+            artist: "Producer X".to_string(),
+            artist_id: Some(77),
+            artist_urn: Some("soundcloud:users:77".to_string()),
+            duration_ms: 192_000,
+            artwork_url: Some("https://i1.sndcdn.com/artworks-x-t200x200.jpg".to_string()),
+            genre: Some("Electronic".to_string()),
+            waveform_url: Some("https://wave.sndcdn.com/abc_m.json".to_string()),
+            playback_count: 12_345,
+            likes_count: 456,
+            reposts_count: 78,
+            comment_count: 9,
+            ..Default::default()
+        };
+        SoundCloudClient::apply_hydrated_track(&mut stub, &hydrated);
+
+        assert_eq!(stub.title, "Hydrated System Track");
+        assert_eq!(stub.artist, "Producer X");
+        assert_eq!(stub.duration_ms, 192_000);
+        assert_eq!(stub.genre.as_deref(), Some("Electronic"));
+        assert_eq!(
+            stub.waveform_url.as_deref(),
+            Some("https://wave.sndcdn.com/abc_m.json")
+        );
+        assert_eq!(stub.playback_count, 12_345);
+        assert_eq!(stub.likes_count, 456);
+        assert!(!SoundCloudClient::needs_hydration(&stub));
     }
 }

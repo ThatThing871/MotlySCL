@@ -1660,6 +1660,13 @@ impl AudioEngine {
                                     committed_origin,
                                     used_mgen,
                                 );
+                                self.spawn_play_report(
+                                    client.clone(),
+                                    track_id,
+                                    dur,
+                                    generation,
+                                    true,
+                                );
                                 let _ = self.event_tx.send(AppEvent::TrackLoadReady {
                                     generation,
                                     quality: active_quality,
@@ -1798,13 +1805,14 @@ impl AudioEngine {
                                     last_wall_pos_secs: 0.0,
                                     prefer_hq,
                                     cache_limit_mb,
-                                    client: Some(client),
+                                    client: Some(client.clone()),
                                     live: None,
                                     download_cancel: None,
                                 },
                                 origin,
                                 used_mgen,
                             );
+                            self.spawn_play_report(client, track_id, dur, generation, true);
                             let _ = self.event_tx.send(AppEvent::TrackLoadReady {
                                 generation,
                                 quality: active_quality,
@@ -2616,13 +2624,20 @@ impl AudioEngine {
     }
 
     /// Schedules one lightweight (~300 byte, 0 audio bytes) SoundCloud play report after
-    /// `cached_play_report_delay(duration_secs)` when playing a track from local disk cache.
-    fn spawn_cached_play_report(
+    /// `cached_play_report_delay(duration_secs)`.
+    ///
+    /// - `direct_token_only = false`: used for local disk-cache hits (reports for both direct
+    ///   `oauth_token` and OAuth 1-click).
+    /// - `direct_token_only = true`: used for live network streams (reports strictly for manual
+    ///   direct `oauth_token` via `POST api-v2/me/play-history`; skips OAuth 1-click since
+    ///   Official API `/tracks/{urn}/stream` already logs plays on SoundCloud's backend).
+    fn spawn_play_report(
         &self,
         client: SoundCloudClient,
         track_id: u64,
         duration_secs: f64,
         expected_gen: u64,
+        direct_token_only: bool,
     ) {
         if track_id == 0 {
             return;
@@ -2630,6 +2645,9 @@ impl AudioEngine {
         let engine = self.clone();
         let delay = cached_play_report_delay(duration_secs);
         self.rt.spawn(async move {
+            if direct_token_only && !client.has_direct_token().await {
+                return;
+            }
             tokio::time::sleep(delay).await;
             if engine.load_gen.load(Ordering::Acquire) != expected_gen
                 || engine.device_error.load(Ordering::Acquire)
@@ -2643,9 +2661,23 @@ impl AudioEngine {
                     .is_some_and(|p| !p.is_paused() && !p.empty())
             };
             if actively_playing {
-                client.report_cached_play(track_id).await;
+                if direct_token_only {
+                    client.report_direct_token_play(track_id).await;
+                } else {
+                    client.report_cached_play(track_id).await;
+                }
             }
         });
+    }
+
+    fn spawn_cached_play_report(
+        &self,
+        client: SoundCloudClient,
+        track_id: u64,
+        duration_secs: f64,
+        expected_gen: u64,
+    ) {
+        self.spawn_play_report(client, track_id, duration_secs, expected_gen, false);
     }
 
     fn trigger_crossfade(&self, mut prep: PreparedNext) {
@@ -2755,11 +2787,7 @@ impl AudioEngine {
             }
             let next_track_id = prep.hint.track_id;
             let next_dur = prep.source.duration_secs;
-            let next_report_client = if from_cache {
-                prep.source.client.clone()
-            } else {
-                None
-            };
+            let next_report_client = prep.source.client.clone();
             if let Some(resolved_cache) = engine.cache.resolve_valid_cached(prep.hint.track_id) {
                 prep.source.cached_path = Some(resolved_cache);
                 if !used_growing_reader {
@@ -2859,7 +2887,13 @@ impl AudioEngine {
                 beat_matched: prep.plan.beat_matched,
             });
             if let Some(report_client) = next_report_client {
-                engine.spawn_cached_play_report(report_client, next_track_id, next_dur, new_gen);
+                engine.spawn_play_report(
+                    report_client,
+                    next_track_id,
+                    next_dur,
+                    new_gen,
+                    !from_cache,
+                );
             }
 
             // Advance UI / Headless queue index without calling `play_track()`.
