@@ -487,8 +487,13 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                                 .layout_no_wrap(tip_str, semibold(11.5), Color32::WHITE);
                         let tip_w = g.size().x + 16.0;
                         let tip_h = g.size().y + 8.0;
-                        let tip_x =
-                            raw_x.clamp(seek_left + tip_w * 0.5, seek_right - tip_w * 0.5);
+                        let min_x = seek_left + tip_w * 0.5;
+                        let max_x = seek_right - tip_w * 0.5;
+                        let tip_x = if min_x <= max_x {
+                            raw_x.clamp(min_x, max_x)
+                        } else {
+                            (seek_left + seek_right) * 0.5
+                        };
                         let bg = Rect::from_center_size(
                             pos2(tip_x, dock.top() - 12.0),
                             vec2(tip_w, tip_h),

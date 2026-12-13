@@ -493,6 +493,9 @@ fn handle_bg_action(
         } => {
             let (meta_opt, next_hint, presence_track, artwork_off, finished_old, progress_enabled) = {
                 let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                if generation < g.active_load_gen {
+                    return;
+                }
                 let prev_track = g.queue_index.and_then(|i| g.queue.get(i)).cloned();
                 let resolved_idx = if g.queue.get(queue_index).is_some_and(|t| t.id == track_id) {
                     Some(queue_index)

@@ -870,7 +870,7 @@ pub fn render_shortcuts_modal(
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let key_box = ui.painter().layout_no_wrap(
-                            key_label.clone(),
+                            key_label.as_ref().to_owned(),
                             semibold(11.0),
                             accent,
                         );

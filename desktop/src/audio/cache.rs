@@ -532,10 +532,22 @@ impl StreamSink for DiskStreamSink {
         self.live.set_preview_mode(duration_secs);
     }
 
+    fn is_aborted(&self) -> bool {
+        self.live.is_aborted()
+    }
+
     fn on_reset(&self) {
+        if self.live.is_aborted() {
+            return;
+        }
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(file) = File::create(&self.part_path) {
-            *guard = Some((BufWriter::with_capacity(WRITE_BUF_CAPACITY, file), 0));
+        match File::create(&self.part_path) {
+            Ok(file) => {
+                *guard = Some((BufWriter::with_capacity(WRITE_BUF_CAPACITY, file), 0));
+            }
+            Err(_) => {
+                *guard = None;
+            }
         }
         self.written_bytes.store(0, Ordering::Release);
         self.sniff.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;

@@ -38,16 +38,28 @@ impl MotlyApp {
         self.oauth_cancel.store(true, Ordering::Release);
         let cancel = Arc::new(AtomicBool::new(false));
         self.oauth_cancel = cancel.clone();
-        self.oauth_flow_gen += 1;
+        self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
+        self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
         let flow_gen = self.oauth_flow_gen;
         let auth_gen = self.auth_session_gen;
+
+        // If an unverified manual token sign-in was still in flight, discard its transient
+        // in-memory token so its late failure cannot collide with the new OAuth flow.
+        if self.token_pending_persist {
+            self.token_pending_persist = false;
+            self.config.oauth_token = None;
+            let client = self.client.clone();
+            self.rt.block_on(async {
+                client.set_oauth_token(None).await;
+            });
+        }
 
         self.auth_busy = true;
         self.auth_error = None;
         self.oauth_waiting_url = None;
         self.oauth_waiting_host = None;
 
-        let http = self.client.http_client();
+        let http = self.client.no_redirect_http_client();
         let custom_host = self.config.custom_oauth_api_host.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
@@ -65,7 +77,8 @@ impl MotlyApp {
 
     pub(super) fn cancel_browser_oauth(&mut self, ctx: &egui::Context) {
         self.oauth_cancel.store(true, Ordering::Release);
-        self.oauth_flow_gen += 1;
+        self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
+        self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
         self.auth_busy = false;
         self.oauth_waiting_url = None;
         self.oauth_waiting_host = None;
@@ -240,6 +253,8 @@ impl MotlyApp {
         self.likes_filtered_cache = None;
         self.likes_next_href = None;
         self.likes_busy = false;
+        self.like_toggle_gens.clear();
+        self.like_toggle_gens.shrink_to_fit();
         self.play_history_busy = false;
         self.waveform.clear();
         self.clear_feed_state();
@@ -290,7 +305,7 @@ impl MotlyApp {
         self.import_name.shrink_to_fit();
         self.auth_error = None;
         if let Some(sid) = prev_sid {
-            let http = self.client.http_client();
+            let http = self.client.no_redirect_http_client();
             self.rt.spawn(async move {
                 SoundCloudClient::logout_remote_session(http, sid, prev_host).await;
             });

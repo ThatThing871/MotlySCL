@@ -351,7 +351,12 @@ pub fn track_wave_card(
                 let tip_txt = format_duration_secs(dur_secs * f64::from(hf));
                 let tg = painter.layout_no_wrap(tip_txt, bold(10.0), Color32::WHITE);
                 let pill_w = tg.size().x + 10.0;
-                let pill_x = (hx - pill_w * 0.5).clamp(wave_r.left(), wave_r.right() - pill_w);
+                let max_x = wave_r.right() - pill_w;
+                let pill_x = if wave_r.left() <= max_x {
+                    (hx - pill_w * 0.5).clamp(wave_r.left(), max_x)
+                } else {
+                    wave_r.left()
+                };
                 let pill_r = Rect::from_min_size(pos2(pill_x, wave_r.top() - 2.0), vec2(pill_w, 16.0));
                 painter.rect_filled(pill_r, CornerRadius::same(4), shade(0.84));
                 painter.galley(pill_r.center() - tg.size() * 0.5, tg, Color32::WHITE);

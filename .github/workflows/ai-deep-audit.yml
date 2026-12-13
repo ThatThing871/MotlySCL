@@ -9,10 +9,12 @@ on:
         type: string
         default: "deepseek-ai/deepseek-v4.1-flash-1017"
       base_url:
-        description: "OpenAI-compatible API base URL (https://)"
+        description: "Allowed OpenAI-compatible API base URL"
         required: false
-        type: string
+        type: choice
         default: "https://api-sf1.deploy.com/api/v1"
+        options:
+          - https://api-sf1.deploy.com/api/v1
       scope:
         description: "File scope (core-security excludes UI/i18n for fast turnaround)"
         required: false
@@ -38,7 +40,7 @@ jobs:
   deep-audit:
     name: Full-Codebase AI Security & Logic Audit
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository

@@ -188,6 +188,9 @@ async fn fetch_capped_bytes(
         }
         let mut resp =
             final_resp.ok_or_else(|| format!("{platform} exceeded maximum redirect hops."))?;
+        // Defense-in-depth: re-verify the final response URL in case a caller ever passes
+        // a redirect-enabled reqwest Client.
+        let _ = validate_public_playlist_url(resp.url().as_str())?;
         if !resp.status().is_success() {
             return Err(format!("{cur_platform} returned HTTP {}", resp.status()));
         }

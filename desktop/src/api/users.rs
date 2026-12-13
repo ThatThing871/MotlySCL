@@ -171,7 +171,8 @@ impl SoundCloudClient {
     pub async fn fetch_user_profile(&self, user_id: u64) -> Result<UserProfile, String> {
         let url = format!("{SC_API_V2}/users/{user_id}");
         let dto: FullUserDto = self.api_request_json(Method::GET, &url).await?;
-        let is_following = if let Some(my_id) = *self.user_id.read().await {
+        let my_id = *self.user_id.read().await;
+        let is_following = if let Some(my_id) = my_id {
             if my_id == user_id {
                 false
             } else if self.has_direct_token().await {

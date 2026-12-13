@@ -28,6 +28,7 @@ pub mod titlebar;
 pub mod wave_card;
 pub mod widgets;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -255,6 +256,7 @@ pub struct MotlyApp {
     miniplayer_mode: bool,
     miniplayer_layout: MiniplayerLayout,
     prev_window_size: [f32; 2],
+    prev_window_maximized: bool,
 
     // 3rd-party Playlist Importer
     import_open: bool,
@@ -300,6 +302,8 @@ pub struct MotlyApp {
     current_quality: Option<StreamQuality>,
     active_load_gen: u64,
     is_buffering: bool,
+    like_toggle_gens: HashMap<u64, u64>,
+    next_like_toggle_gen: u64,
     drag_seek_secs: Option<f64>,
     right_drag_range: Option<(f64, f64, f32, f32)>,
     muted_restore: Option<f32>,
@@ -424,7 +428,7 @@ impl MotlyApp {
         });
         let waveform = WaveformCache::new(
             rt.clone(),
-            client.media_http_client(),
+            client.no_redirect_http_client(),
             window_hidden.clone(),
         );
         let media =
@@ -639,6 +643,7 @@ impl MotlyApp {
             miniplayer_mode: false,
             miniplayer_layout: MiniplayerLayout::Card,
             prev_window_size: [1180.0, 760.0],
+            prev_window_maximized: false,
             import_open: false,
             import_input: String::new(),
             import_name: String::new(),
@@ -681,6 +686,8 @@ impl MotlyApp {
             current_quality: None,
             active_load_gen: 0,
             is_buffering: false,
+            like_toggle_gens: HashMap::new(),
+            next_like_toggle_gen: 0,
             drag_seek_secs: None,
             right_drag_range: None,
             muted_restore: None,
@@ -2155,7 +2162,7 @@ impl NativeApp for MotlyApp {
                 self.save_config();
             }
             if let Some(url) = side_action.open_update_url {
-                let _ = webbrowser::open(&url);
+                let _ = crate::api::open_safe_https_url(&url);
             }
             if let Some(tag) = side_action.dismiss_update_tag {
                 self.config.dismissed_update_tag = Some(tag);
@@ -2514,7 +2521,7 @@ impl NativeApp for MotlyApp {
         if main_action.toggle_miniplayer {
             self.toggle_miniplayer(ctx);
         }
-        if main_action.start_browser_oauth {
+        if main_action.start_browser_oauth && !self.auth_busy {
             self.enter_settings(SettingsTab::Account);
             self.login_browser_tab = LoginBrowserTab::ChromiumAndAll;
             self.start_browser_oauth(ctx);
@@ -2673,7 +2680,7 @@ impl NativeApp for MotlyApp {
             self.cancel_browser_oauth(ctx);
         }
         if let Some(url) = st.open_external_url {
-            let _ = webbrowser::open(&url);
+            let _ = crate::api::open_safe_https_url(&url);
         }
         if let Some(text) = st.copy_text {
             ctx.copy_text(text);

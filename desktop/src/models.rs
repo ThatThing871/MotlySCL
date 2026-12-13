@@ -372,8 +372,13 @@ pub enum AppEvent {
         auth_gen: u64,
         error: String,
     },
+    LikeToggleSucceeded {
+        track_id: u64,
+        req_gen: u64,
+    },
     LikeToggleFailed {
         track_id: u64,
+        req_gen: u64,
         revert_to: bool,
         error: String,
     },

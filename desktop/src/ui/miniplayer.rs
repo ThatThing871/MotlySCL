@@ -103,7 +103,7 @@ fn close_tip(lang: Language) -> &'static str {
     }
 }
 
-fn expand_tip(lang: Language) -> String {
+fn expand_tip(lang: Language) -> std::borrow::Cow<'static, str> {
     crate::i18n::keys(match lang {
         Language::Vietnamese => "Mở rộng cửa sổ đầy đủ (Ctrl+M)",
         Language::German => "Vollbildfenster öffnen (Ctrl+M)",
@@ -225,7 +225,7 @@ fn render_card(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAct
         let expand_resp = ui
             .interact(expand_r, Id::new("motly_mini_expand"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(&exp_tip);
+            .on_hover_text(exp_tip.as_ref());
         if expand_resp.hovered() {
             ui.painter().circle_filled(expand_r.center(), 11.0, glass(0.14));
         }
@@ -518,7 +518,7 @@ fn render_shade(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAc
         let expand_resp = ui
             .interact(expand_r, Id::new("shade_expand"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(&exp_tip);
+            .on_hover_text(exp_tip.as_ref());
         if expand_resp.hovered() {
             ui.painter().circle_filled(expand_c, 10.0, glass(0.14));
         }

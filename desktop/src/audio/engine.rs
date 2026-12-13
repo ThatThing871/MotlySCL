@@ -122,6 +122,7 @@ struct FadingOutPlayer {
     part_path: Option<PathBuf>,
     live: Option<Arc<LiveDownload>>,
     download_cancel: Option<Arc<AtomicBool>>,
+    download_abort: Option<tokio::task::AbortHandle>,
 }
 
 struct PreparedNext {
@@ -161,6 +162,7 @@ struct ActiveSource {
     client: Option<SoundCloudClient>,
     live: Option<Arc<LiveDownload>>,
     download_cancel: Option<Arc<AtomicBool>>,
+    download_abort: Option<tokio::task::AbortHandle>,
 }
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -618,6 +620,9 @@ impl AudioEngine {
         if let Some(ref mut act) = *lock_unpoisoned(&self.active) {
             if let Some(cancel) = act.download_cancel.take() {
                 cancel.store(true, Ordering::Release);
+            }
+            if let Some(abort) = act.download_abort.take() {
+                abort.abort();
             }
             if let Some(live) = act.live.take() {
                 live.abort();
@@ -1257,6 +1262,7 @@ impl AudioEngine {
                                     client: Some(client),
                                     live: None,
                                     download_cancel: None,
+                                    download_abort: None,
                                 },
                                 applied_seek,
                                 used_mgen,
@@ -1424,6 +1430,7 @@ impl AudioEngine {
                             client: Some(client),
                             live: None,
                             download_cancel: None,
+                            download_abort: None,
                         },
                         applied_seek,
                         used_mgen,
@@ -1538,6 +1545,8 @@ impl AudioEngine {
                 }
             }
         });
+
+        let dl_abort = dl_task.abort_handle();
 
         let mut next_probe_bytes = if seeking_mid {
             STREAM_SEEK_START_BYTES
@@ -1656,6 +1665,7 @@ impl AudioEngine {
                                         client: Some(client.clone()),
                                         live: Some(live_ref.clone()),
                                         download_cancel: None,
+                                        download_abort: Some(dl_abort.clone()),
                                     },
                                     committed_origin,
                                     used_mgen,
@@ -1808,6 +1818,7 @@ impl AudioEngine {
                                     client: Some(client.clone()),
                                     live: None,
                                     download_cancel: None,
+                                    download_abort: None,
                                 },
                                 origin,
                                 used_mgen,
@@ -2195,6 +2206,9 @@ impl AudioEngine {
             if let Some(cancel) = fading.download_cancel {
                 cancel.store(true, Ordering::Release);
             }
+            if let Some(abort) = fading.download_abort {
+                abort.abort();
+            }
             if let Some(live) = fading.live {
                 live.abort();
             }
@@ -2213,6 +2227,9 @@ impl AudioEngine {
             PrefetchState::Ready(prep) => {
                 if let Some(cancel) = prep.source.download_cancel {
                     cancel.store(true, Ordering::Release);
+                }
+                if let Some(abort) = prep.source.download_abort {
+                    abort.abort();
                 }
                 if let Some(live) = prep.source.live {
                     live.abort();
@@ -2612,7 +2629,8 @@ impl AudioEngine {
                 cache_limit_mb: hint.cache_limit_mb,
                 client: Some(hint.client.clone()),
                 live: in_live.clone(),
-                download_cancel: in_live.map(|_| cancel.clone()),
+                download_cancel: in_live.as_ref().map(|_| cancel.clone()),
+                download_abort: in_dl_abort,
             };
             *pf = PrefetchState::Ready(Box::new(PreparedNext {
                 hint,
@@ -2802,6 +2820,7 @@ impl AudioEngine {
             // Enforce strict lock order (`active` -> `player` -> `fading_out`) and re-validate
             // generations atomically under the locks to prevent AB-BA deadlocks & TOCTOU orphans.
             engine.cleanup_fading_out();
+            let mut deferred_part_to_remove: Option<PathBuf> = None;
             let new_gen = {
                 let mut active_guard = lock_unpoisoned(&engine.active);
                 let mut guard = lock_unpoisoned(&engine.player);
@@ -2847,9 +2866,9 @@ impl AudioEngine {
                 engine.player_mixer_gen.store(used_mgen, Ordering::Release);
                 let mut old_active = active_guard.replace(prep.source);
                 if let Some(old_pl) = old_player {
-                    let (part_path, live, download_cancel) = match old_active.take() {
-                        Some(a) => (a.part_path, a.live, a.download_cancel),
-                        None => (None, None, None),
+                    let (part_path, live, download_cancel, download_abort) = match old_active.take() {
+                        Some(a) => (a.part_path, a.live, a.download_cancel, a.download_abort),
+                        None => (None, None, None, None),
                     };
                     *lock_unpoisoned(&engine.fading_out) = Some(FadingOutPlayer {
                         player: old_pl,
@@ -2857,20 +2876,25 @@ impl AudioEngine {
                         part_path,
                         live,
                         download_cancel,
+                        download_abort,
                     });
                 } else if let Some(a) = old_active {
                     if let Some(c) = a.download_cancel {
                         c.store(true, Ordering::Release);
                     }
+                    if let Some(abort) = a.download_abort {
+                        abort.abort();
+                    }
                     if let Some(l) = a.live {
                         l.abort();
                     }
-                    if let Some(part) = a.part_path {
-                        engine.remove_part_file_with_retry(part);
-                    }
+                    deferred_part_to_remove = a.part_path;
                 }
                 next_gen
             };
+            if let Some(part) = deferred_part_to_remove {
+                engine.remove_part_file_with_retry(part);
+            }
 
             *lock_unpoisoned(&engine.position_secs) = applied_seek;
             *lock_unpoisoned(&engine.ab_loop) = None;

@@ -169,6 +169,9 @@ pub(crate) async fn try_stream_oauth_endpoint(
         return None;
     };
     for (q_str, default_quality) in tiers {
+        if sink.is_aborted() {
+            return None;
+        }
         let url = format!("https://{host_tail}/tracks/{urn_encoded}/stream?{q_str}");
         let Ok(resp) = sc
             .no_redirect_http_client()

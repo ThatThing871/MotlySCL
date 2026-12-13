@@ -15,10 +15,12 @@ mod ru;
 mod vi;
 mod zh_cn;
 
-use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Supported UI display languages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
     #[default]
@@ -28,6 +30,24 @@ pub enum Language {
     Russian,
     Spanish,
     ChineseSimplified,
+}
+
+impl<'de> Deserialize<'de> for Language {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        Ok(match raw.as_deref().map(str::trim) {
+            Some("english") => Self::English,
+            Some("vietnamese") => Self::Vietnamese,
+            Some("german") => Self::German,
+            Some("russian") => Self::Russian,
+            Some("spanish") => Self::Spanish,
+            Some("chinese_simplified") => Self::ChineseSimplified,
+            _ => Self::English,
+        })
+    }
 }
 
 impl Language {
@@ -76,32 +96,52 @@ impl Language {
 ///
 /// macOS uses ⌘ as the primary modifier, and the floating miniplayer moved to
 /// ⇧⌘M there because ⌘M is the standard `Window ▸ Minimize` item.
-pub fn keys(text: &str) -> String {
-    if !cfg!(target_os = "macos") {
-        return text.to_string();
+pub fn keys(text: &str) -> Cow<'_, str> {
+    if !cfg!(target_os = "macos") || !text.contains("Ctrl") {
+        return Cow::Borrowed(text);
     }
-    keys_macos(text)
+    Cow::Owned(keys_macos(text))
 }
 
 fn keys_macos(text: &str) -> String {
-    text.replace("Ctrl + Left / Right", "⌘← / ⌘→")
-        .replace("Ctrl+Left/Right", "⌘←/⌘→")
-        .replace("Ctrl + Right", "⌘→")
-        .replace("Ctrl+Right", "⌘→")
-        .replace("Ctrl + Left", "⌘←")
-        .replace("Ctrl+Left", "⌘←")
-        .replace("Ctrl + M", "⇧⌘M")
-        .replace("Ctrl+M", "⇧⌘M")
-        .replace("Ctrl + V", "⌘V")
-        .replace("Ctrl+V", "⌘V")
-        .replace("Ctrl + F", "⌘F")
-        .replace("Ctrl+F", "⌘F")
-        .replace("Ctrl + + / - / 0", "⌘+ / ⌘- / ⌘0")
-        .replace("Ctrl + /", "⌘/")
-        .replace("Ctrl+/", "⌘/")
-        .replace("Ctrl + ", "⌘")
-        .replace("Ctrl +", "⌘")
-        .replace("Ctrl+", "⌘")
+    const RULES: [(&str, &str); 18] = [
+        ("Ctrl + Left / Right", "⌘← / ⌘→"),
+        ("Ctrl+Left/Right", "⌘←/⌘→"),
+        ("Ctrl + Right", "⌘→"),
+        ("Ctrl+Right", "⌘→"),
+        ("Ctrl + Left", "⌘←"),
+        ("Ctrl+Left", "⌘←"),
+        ("Ctrl + M", "⇧⌘M"),
+        ("Ctrl+M", "⇧⌘M"),
+        ("Ctrl + V", "⌘V"),
+        ("Ctrl+V", "⌘V"),
+        ("Ctrl + F", "⌘F"),
+        ("Ctrl+F", "⌘F"),
+        ("Ctrl + + / - / 0", "⌘+ / ⌘- / ⌘0"),
+        ("Ctrl + /", "⌘/"),
+        ("Ctrl+/", "⌘/"),
+        ("Ctrl + ", "⌘"),
+        ("Ctrl +", "⌘"),
+        ("Ctrl+", "⌘"),
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let Some(pos) = rest.find("Ctrl") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        if let Some((pat, rep)) = RULES.iter().find(|(pat, _)| tail.starts_with(pat)) {
+            out.push_str(rep);
+            rest = &tail[pat.len()..];
+        } else {
+            out.push_str("Ctrl");
+            rest = &tail[4..];
+        }
+    }
+    out
 }
 
 /// Platform-appropriate OS label kept in static `Strings` tables.
@@ -1167,5 +1207,29 @@ mod tests {
         assert_eq!(keys_macos("Ctrl + V"), "⌘V");
         assert_eq!(keys_macos("Ctrl + + / - / 0"), "⌘+ / ⌘- / ⌘0");
         assert_eq!(keys_macos("?  or  Ctrl + /"), "?  or  ⌘/");
+    }
+
+    #[test]
+    fn language_deserialize_falls_back_to_english_on_unknown_variant() {
+        let valid: Language = serde_json::from_str("\"vietnamese\"").expect("valid lang");
+        assert_eq!(valid, Language::Vietnamese);
+
+        let unknown: Language =
+            serde_json::from_str("\"future_klingon\"").expect("unknown lang must fallback");
+        assert_eq!(unknown, Language::English);
+
+        let null_lang: Language = serde_json::from_str("null").expect("null lang must fallback");
+        assert_eq!(null_lang, Language::English);
+    }
+
+    #[test]
+    fn keys_borrows_without_allocation_when_unchanged() {
+        let plain = keys("Play / Pause (Space)");
+        assert!(matches!(plain, Cow::Borrowed(_)));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let ctrl = keys("Floating Miniplayer (Ctrl+M)");
+            assert!(matches!(ctrl, Cow::Borrowed(_)));
+        }
     }
 }

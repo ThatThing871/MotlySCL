@@ -85,16 +85,21 @@ pub async fn run_browser_oauth_flow(
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => match resp.json::<StartLoginResponse>().await
-            {
-                Ok(parsed) => {
-                    started = Some((host, parsed));
-                    break;
+            Ok(resp) if resp.status().is_success() => {
+                let status = resp.status();
+                match crate::api::read_bounded_json_bytes(resp)
+                    .await
+                    .and_then(|bytes| crate::api::decode_json_body::<StartLoginResponse>(status, &bytes))
+                {
+                    Ok(parsed) => {
+                        started = Some((host, parsed));
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = format!("Login endpoint JSON decode error: {e}");
+                    }
                 }
-                Err(e) => {
-                    last_err = format!("Login endpoint JSON decode error: {e}");
-                }
-            },
+            }
             Ok(resp) => {
                 last_err = format!("Login endpoint returned HTTP {}", resp.status());
             }
@@ -104,6 +109,9 @@ pub async fn run_browser_oauth_flow(
         }
     }
 
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
     let Some((active_host, login)) = started else {
         let _ = event_tx.send(AppEvent::AuthFailed {
             auth_gen,
@@ -113,9 +121,11 @@ pub async fn run_browser_oauth_flow(
         return;
     };
 
-    let is_safe_https = url::Url::parse(login.url.trim())
-        .is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some());
-    if !is_safe_https {
+    let trimmed_login_url = login.url.trim().to_string();
+    if !crate::api::is_safe_external_https_url(&trimmed_login_url) {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         let _ = event_tx.send(AppEvent::AuthFailed {
             auth_gen,
             error: "OAuth login endpoint returned an invalid non-HTTPS URL".to_string(),
@@ -124,9 +134,9 @@ pub async fn run_browser_oauth_flow(
         return;
     }
 
-    let _ = webbrowser::open(&login.url);
+    let _ = crate::api::open_safe_https_url(&trimmed_login_url);
     let _ = event_tx.send(AppEvent::OAuthLoginUrlReady {
-        auth_url: login.url,
+        auth_url: trimmed_login_url,
         api_host: active_host.clone(),
         flow_gen,
     });
@@ -167,7 +177,11 @@ pub async fn run_browser_oauth_flow(
         if !resp.status().is_success() {
             continue;
         }
-        let Ok(st) = resp.json::<LoginStatusResponse>().await else {
+        let status = resp.status();
+        let Ok(bytes) = crate::api::read_bounded_json_bytes(resp).await else {
+            continue;
+        };
+        let Ok(st) = crate::api::decode_json_body::<LoginStatusResponse>(status, &bytes) else {
             continue;
         };
 
@@ -234,10 +248,9 @@ pub(crate) async fn fetch_scnative_me(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let val: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("JSON decode error: {e}"))?;
+    let status = resp.status();
+    let bytes = crate::api::read_bounded_json_bytes(resp).await?;
+    let val: serde_json::Value = crate::api::decode_json_body(status, &bytes)?;
     map_scnative_me(&val)
 }
 

@@ -18,11 +18,12 @@ import urllib.request
 
 DEFAULT_MODEL = "deepseek-ai/deepseek-v4.1-flash-1017"
 DEFAULT_BASE_URL = "https://api-sf1.deploy.com/api/v1"
+ALLOWED_BASE_URL_HOSTS = frozenset({"api-sf1.deploy.com"})
 DEFAULT_FOCUS = "full-security-and-logic"
 DEFAULT_SCOPE = "core-security"
-DEFAULT_CHUNK_BYTES = 400_000  # ~390 KiB (~95K tokens) max per streaming request
-DEFAULT_MAX_TOKENS = 20000
-DEFAULT_SOCKET_TIMEOUT_SECS = 120
+DEFAULT_CHUNK_BYTES = 110_000  # ~107 KiB (~26K tokens) so reasoning models finish cleanly
+DEFAULT_MAX_TOKENS = 24000
+DEFAULT_SOCKET_TIMEOUT_SECS = 150
 PROGRESS_INTERVAL_SECS = 15.0
 REPORT_FILENAME = "ai-audit-report.md"
 GITHUB_SUMMARY_MAX_BYTES = 950_000
@@ -74,7 +75,7 @@ STRICT RULES:
    - **Location**: exact `path:line` (and symbol name)
    - **Root Cause & Exploit / Failure Scenario**: concrete trace through the code
    - **Concrete Fix**: exact code or workflow change required
-7. Keep internal reasoning concise so token budget is reserved for the final report; always finish cleanly with a compact prioritized summary table (`Severity | Location | Summary`) and never truncate mid-finding.
+7. Keep internal chain-of-thought ultra-brief (<25% of token budget): NEVER narrate line-by-line "Fine" checks or repeat field lists. Reserve the vast majority of output tokens for the final structured markdown report and ALWAYS finish cleanly with a compact prioritized summary table (`Severity | Location | Summary`) before hitting the token limit.
 """
 
 
@@ -85,9 +86,20 @@ def log(msg: str) -> None:
 def validate_https_base_url(raw: str) -> str:
     url = raw.strip().rstrip("/")
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or not parsed.netloc
+        or parsed.username
+        or parsed.password
+        or parsed.port is not None
+    ):
         raise ValueError(
-            "AUDIT_BASE_URL must be a valid https:// URL without embedded credentials."
+            "AUDIT_BASE_URL must be a valid https:// URL without embedded credentials or custom port."
+        )
+    if host not in ALLOWED_BASE_URL_HOSTS:
+        raise ValueError(
+            f"AUDIT_BASE_URL host '{host}' is not in the allowlist ({', '.join(sorted(ALLOWED_BASE_URL_HOSTS))})."
         )
     if any(ch.isspace() for ch in url):
         raise ValueError("AUDIT_BASE_URL must not contain whitespace.")
@@ -297,12 +309,29 @@ def parse_sse_stream(
             last_progress = now
 
     text = "".join(content_parts).strip()
+    output_kind = "report"
     if not text and reasoning_parts:
-        text = "".join(reasoning_parts).strip()
+        output_kind = "truncated-reasoning"
+        raw_reasoning = "".join(reasoning_parts).strip()
+        text = (
+            "> [!WARNING]\n"
+            f"> Model exhausted `max_tokens` inside internal reasoning (`finish_reason={finish_reason}`, "
+            f"`content=0 chars`, `reasoning={len(raw_reasoning):,} chars`) before emitting a final structured report.\n\n"
+            "<details><summary>Truncated reasoning excerpt (last 4,000 chars)</summary>\n\n"
+            "```text\n"
+            + raw_reasoning[-4000:]
+            + "\n```\n\n</details>"
+        )
     if not text:
         raise RuntimeError("SSE stream completed with empty content.")
 
-    return text, {"finish_reason": finish_reason, "usage": usage}
+    return text, {
+        "finish_reason": finish_reason,
+        "output_kind": output_kind,
+        "content_chars": content_chars,
+        "reasoning_chars": reasoning_chars,
+        "usage": usage,
+    }
 
 
 def request_chunk_audit(
@@ -416,13 +445,13 @@ def format_report(
         "",
         "## Chunk Execution Summary",
         "",
-        "| Chunk | Files | Size (KB) | Duration | Finish Reason | Output Chars |",
-        "| :--- | ---: | ---: | ---: | :--- | ---: |",
+        "| Chunk | Files | Size (KB) | Duration | Finish Reason | Output Kind | Output Chars |",
+        "| :--- | ---: | ---: | ---: | :--- | :--- | ---: |",
     ]
     for r in results:
         lines.append(
             f"| {r['index']}/{len(results)} | {len(r['files'])} | {r['bytes'] / 1024:.1f} | "
-            f"{r['elapsed']:.1f}s | `{r['finish_reason']}` | {len(r['content']):,} |"
+            f"{r['elapsed']:.1f}s | `{r['finish_reason']}` | `{r.get('output_kind', 'report')}` | {len(r['content']):,} |"
         )
     lines.append("")
 
@@ -558,6 +587,50 @@ def main() -> int:
                 max_tokens=max_tokens,
                 socket_timeout_secs=socket_timeout,
             )
+            # If a multi-file chunk exhausted tokens in reasoning_content, automatically split
+            # it in half once so reasoning models produce a complete structured report.
+            if meta.get("output_kind") == "truncated-reasoning" and len(ch_files) > 1:
+                mid = len(ch_files) // 2
+                file_map = {rel: (block, bsize) for rel, block, bsize in entries}
+                sub_parts: list[str] = []
+                sub_elapsed = elapsed
+                sub_kinds: list[str] = []
+                sub_reasons: list[str] = []
+                log(
+                    f"[chunk {idx}/{len(chunks)}] Truncated in reasoning; auto-splitting into "
+                    f"2 sub-chunks ({mid} + {len(ch_files) - mid} files)..."
+                )
+                for sub_i, sub_files in enumerate((ch_files[:mid], ch_files[mid:]), start=1):
+                    sub_bundle = "".join(file_map[f][0] for f in sub_files)
+                    sub_bytes = sum(file_map[f][1] for f in sub_files)
+                    sc, sm, se = request_chunk_audit(
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=model,
+                        focus=focus,
+                        scope=scope,
+                        chunk_idx=idx,
+                        total_chunks=len(chunks),
+                        chunk_files=sub_files,
+                        bundle=sub_bundle,
+                        bundle_bytes=sub_bytes,
+                        max_tokens=max_tokens,
+                        socket_timeout_secs=socket_timeout,
+                    )
+                    sub_elapsed += se
+                    sub_kinds.append(str(sm.get("output_kind", "report")))
+                    sub_reasons.append(str(sm.get("finish_reason", "unknown")))
+                    sub_parts.append(f"### Sub-chunk {idx}.{sub_i} ({len(sub_files)} files)\n\n{sc}")
+                content = "\n\n".join(sub_parts)
+                elapsed = sub_elapsed
+                meta = {
+                    "finish_reason": "+".join(sub_reasons),
+                    "output_kind": (
+                        "report (auto-split)"
+                        if all(k == "report" for k in sub_kinds)
+                        else "partial-split"
+                    ),
+                }
             results.append(
                 {
                     "index": idx,
@@ -565,6 +638,7 @@ def main() -> int:
                     "bytes": ch_bytes,
                     "elapsed": elapsed,
                     "finish_reason": meta.get("finish_reason", "unknown"),
+                    "output_kind": meta.get("output_kind", "report"),
                     "content": content,
                 }
             )

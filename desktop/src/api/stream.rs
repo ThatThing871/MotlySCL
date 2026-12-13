@@ -30,6 +30,9 @@ pub trait StreamSink: Send + Sync {
     fn on_stream_origin(&self, _start_secs: f64, _complete_from_zero: bool) {}
     fn on_resolved_duration(&self, _duration_secs: f64) {}
     fn on_preview_mode(&self, _duration_secs: f64) {}
+    fn is_aborted(&self) -> bool {
+        false
+    }
     fn on_reset(&self);
     fn on_chunk(&self, bytes: &[u8]) -> Result<(), String>;
 }
@@ -117,15 +120,15 @@ pub fn is_streamable_audio_prefix(bytes: &[u8]) -> bool {
         return false;
     }
     let head = &bytes[..bytes.len().min(2048)];
-    if head
-        .windows(4)
-        .any(|w| matches!(w, b"enca" | b"sinf" | b"tenc"))
-    {
-        return false;
-    }
-    // Check MP4 ftyp box before trimming leading 0x00 length bytes
+    // Check MP4 ftyp box before trimming leading 0x00 length bytes; only scan MP4
+    // containers for CENC DRM boxes (`enca`/`sinf`/`tenc`) so MP3 ID3 or Ogg Opus
+    // metadata tags containing ordinary words (e.g. "encanto", "sinfonia", "sentence")
+    // are never falsely rejected as DRM.
     if head.get(4..8) == Some(b"ftyp") {
-        return true;
+        let has_cenc_drm = head
+            .windows(4)
+            .any(|w| matches!(w, b"enca" | b"sinf" | b"tenc"));
+        return !has_cenc_drm;
     }
     // Reject obvious HTML/JSON error pages
     let trimmed = head
@@ -595,8 +598,7 @@ async fn fetch_hls_aes_key(sc: &SoundCloudClient, key_url: &str) -> Result<[u8; 
     if !resp.status().is_success() {
         return Err(format!("HLS key HTTP {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
+    let bytes = crate::api::read_bounded_bytes(resp, 64)
         .await
         .map_err(|e| format!("HLS key body failed: {e}"))?;
     if bytes.len() != 16 {
@@ -1395,12 +1397,21 @@ impl SoundCloudClient {
                             resolved_duration_secs,
                         });
                     }
-                    Err(e) => last_err = e,
+                    Err(e) => {
+                        if sink.is_aborted() {
+                            return Err("Stream aborted".to_string());
+                        }
+                        last_err = e;
+                    }
                 }
             }
             initial_transcodings = transcodings;
         } else if let Err(e) = track_res {
             last_err = e;
+        }
+
+        if sink.is_aborted() {
+            return Err("Stream aborted".to_string());
         }
 
         if !tried_oauth {
@@ -1418,6 +1429,9 @@ impl SoundCloudClient {
                     outcome.resolved_duration_secs = Some(effective_duration_secs);
                 }
                 return Ok(outcome);
+            }
+            if sink.is_aborted() {
+                return Err("Stream aborted".to_string());
             }
         }
 
@@ -1444,6 +1458,9 @@ impl SoundCloudClient {
                 );
                 let anon_auth = anon_track.track_authorization.as_deref();
                 for t in anon_ranked {
+                    if sink.is_aborted() {
+                        return Err("Stream aborted".to_string());
+                    }
                     let Ok(media_url) = self
                         .resolve_transcoding_media_url_inner(&t.url, anon_auth, false)
                         .await
@@ -1487,9 +1504,16 @@ impl SoundCloudClient {
                             resolved_duration_secs,
                         });
                     }
+                    if sink.is_aborted() {
+                        return Err("Stream aborted".to_string());
+                    }
                 }
                 prefetched_anon = Some(anon_track);
             }
+        }
+
+        if sink.is_aborted() {
+            return Err("Stream aborted".to_string());
         }
 
         if let Some(preview_outcome) = self
@@ -1711,5 +1735,24 @@ seg1.m4s
         assert_eq!(ranked.len(), 2);
         assert_eq!(ranked[0].preset.as_deref(), Some("mp3_0_0"));
         assert_eq!(ranked[1].preset.as_deref(), Some("aac_160k"));
+    }
+
+    #[test]
+    fn streamable_audio_prefix_checks_cenc_atoms_only_on_mp4_containers() {
+        let mut mp3_with_tags = b"ID3\x03\x00\x00\x00\x00\x00\x20".to_vec();
+        mp3_with_tags.extend_from_slice(b"TIT2\x00\x00\x00\x1c\x00\x00Encanto Sinfonia Sentence");
+        assert!(is_streamable_audio_prefix(&mp3_with_tags));
+
+        let mut ogg_with_tags = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        ogg_with_tags.extend_from_slice(b"OpusTags existence encanto sinfonia");
+        assert!(is_streamable_audio_prefix(&ogg_with_tags));
+
+        let mut mp4_plain = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41".to_vec();
+        mp4_plain.extend_from_slice(b"\x00\x00\x00\x08moov");
+        assert!(is_streamable_audio_prefix(&mp4_plain));
+
+        let mut mp4_drm = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41".to_vec();
+        mp4_drm.extend_from_slice(b"\x00\x00\x00\x10sinf\x00\x00\x00\x08tenc");
+        assert!(!is_streamable_audio_prefix(&mp4_drm));
     }
 }

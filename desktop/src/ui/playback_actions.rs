@@ -267,6 +267,12 @@ impl MotlyApp {
                     self.active_track_meta = None;
                     self.restored_resume_secs = None;
                     self.current_quality = None;
+                    self.is_buffering = false;
+                    self.now_playing_open = false;
+                    self.lyrics = None;
+                    self.lyrics_busy = false;
+                    self.lyrics_error = None;
+                    self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
                     self.sync_presence_explicit(None, false, 0.0, false);
                 } else {
                     let next = cur.min(self.queue.len() - 1);
@@ -297,7 +303,12 @@ impl MotlyApp {
         self.active_track_meta = None;
         self.restored_resume_secs = None;
         self.current_quality = None;
+        self.is_buffering = false;
         self.now_playing_open = false;
+        self.lyrics = None;
+        self.lyrics_busy = false;
+        self.lyrics_error = None;
+        self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
         self.sync_presence_explicit(None, false, 0.0, false);
         self.sync_headless();
     }
@@ -334,6 +345,7 @@ impl MotlyApp {
         }
         self.miniplayer_mode = !self.miniplayer_mode;
         if self.miniplayer_mode {
+            self.prev_window_maximized = crate::ui::titlebar::is_window_maximized();
             let cur = ctx.content_rect().size();
             if cur.x >= 600.0 && cur.y >= 400.0 {
                 self.prev_window_size = [cur.x, cur.y];
@@ -363,6 +375,10 @@ impl MotlyApp {
                 self.prev_window_size[0],
                 self.prev_window_size[1],
             )));
+            if self.prev_window_maximized {
+                self.prev_window_maximized = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
         }
         ctx.clear_animations();
     }
@@ -463,19 +479,28 @@ impl MotlyApp {
             return;
         };
         self.apply_like_state(track_id, now_liked);
+        self.next_like_toggle_gen = self.next_like_toggle_gen.wrapping_add(1);
+        let req_gen = self.next_like_toggle_gen;
+        self.like_toggle_gens.insert(track_id, req_gen);
 
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
         self.rt.spawn(async move {
-            if let Err(e) = client.set_track_liked(uid, track_id, now_liked).await {
-                let _ = tx.send(AppEvent::LikeToggleFailed {
-                    track_id,
-                    revert_to: !now_liked,
-                    error: e,
-                });
-                wake();
+            match client.set_track_liked(uid, track_id, now_liked).await {
+                Ok(()) => {
+                    let _ = tx.send(AppEvent::LikeToggleSucceeded { track_id, req_gen });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::LikeToggleFailed {
+                        track_id,
+                        req_gen,
+                        revert_to: !now_liked,
+                        error: e,
+                    });
+                }
             }
+            wake();
         });
     }
 

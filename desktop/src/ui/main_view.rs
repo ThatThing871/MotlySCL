@@ -797,7 +797,7 @@ fn render_top_bar(
         let mini_resp = ui
             .interact(mini_rect, Id::new("motly_top_miniplayer"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(&mini_tip);
+            .on_hover_text(mini_tip.as_ref());
         let mh = anim_bool(ui.ctx(), mini_resp.id.with("h"), mini_resp.hovered(), 0.14);
         ui.painter()
             .circle_filled(mini_center, 16.5, glass(0.08 + 0.08 * mh));

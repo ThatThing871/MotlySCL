@@ -53,6 +53,10 @@ pub fn is_trusted_waveform_url(raw: &str) -> bool {
     {
         return false;
     }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.contains("%2e") || lowered.contains("%2f") {
+        return false;
+    }
     let Ok(parsed) = url::Url::parse(trimmed) else {
         return false;
     };
@@ -60,12 +64,17 @@ pub fn is_trusted_waveform_url(raw: &str) -> bool {
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
         || parsed.host_str() != Some("wave.sndcdn.com")
     {
         return false;
     }
     let path = parsed.path();
-    path.starts_with('/') && path.ends_with(".json") && !path.contains("..")
+    path.starts_with('/')
+        && path.ends_with(".json")
+        && path.len() > "/.json".len()
+        && !path.contains("..")
 }
 
 /// Downsamples raw SoundCloud waveform samples (~1800 points) to `WAVEFORM_BARS` (`96`) `u8`
@@ -327,6 +336,16 @@ mod tests {
         ));
         assert!(!is_trusted_waveform_url(
             "https://wave.sndcdn.com/not_json.png"
+        ));
+        assert!(!is_trusted_waveform_url(
+            "https://wave.sndcdn.com/abcdef_m.json?redirect=1"
+        ));
+        assert!(!is_trusted_waveform_url(
+            "https://wave.sndcdn.com/abcdef_m.json#frag"
+        ));
+        assert!(!is_trusted_waveform_url("https://wave.sndcdn.com/.json"));
+        assert!(!is_trusted_waveform_url(
+            "https://wave.sndcdn.com/%2e%2e/secret.json"
         ));
     }
 

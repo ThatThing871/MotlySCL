@@ -15,7 +15,7 @@ pub mod stream;
 pub mod users;
 pub mod youtube_import;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{
@@ -57,7 +57,7 @@ pub(crate) enum WebDiscoverRequestError {
 #[derive(Clone)]
 pub struct SoundCloudClient {
     pub(crate) http: Client,
-    pub(crate) no_redirect_http: Arc<OnceLock<Client>>,
+    pub(crate) no_redirect_http: Client,
     pub(crate) oauth_token: Arc<RwLock<Option<String>>>,
     pub(crate) oauth_session_id: Arc<RwLock<Option<String>>>,
     pub(crate) web_discover_token: Arc<RwLock<Option<String>>>,
@@ -78,7 +78,7 @@ impl SoundCloudClient {
 
         let http = Client::builder()
             .https_only(true)
-            .default_headers(default_headers)
+            .default_headers(default_headers.clone())
             .redirect(reqwest::redirect::Policy::limited(10))
             .tcp_nodelay(true)
             .pool_max_idle_per_host(2)
@@ -88,6 +88,18 @@ impl SoundCloudClient {
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
+        let no_redirect_http = Client::builder()
+            .https_only(true)
+            .default_headers(default_headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(6))
+            .read_timeout(Duration::from_secs(12))
+            .build()
+            .map_err(|e| format!("Failed to build no-redirect HTTP client: {e}"))?;
+
         let clean_token = oauth_token.as_deref().and_then(normalize_oauth_token);
         let clean_cid = client_id
             .map(|c| c.trim().to_string())
@@ -95,7 +107,7 @@ impl SoundCloudClient {
 
         Ok(Self {
             http,
-            no_redirect_http: Arc::new(OnceLock::new()),
+            no_redirect_http,
             oauth_token: Arc::new(RwLock::new(clean_token)),
             oauth_session_id: Arc::new(RwLock::new(None)),
             web_discover_token: Arc::new(RwLock::new(None)),
@@ -119,33 +131,12 @@ impl SoundCloudClient {
         req
     }
 
-    pub fn http_client(&self) -> Client {
-        self.http.clone()
-    }
-
     pub fn media_http_client(&self) -> Client {
         self.http.clone()
     }
 
     pub fn no_redirect_http_client(&self) -> Client {
-        self.no_redirect_http
-            .get_or_init(|| {
-                let mut headers = HeaderMap::new();
-                headers.insert(USER_AGENT, HeaderValue::from_static(SC_USER_AGENT));
-                headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
-                Client::builder()
-                    .https_only(true)
-                    .default_headers(headers)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .tcp_nodelay(true)
-                    .pool_max_idle_per_host(2)
-                    .pool_idle_timeout(Duration::from_secs(30))
-                    .connect_timeout(Duration::from_secs(6))
-                    .read_timeout(Duration::from_secs(12))
-                    .build()
-                    .unwrap_or_else(|_| self.http.clone())
-            })
-            .clone()
+        self.no_redirect_http.clone()
     }
 
     pub async fn set_oauth_token(&self, token: Option<String>) {
@@ -457,6 +448,9 @@ impl SoundCloudClient {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<T, String> {
+        if !path.starts_with('/') || path.starts_with("//") {
+            return Err("Invalid OAuth gateway request path".to_string());
+        }
         let sid = self
             .current_session_id()
             .await
@@ -465,7 +459,7 @@ impl SoundCloudClient {
         let host_tail = strip_https_prefix(&host)?;
         let url = format!("https://{host_tail}{path}");
         let mut req = self
-            .http
+            .no_redirect_http
             .request(method, &url)
             .header("x-session-id", &sid)
             .timeout(Duration::from_secs(12));
@@ -488,6 +482,9 @@ impl SoundCloudClient {
         method: Method,
         path: &str,
     ) -> Result<(), String> {
+        if !path.starts_with('/') || path.starts_with("//") {
+            return Err("Invalid OAuth gateway request path".to_string());
+        }
         let sid = self
             .current_session_id()
             .await
@@ -496,7 +493,7 @@ impl SoundCloudClient {
         let host_tail = strip_https_prefix(&host)?;
         let url = format!("https://{host_tail}{path}");
         match self
-            .http
+            .no_redirect_http
             .request(method, &url)
             .header("x-session-id", &sid)
             .timeout(Duration::from_secs(10))
@@ -533,7 +530,7 @@ pub(crate) async fn read_bounded_bytes(
     Ok(buf)
 }
 
-async fn read_bounded_json_bytes(resp: reqwest::Response) -> Result<Vec<u8>, String> {
+pub(crate) async fn read_bounded_json_bytes(resp: reqwest::Response) -> Result<Vec<u8>, String> {
     read_bounded_bytes(resp, MAX_API_JSON_BYTES).await
 }
 
@@ -552,7 +549,10 @@ async fn read_truncated_text(mut resp: reqwest::Response, max_bytes: usize) -> S
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-fn decode_json_body<T: DeserializeOwned>(status: StatusCode, bytes: &[u8]) -> Result<T, String> {
+pub(crate) fn decode_json_body<T: DeserializeOwned>(
+    status: StatusCode,
+    bytes: &[u8],
+) -> Result<T, String> {
     serde_json::from_slice::<T>(bytes).map_err(|e| {
         let preview: String = String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
             .chars()
@@ -576,6 +576,35 @@ pub(crate) fn strip_https_prefix(url: &str) -> Result<&str, String> {
             !rest.is_empty() && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
         })
         .ok_or_else(|| "Refusing non-HTTPS URL".to_string())
+}
+
+/// Validates that `raw` is a clean `https://` URL (no embedded credentials,
+/// whitespace/control chars, or raw `..` traversal) before passing it to the OS browser.
+pub(crate) fn is_safe_external_https_url(raw: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    url::Url::parse(trimmed).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+    })
+}
+
+/// Opens `raw` in the default system browser strictly after verifying it is a clean `https://` URL.
+pub(crate) fn open_safe_https_url(raw: &str) -> bool {
+    if !is_safe_external_https_url(raw) {
+        return false;
+    }
+    webbrowser::open(raw.trim()).is_ok()
 }
 
 /// Strictly verifies HTTPS + SoundCloud domain ownership before attaching an
@@ -838,5 +867,24 @@ mod tests {
         assert!(cdn_req.headers().get(ORIGIN).is_none());
         assert!(cdn_req.headers().get(REFERER).is_none());
         assert!(cdn_req.headers().get(AUTHORIZATION).is_none());
+    }
+
+    #[test]
+    fn external_https_url_guard_rejects_non_https_traversal_and_credentials() {
+        assert!(is_safe_external_https_url(
+            "https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.0"
+        ));
+        assert!(is_safe_external_https_url(
+            "https://secure.soundcloud.com/authorize?client_id=abc"
+        ));
+        assert!(!is_safe_external_https_url("file:///etc/passwd"));
+        assert!(!is_safe_external_https_url("http://soundcloud.com"));
+        assert!(!is_safe_external_https_url(
+            "https://user:pass@github.com/motly-suana/MotlySCL"
+        ));
+        assert!(!is_safe_external_https_url(
+            "https://github.com/motly-suana/../evil"
+        ));
+        assert!(!is_safe_external_https_url("https://soundcloud.com/\n"));
     }
 }

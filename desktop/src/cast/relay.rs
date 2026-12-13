@@ -40,6 +40,7 @@ pub struct RelayEntry {
 
 struct RelayState {
     token: String,
+    allowed_peer: Option<Ipv4Addr>,
     current: RwLock<Option<RelayEntry>>,
     first_fetch_seen: AtomicBool,
     conn_limit: Arc<Semaphore>,
@@ -53,8 +54,19 @@ pub struct CastRelayServer {
 }
 
 impl CastRelayServer {
-    /// Starts the LAN HTTP relay listener on an ephemeral port using the shared Tokio runtime.
+    /// Starts a loopback HTTP relay listener on an ephemeral port (for local tests).
+    #[cfg(test)]
     pub fn start(rt: &tokio::runtime::Handle) -> Result<Self, String> {
+        Self::start_scoped(rt, Ipv4Addr::LOCALHOST, None)
+    }
+
+    /// Starts the LAN HTTP relay listener bound strictly to `bind_ip:0`, optionally
+    /// restricting incoming TCP peers to `allowed_peer` (the connected speaker IP).
+    pub fn start_scoped(
+        rt: &tokio::runtime::Handle,
+        bind_ip: Ipv4Addr,
+        allowed_peer: Option<Ipv4Addr>,
+    ) -> Result<Self, String> {
         let mut raw_tok = [0u8; 16];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut raw_tok)
             .map_err(|_| "Failed to generate cast relay token".to_string())?;
@@ -64,7 +76,7 @@ impl CastRelayServer {
             let _ = write!(&mut token, "{b:02x}");
         }
 
-        let std_listener = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
+        let std_listener = std::net::TcpListener::bind((bind_ip, 0))
             .map_err(|e| format!("Failed to bind cast relay listener: {e}"))?;
         std_listener
             .set_nonblocking(true)
@@ -82,6 +94,7 @@ impl CastRelayServer {
 
         let state = Arc::new(RelayState {
             token,
+            allowed_peer,
             current: RwLock::new(None),
             first_fetch_seen: AtomicBool::new(false),
             conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
@@ -187,7 +200,7 @@ async fn accept_loop(
                 }
             }
             accepted = listener.accept() => {
-                let (stream, _peer) = match accepted {
+                let (stream, peer) = match accepted {
                     Ok(pair) => pair,
                     Err(err) if is_transient_accept_error(&err) => {
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -195,6 +208,13 @@ async fn accept_loop(
                     }
                     Err(_) => break,
                 };
+                if state
+                    .allowed_peer
+                    .is_some_and(|allowed| peer.ip() != std::net::IpAddr::V4(allowed))
+                {
+                    drop(stream);
+                    continue;
+                }
                 let Ok(permit) = state.conn_limit.clone().try_acquire_owned() else {
                     drop(stream);
                     continue;
@@ -377,7 +397,7 @@ async fn handle_connection(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let Some(entry) = entry else {
+    let Some(mut entry) = entry else {
         write_simple_status(&mut stream, "404 Not Found").await;
         return Ok(());
     };
@@ -388,13 +408,32 @@ async fn handle_connection(
 
     state.first_fetch_seen.store(true, Ordering::Release);
 
+    // If `.part` was promoted to its finalized cache file right as this request arrived,
+    // refresh `entry` before probing file metadata or writing response headers.
+    if tokio::fs::metadata(&entry.path).await.is_err() {
+        if let Some(promoted) = state
+            .current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|cur| cur.gen == entry.gen && cur.path != entry.path)
+            .cloned()
+        {
+            entry = promoted;
+        }
+    }
+
     let live_ref = entry.live.as_ref();
     let is_live_active = live_ref.is_some_and(|l| l.is_running());
 
     // Determine authoritative total byte length when known.
     let known_total: Option<u64> = if let Some(live) = live_ref {
         if live.is_done() {
-            tokio::fs::metadata(&entry.path).await.ok().map(|m| m.len())
+            tokio::fs::metadata(&entry.path)
+                .await
+                .ok()
+                .map(|m| m.len())
+                .or(entry.known_len.filter(|&n| n > 0))
         } else {
             let lt = live.total();
             if lt > 0 {

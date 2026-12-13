@@ -599,6 +599,11 @@ impl MotlyRunner {
                 && st.app.should_close_to_tray()
                 && !st.app.explicit_quit_requested())
         {
+            // Commit pending texture uploads (such as newly rasterized font-atlas glyphs)
+            // before hiding so egui's TextureManager stays in sync after tray restore.
+            for (id, image_delta) in &textures_delta.set {
+                st.painter.set_texture(*id, image_delta);
+            }
             for &id in &textures_delta.free {
                 st.painter.free_texture(id);
             }

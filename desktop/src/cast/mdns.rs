@@ -180,7 +180,10 @@ fn parse_mdns_packet(
     let nscount = usize::from(read_u16_be(pkt, &mut pos)?);
     let arcount = usize::from(read_u16_be(pkt, &mut pos)?);
 
-    for _ in 0..qdcount.min(16) {
+    if qdcount > 16 {
+        return Err("Excessive mDNS question count".to_string());
+    }
+    for _ in 0..qdcount {
         let _ = read_dns_name(pkt, &mut pos)?;
         pos = pos
             .checked_add(4)
@@ -215,22 +218,25 @@ fn parse_mdns_packet(
 
         let name_lc = name.to_ascii_lowercase();
         match rtype {
-            DNS_TYPE_PTR => {
+            DNS_TYPE_PTR if rdlen >= 1 => {
                 if name_lc == GOOGLECAST_SERVICE_NAME {
                     let mut p = rdata_start;
-                    if let Ok(target) = read_dns_name(pkt, &mut p) {
-                        record_instance(acc, &target);
-                        if let Some(ip) = sender_ip.filter(|&ip| is_safe_lan_ipv4(ip)) {
-                            acc.fallback_ips.entry(target.to_ascii_lowercase()).or_insert(ip);
+                    match read_dns_name(pkt, &mut p) {
+                        Ok(target) if p <= rdata_end => {
+                            record_instance(acc, &target);
+                            if let Some(ip) = sender_ip.filter(|&ip| is_safe_lan_ipv4(ip)) {
+                                acc.fallback_ips.entry(target.to_ascii_lowercase()).or_insert(ip);
+                            }
                         }
+                        _ => {}
                     }
                 }
             }
-            DNS_TYPE_SRV => {
-                if rdlen >= 6 {
-                    let mut p = rdata_start + 4; // skip priority + weight
-                    if let Ok(port) = read_u16_be(pkt, &mut p) {
-                        if let Ok(target_host) = read_dns_name(pkt, &mut p) {
+            DNS_TYPE_SRV if rdlen >= 7 => {
+                let mut p = rdata_start + 4; // skip priority + weight
+                if let Ok(port) = read_u16_be(pkt, &mut p) {
+                    match read_dns_name(pkt, &mut p) {
+                        Ok(target_host) if p <= rdata_end => {
                             record_instance(acc, &name_lc);
                             acc.srv
                                 .insert(name_lc.clone(), (target_host.to_ascii_lowercase(), port));
@@ -238,6 +244,7 @@ fn parse_mdns_packet(
                                 acc.fallback_ips.entry(name_lc).or_insert(ip);
                             }
                         }
+                        _ => {}
                     }
                 }
             }

@@ -122,8 +122,10 @@ impl MotlyApp {
                         self.oauth_waiting_host = None;
                         self.auth_error = None;
                         self.has_session_auth = true;
+                        self.token_pending_persist = false;
                         self.config.oauth_token = None;
                         self.config.web_discover_token = None;
+                        crate::platform::secrets::delete_secret("oauth_token");
                         crate::platform::secrets::delete_secret("web_discover_token");
                         self.config.oauth_session_id = Some(session_id.clone());
                         self.config.oauth_api_host = Some(api_host.clone());
@@ -466,11 +468,21 @@ impl MotlyApp {
                     self.playlists_error = Some(error.clone());
                     self.show_toast(ctx, ToastKind::Error, error);
                 }
+                AppEvent::LikeToggleSucceeded { track_id, req_gen } => {
+                    if self.like_toggle_gens.get(&track_id) == Some(&req_gen) {
+                        self.like_toggle_gens.remove(&track_id);
+                    }
+                }
                 AppEvent::LikeToggleFailed {
                     track_id,
+                    req_gen,
                     revert_to,
                     error,
                 } => {
+                    if self.like_toggle_gens.get(&track_id) != Some(&req_gen) {
+                        continue;
+                    }
+                    self.like_toggle_gens.remove(&track_id);
                     self.apply_like_state(track_id, revert_to);
                     let msg = if error == crate::api::catalog::DIRECT_TOKEN_LIKE_BLOCKED_ERR {
                         tr(self.config.language)
@@ -780,6 +792,9 @@ impl MotlyApp {
                     generation,
                     quality,
                 } => {
+                    if generation < self.active_load_gen {
+                        continue;
+                    }
                     let resolved_idx = if self
                         .queue
                         .get(queue_index)

@@ -242,7 +242,11 @@ impl CastManager {
         let lan_ip = local_ipv4_for_target(device.ip, device.port)?;
         self.disconnect();
 
-        let relay = Arc::new(CastRelayServer::start(&self.rt)?);
+        let relay = Arc::new(CastRelayServer::start_scoped(
+            &self.rt,
+            lan_ip,
+            Some(device.ip),
+        )?);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let snap = Arc::new(Mutex::new(CastPlaybackState::new(initial_volume)));
@@ -323,15 +327,7 @@ impl CastManager {
     pub fn disconnect(&self) {
         let taken = lock_unpoisoned(&self.active).take();
         if let Some(sess) = taken {
-            if let Some(cancel) = lock_unpoisoned(&sess.download_cancel).take() {
-                cancel.store(true, Ordering::Release);
-            }
-            if let Some(prev) = lock_unpoisoned(&sess.active_load).take() {
-                prev.live.abort();
-                prev.abort_handle.abort();
-                let part = prev.live.part_path.clone();
-                self.rt.spawn(remove_part_with_retry(part));
-            }
+            abort_cast_session_load(&self.rt, &sess);
             let _ = sess.cmd_tx.send(CastSessionCmd::Disconnect);
             let _ = sess.shutdown_tx.send(true);
             sess.relay.shutdown();
@@ -663,17 +659,27 @@ impl CastManager {
                             });
                             (repaint)();
                         }
-                        if outcome.is_complete_from_zero && !live.is_preview() {
+                        if outcome.is_complete_from_zero
+                            && !live.is_preview()
+                            && !cancel.load(Ordering::Acquire)
+                        {
                             let final_path = dl_cache.track_path(dl_track_id);
                             if sink.finalize_to(&final_path).is_ok() {
-                                dl_cache.write_quality(dl_track_id, quality);
-                                dl_cache.enforce_limit(dl_limit, Some(dl_track_id));
-                                // Update relay entry to finalized path if this generation is still active.
+                                // Promote the relay entry immediately before running disk-cache
+                                // eviction so an active speaker GET/Range never hits a TOCTOU gap.
                                 if still_active() {
                                     let final_len = fs::metadata(&final_path).ok().map(|m| m.len());
                                     relay.promote_completed_path(gen, final_path, final_len);
                                 }
+                                dl_cache.write_quality(dl_track_id, quality);
+                                dl_cache.enforce_limit(dl_limit, Some(dl_track_id));
+                            } else {
+                                drop(sink);
+                                remove_part_with_retry(part_path).await;
                             }
+                        } else if cancel.load(Ordering::Acquire) {
+                            drop(sink);
+                            remove_part_with_retry(part_path).await;
                         }
                     }
                     Err(err) => {
@@ -796,9 +802,7 @@ impl CastManager {
     pub fn stop(&self) {
         let guard = lock_unpoisoned(&self.active);
         if let Some(sess) = guard.as_ref() {
-            if let Some(cancel) = lock_unpoisoned(&sess.download_cancel).take() {
-                cancel.store(true, Ordering::Release);
-            }
+            abort_cast_session_load(&self.rt, sess);
             sess.load_gen.fetch_add(1, Ordering::AcqRel);
             sess.relay.clear_entry();
             {
@@ -851,6 +855,18 @@ fn sniff_file_format(path: &Path) -> CastAudioFormat {
     sniff_audio_format(&[])
 }
 
+fn abort_cast_session_load(rt: &tokio::runtime::Handle, sess: &ActiveCastSession) {
+    if let Some(cancel) = lock_unpoisoned(&sess.download_cancel).take() {
+        cancel.store(true, Ordering::Release);
+    }
+    if let Some(prev) = lock_unpoisoned(&sess.active_load).take() {
+        prev.live.abort();
+        prev.abort_handle.abort();
+        let part = prev.live.part_path.clone();
+        rt.spawn(remove_part_with_retry(part));
+    }
+}
+
 fn mark_session_connected(
     active_ref: &Arc<Mutex<Option<ActiveCastSession>>>,
     session_id: u64,
@@ -858,15 +874,24 @@ fn mark_session_connected(
     event_tx: &CbSender<AppEvent>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
 ) {
-    let mut guard = lock_unpoisoned(active_ref);
-    if let Some(sess) = guard.as_mut() {
-        if sess.session_id == session_id {
-            sess.state = CastConnectionState::Connected {
-                device: device.clone(),
-            };
-            let _ = event_tx.send(AppEvent::CastConnected(device.clone()));
-            (repaint)();
+    let connected = {
+        let mut guard = lock_unpoisoned(active_ref);
+        if let Some(sess) = guard.as_mut() {
+            if sess.session_id == session_id {
+                sess.state = CastConnectionState::Connected {
+                    device: device.clone(),
+                };
+                true
+            } else {
+                false
+            }
+        } else {
+            false
         }
+    };
+    if connected {
+        let _ = event_tx.send(AppEvent::CastConnected(device.clone()));
+        (repaint)();
     }
 }
 
@@ -874,12 +899,30 @@ fn clear_session_if_current(
     active_ref: &Arc<Mutex<Option<ActiveCastSession>>>,
     session_id: u64,
 ) -> bool {
-    let mut guard = lock_unpoisoned(active_ref);
-    if guard
-        .as_ref()
-        .is_some_and(|s| s.session_id == session_id)
-    {
-        *guard = None;
+    let taken = {
+        let mut guard = lock_unpoisoned(active_ref);
+        if guard
+            .as_ref()
+            .is_some_and(|s| s.session_id == session_id)
+        {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(sess) = taken {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            abort_cast_session_load(&rt, &sess);
+        } else {
+            if let Some(cancel) = lock_unpoisoned(&sess.download_cancel).take() {
+                cancel.store(true, Ordering::Release);
+            }
+            if let Some(prev) = lock_unpoisoned(&sess.active_load).take() {
+                prev.live.abort();
+                prev.abort_handle.abort();
+            }
+        }
+        sess.relay.shutdown();
         true
     } else {
         false
