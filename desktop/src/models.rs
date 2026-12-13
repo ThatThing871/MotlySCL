@@ -111,8 +111,16 @@ pub enum ProfileTab {
     #[default]
     Popular,
     Tracks,
+    Reposts,
     Playlists,
     Likes,
+}
+
+/// Identifies which lazy-loaded paginated track sub-tab in Artist Profile completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileTrackListKind {
+    Likes,
+    Reposts,
 }
 
 /// Sub-tabs inside the Following Feed view (pure in-memory filter, zero extra requests).
@@ -333,7 +341,8 @@ pub enum AppEvent {
         gen: u64,
         error: String,
     },
-    ProfileLikesPage {
+    ProfileTrackListPage {
+        kind: ProfileTrackListKind,
         gen: u64,
         user_id: u64,
         tracks: Vec<Track>,

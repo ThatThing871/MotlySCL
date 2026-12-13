@@ -4,7 +4,7 @@
 //! Liquid Glass Artist / Creator Profile view & Search User Card:
 //! displays high-res circular avatar, verified checkmark, location & bio,
 //! follower/track stats, Follow toggle, Open in Browser link, Popular / Tracks /
-//! Playlists & Albums / Likes sub-tabs with full pagination and playable track rows.
+//! Reposts / Playlists & Albums / Likes sub-tabs with full pagination and playable track rows.
 
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Rect, ScrollArea, Sense, Stroke, Ui,
@@ -39,6 +39,10 @@ pub struct ProfileViewProps<'a> {
     pub tracks: &'a [Track],
     pub tracks_has_more: bool,
     pub tracks_busy: bool,
+    pub reposts: &'a [Track],
+    pub reposts_has_more: bool,
+    pub reposts_busy: bool,
+    pub reposts_loaded: bool,
     pub playlists: &'a [Playlist],
     pub selected_playlist: Option<&'a Playlist>,
     pub playlists_busy: bool,
@@ -64,8 +68,10 @@ pub struct ProfileViewAction {
     pub back: bool,
     pub refresh: bool,
     pub toggle_follow: Option<(u64, bool)>,
+    pub switch_to_reposts: bool,
     pub switch_to_likes: bool,
     pub load_more_tracks: bool,
+    pub load_more_reposts: bool,
     pub load_more_likes: bool,
     pub play_track_in_list: Option<(usize, Vec<Track>)>,
     pub play_track_in_list_at: Option<(usize, Vec<Track>, f64)>,
@@ -586,6 +592,14 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                 ),
             ),
             (
+                ProfileTab::Reposts,
+                if props.reposts_loaded {
+                    format!("{} ({})", s.prof_reposts_label, props.reposts.len())
+                } else {
+                    s.prof_reposts_label.to_string()
+                },
+            ),
+            (
                 ProfileTab::Playlists,
                 format!("{} ({})", s.prof_playlists_label, props.playlists.len()),
             ),
@@ -602,6 +616,9 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
             let selected = *props.active_tab == tab;
             if chip_toggle(ui, &label, selected, props.accent).clicked() {
                 *props.active_tab = tab;
+                if tab == ProfileTab::Reposts && !props.reposts_loaded && !props.reposts_busy {
+                    action.switch_to_reposts = true;
+                }
                 if tab == ProfileTab::Likes && props.likes.is_empty() && !props.likes_busy {
                     action.switch_to_likes = true;
                 }
@@ -620,123 +637,119 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
 
     // ── Active Tab Content ────────────────────────────────────────────────────
     let active_layout = *props.track_layout;
-    match *props.active_tab {
-        ProfileTab::Popular => {
-            let list = if !props.popular.is_empty() {
-                props.popular
-            } else {
-                props.tracks
-            };
-            render_profile_track_list(
-                ui,
-                "motly_prof_pop",
-                list,
-                false,
-                props.loading,
-                s.prof_no_tracks_title,
-                s.prof_no_tracks_sub,
-                props.current_track_id,
-                props.is_playing,
-                props.active_pos_secs,
-                props.compact_rows,
-                active_layout,
-                props.artwork,
-                props.waveform,
-                props.accent,
-                props.time,
-                props.lang,
-                &mut action,
-                false,
-            );
+    let active_tab = *props.active_tab;
+    if active_tab == ProfileTab::Playlists {
+        if props.playlists.is_empty() {
+            empty_state(ui, s.prof_no_playlists_title, s.prof_no_playlists_sub);
+        } else {
+            ScrollArea::vertical()
+                .id_salt(("motly_prof_pl_grid", p.id))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let gap = 14.0;
+                    let avail = ui.available_width().max(220.0);
+                    let cols = ((avail + gap) / 186.0).floor().max(1.0) as usize;
+                    let card_w =
+                        ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(150.0);
+                    for chunk in props.playlists.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for pl in chunk {
+                                let c = playlist_card(
+                                    ui,
+                                    pl,
+                                    card_w,
+                                    props.artwork,
+                                    props.accent,
+                                    props.lang,
+                                );
+                                if c.open {
+                                    action.open_playlist = Some(pl.clone());
+                                }
+                                if c.play {
+                                    action.play_playlist = Some(pl.clone());
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
+                    }
+                    ui.add_space(20.0);
+                });
         }
-        ProfileTab::Tracks => {
-            if render_profile_track_list(
-                ui,
+    } else {
+        let (scroll_id, list, has_more, busy, empty_title, empty_sub, show_more) = match active_tab
+        {
+            ProfileTab::Popular => {
+                let list = if !props.popular.is_empty() {
+                    props.popular
+                } else {
+                    props.tracks
+                };
+                (
+                    "motly_prof_pop",
+                    list,
+                    false,
+                    props.loading,
+                    s.prof_no_tracks_title,
+                    s.prof_no_tracks_sub,
+                    false,
+                )
+            }
+            ProfileTab::Tracks => (
                 "motly_prof_tracks",
                 props.tracks,
                 props.tracks_has_more,
                 props.tracks_busy,
                 s.prof_no_uploads_title,
                 s.prof_no_uploads_sub,
-                props.current_track_id,
-                props.is_playing,
-                props.active_pos_secs,
-                props.compact_rows,
-                active_layout,
-                props.artwork,
-                props.waveform,
-                props.accent,
-                props.time,
-                props.lang,
-                &mut action,
                 true,
-            ) {
-                action.load_more_tracks = true;
-            }
-        }
-        ProfileTab::Playlists => {
-            if props.playlists.is_empty() {
-                empty_state(ui, s.prof_no_playlists_title, s.prof_no_playlists_sub);
-            } else {
-                ScrollArea::vertical()
-                    .id_salt(("motly_prof_pl_grid", p.id))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let gap = 14.0;
-                        let avail = ui.available_width().max(220.0);
-                        let cols = ((avail + gap) / 186.0).floor().max(1.0) as usize;
-                        let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32)
-                            / cols as f32)
-                            .max(150.0);
-                        for chunk in props.playlists.chunks(cols) {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for pl in chunk {
-                                    let c = playlist_card(
-                                        ui,
-                                        pl,
-                                        card_w,
-                                        props.artwork,
-                                        props.accent,
-                                        props.lang,
-                                    );
-                                    if c.open {
-                                        action.open_playlist = Some(pl.clone());
-                                    }
-                                    if c.play {
-                                        action.play_playlist = Some(pl.clone());
-                                    }
-                                }
-                            });
-                            ui.add_space(10.0);
-                        }
-                        ui.add_space(20.0);
-                    });
-            }
-        }
-        ProfileTab::Likes => {
-            if render_profile_track_list(
-                ui,
+            ),
+            ProfileTab::Reposts => (
+                "motly_prof_reposts",
+                props.reposts,
+                props.reposts_has_more,
+                props.reposts_busy,
+                s.prof_no_reposts_title,
+                s.prof_no_reposts_sub,
+                true,
+            ),
+            ProfileTab::Likes => (
                 "motly_prof_likes",
                 props.likes,
                 props.likes_has_more,
                 props.likes_busy,
                 s.prof_no_likes_title,
                 s.prof_no_likes_sub,
-                props.current_track_id,
-                props.is_playing,
-                props.active_pos_secs,
-                props.compact_rows,
-                active_layout,
-                props.artwork,
-                props.waveform,
-                props.accent,
-                props.time,
-                props.lang,
-                &mut action,
                 true,
-            ) {
-                action.load_more_likes = true;
+            ),
+            ProfileTab::Playlists => unreachable!(),
+        };
+        if render_profile_track_list(
+            ui,
+            scroll_id,
+            list,
+            has_more,
+            busy,
+            empty_title,
+            empty_sub,
+            props.current_track_id,
+            props.is_playing,
+            props.active_pos_secs,
+            props.compact_rows,
+            active_layout,
+            props.artwork,
+            props.waveform,
+            props.accent,
+            props.time,
+            props.lang,
+            &mut action,
+            show_more,
+        ) {
+            match active_tab {
+                ProfileTab::Tracks => action.load_more_tracks = true,
+                ProfileTab::Reposts => action.load_more_reposts = true,
+                ProfileTab::Likes => action.load_more_likes = true,
+                ProfileTab::Popular | ProfileTab::Playlists => {}
             }
         }
     }

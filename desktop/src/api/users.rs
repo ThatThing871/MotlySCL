@@ -72,6 +72,40 @@ struct UserLikesResponse {
     next_href: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct UserRepostItemDto {
+    #[serde(rename = "type")]
+    item_type: Option<String>,
+    track: Option<RawTrackDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserRepostsResponse {
+    #[serde(default)]
+    collection: Vec<UserRepostItemDto>,
+    next_href: Option<String>,
+}
+
+fn parse_user_reposts_collection(items: Vec<UserRepostItemDto>) -> Vec<Track> {
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    let mut tracks = Vec::with_capacity(items.len());
+    for item in items {
+        if item
+            .item_type
+            .as_deref()
+            .is_some_and(|kind| kind.contains("playlist"))
+        {
+            continue;
+        }
+        if let Some(track) = item.track.and_then(|t| map_raw_track(t, false)) {
+            if seen.insert(track.id) {
+                tracks.push(track);
+            }
+        }
+    }
+    tracks
+}
+
 fn highres_avatar_url(url: Option<&str>) -> Option<String> {
     let raw = url?.trim();
     if raw.is_empty() || raw.contains("default_avatar") {
@@ -265,6 +299,22 @@ impl SoundCloudClient {
         Ok((tracks, resp.next_href))
     }
 
+    pub async fn fetch_user_reposts(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+    ) -> Result<(Vec<Track>, Option<String>), String> {
+        let url = match next_href {
+            Some(next) if !next.is_empty() => next.to_string(),
+            _ => format!(
+                "{SC_API_V2}/stream/users/{user_id}/reposts?limit=40&access=playable,preview,blocked&linked_partitioning=1"
+            ),
+        };
+        let resp: UserRepostsResponse = self.api_request_json(Method::GET, &url).await?;
+        let tracks = parse_user_reposts_collection(resp.collection);
+        Ok((tracks, resp.next_href))
+    }
+
     pub async fn set_user_followed(
         &self,
         my_user_id: u64,
@@ -300,5 +350,52 @@ mod tests {
             )),
             None
         );
+    }
+
+    #[test]
+    fn parses_user_reposts_filtering_playlists_and_deduplicating_tracks() {
+        let raw = r#"{
+            "collection": [
+                {
+                    "type": "track-repost",
+                    "track": {
+                        "id": 101,
+                        "title": "Kixa",
+                        "duration": 180000,
+                        "user": { "id": 55, "username": "slikback" }
+                    }
+                },
+                {
+                    "type": "playlist-repost",
+                    "playlist": { "id": 999, "title": "Some Set" }
+                },
+                {
+                    "type": "track-repost",
+                    "track": {
+                        "id": 101,
+                        "title": "Kixa Duplicate",
+                        "duration": 180000,
+                        "user": { "id": 55, "username": "slikback" }
+                    }
+                },
+                {
+                    "type": "track-repost",
+                    "track": {
+                        "id": 202,
+                        "title": "Second Repost",
+                        "duration": 210000,
+                        "user": { "id": 77, "username": "other_artist" }
+                    }
+                }
+            ],
+            "next_href": "https://api-v2.soundcloud.com/stream/users/856062/reposts?offset=2"
+        }"#;
+        let parsed: UserRepostsResponse = serde_json::from_str(raw).expect("valid reposts JSON");
+        let tracks = parse_user_reposts_collection(parsed.collection);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, 101);
+        assert_eq!(tracks[0].artist, "slikback");
+        assert_eq!(tracks[1].id, 202);
+        assert!(parsed.next_href.is_some());
     }
 }

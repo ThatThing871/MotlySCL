@@ -283,6 +283,17 @@ impl MotlyApp {
                         self.profile_tracks = tracks;
                         self.profile_tracks_next = tracks_next;
                         self.profile_playlists = playlists;
+                        if self.profile_tab == ProfileTab::Reposts
+                            && !self.profile_reposts_loaded
+                            && !self.profile_reposts_busy
+                        {
+                            self.load_profile_track_list(ProfileTrackListKind::Reposts, false);
+                        } else if self.profile_tab == ProfileTab::Likes
+                            && self.profile_likes.is_empty()
+                            && !self.profile_likes_busy
+                        {
+                            self.load_profile_track_list(ProfileTrackListKind::Likes, false);
+                        }
                     }
                 }
                 AppEvent::ProfileFailed { gen, error } => {
@@ -310,10 +321,11 @@ impl MotlyApp {
                         self.show_toast(ctx, ToastKind::Error, error);
                     }
                 }
-                AppEvent::ProfileLikesPage {
+                AppEvent::ProfileTrackListPage {
+                    kind,
                     gen,
                     user_id,
-                    tracks,
+                    mut tracks,
                     next_href,
                     append,
                 } => {
@@ -323,14 +335,47 @@ impl MotlyApp {
                             .as_ref()
                             .is_some_and(|p| p.id == user_id)
                     {
-                        self.scan_tracks_scripts(&tracks);
-                        self.profile_likes_busy = false;
-                        if append {
-                            self.profile_likes.extend(tracks);
-                        } else {
-                            self.profile_likes = tracks;
+                        for t in &mut tracks {
+                            if self.likes_tracks.iter().any(|lt| lt.id == t.id) {
+                                t.liked = true;
+                            }
                         }
-                        self.profile_likes_next = next_href;
+                        self.scan_tracks_scripts(&tracks);
+                        const MAX_PROFILE_LIST_TRACKS: usize = 200;
+                        let (busy_slot, list_slot, next_slot) = match kind {
+                            ProfileTrackListKind::Likes => (
+                                &mut self.profile_likes_busy,
+                                &mut self.profile_likes,
+                                &mut self.profile_likes_next,
+                            ),
+                            ProfileTrackListKind::Reposts => {
+                                self.profile_reposts_loaded = true;
+                                (
+                                    &mut self.profile_reposts_busy,
+                                    &mut self.profile_reposts,
+                                    &mut self.profile_reposts_next,
+                                )
+                            }
+                        };
+                        *busy_slot = false;
+                        if !append {
+                            list_slot.clear();
+                        }
+                        let mut seen: std::collections::HashSet<u64> =
+                            list_slot.iter().map(|t| t.id).collect();
+                        for t in tracks {
+                            if list_slot.len() >= MAX_PROFILE_LIST_TRACKS {
+                                break;
+                            }
+                            if seen.insert(t.id) {
+                                list_slot.push(t);
+                            }
+                        }
+                        *next_slot = if list_slot.len() >= MAX_PROFILE_LIST_TRACKS {
+                            None
+                        } else {
+                            next_href
+                        };
                     }
                 }
                 AppEvent::FollowToggleResult {

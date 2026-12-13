@@ -74,8 +74,8 @@ use crate::i18n::{
 };
 use crate::library_cache::{clear_library_cache, load_library_cache, save_library_cache_refs};
 use crate::models::{
-    AppEvent, LoginBrowserTab, NavTab, Playlist, ProfileTab, RepeatMode, SearchMode, SettingsTab,
-    StreamQuality, Toast, ToastKind, Track, User, UserProfile,
+    AppEvent, LoginBrowserTab, NavTab, Playlist, ProfileTab, ProfileTrackListKind, RepeatMode,
+    SearchMode, SettingsTab, StreamQuality, Toast, ToastKind, Track, User, UserProfile,
 };
 use crate::platform::{NativeApp, TrayAction, TrayController};
 use crate::playback_progress::{
@@ -189,12 +189,16 @@ pub struct MotlyApp {
     profile_popular: Vec<Track>,
     profile_tracks: Vec<Track>,
     profile_tracks_next: Option<String>,
+    profile_reposts: Vec<Track>,
+    profile_reposts_next: Option<String>,
+    profile_reposts_loaded: bool,
     profile_playlists: Vec<Playlist>,
     profile_selected_playlist: Option<Playlist>,
     profile_likes: Vec<Track>,
     profile_likes_next: Option<String>,
     profile_busy: bool,
     profile_tracks_busy: bool,
+    profile_reposts_busy: bool,
     profile_likes_busy: bool,
     profile_follow_busy: bool,
     profile_error: Option<String>,
@@ -590,12 +594,16 @@ impl MotlyApp {
             profile_popular: Vec::new(),
             profile_tracks: Vec::new(),
             profile_tracks_next: None,
+            profile_reposts: Vec::new(),
+            profile_reposts_next: None,
+            profile_reposts_loaded: false,
             profile_playlists: Vec::new(),
             profile_selected_playlist: None,
             profile_likes: Vec::new(),
             profile_likes_next: None,
             profile_busy: false,
             profile_tracks_busy: false,
+            profile_reposts_busy: false,
             profile_likes_busy: false,
             profile_follow_busy: false,
             profile_error: None,
@@ -878,17 +886,22 @@ impl MotlyApp {
         self.profile_load_gen = self.profile_load_gen.wrapping_add(1);
         self.profile_busy = false;
         self.profile_tracks_busy = false;
+        self.profile_reposts_busy = false;
         self.profile_likes_busy = false;
         self.profile_follow_busy = false;
         self.profile_error = None;
         self.active_profile = None;
         self.profile_selected_playlist = None;
         self.profile_tracks_next = None;
+        self.profile_reposts_next = None;
+        self.profile_reposts_loaded = false;
         self.profile_likes_next = None;
         self.profile_popular.clear();
         self.profile_popular.shrink_to_fit();
         self.profile_tracks.clear();
         self.profile_tracks.shrink_to_fit();
+        self.profile_reposts.clear();
+        self.profile_reposts.shrink_to_fit();
         self.profile_playlists.clear();
         self.profile_playlists.shrink_to_fit();
         self.profile_likes.clear();
@@ -2254,6 +2267,10 @@ impl NativeApp for MotlyApp {
                 profile_tracks: &self.profile_tracks,
                 profile_tracks_has_more: self.profile_tracks_next.is_some(),
                 profile_tracks_busy: self.profile_tracks_busy,
+                profile_reposts: &self.profile_reposts,
+                profile_reposts_has_more: self.profile_reposts_next.is_some(),
+                profile_reposts_busy: self.profile_reposts_busy,
+                profile_reposts_loaded: self.profile_reposts_loaded,
                 profile_playlists: &self.profile_playlists,
                 profile_selected_playlist: self.profile_selected_playlist.as_ref(),
                 profile_likes: &self.profile_likes,
@@ -2545,14 +2562,20 @@ impl NativeApp for MotlyApp {
         if let Some((uid, follow)) = main_action.profile.toggle_follow {
             self.toggle_follow_profile(ctx, uid, follow);
         }
+        if main_action.profile.switch_to_reposts {
+            self.load_profile_track_list(ProfileTrackListKind::Reposts, false);
+        }
         if main_action.profile.switch_to_likes {
-            self.load_profile_likes(false);
+            self.load_profile_track_list(ProfileTrackListKind::Likes, false);
         }
         if main_action.profile.load_more_tracks {
             self.load_more_profile_tracks();
         }
+        if main_action.profile.load_more_reposts {
+            self.load_profile_track_list(ProfileTrackListKind::Reposts, true);
+        }
         if main_action.profile.load_more_likes {
-            self.load_profile_likes(true);
+            self.load_profile_track_list(ProfileTrackListKind::Likes, true);
         }
         if let Some(pl) = main_action.profile.open_playlist {
             let pid = pl.id;
@@ -3164,7 +3187,10 @@ impl MotlyApp {
                     || (self.config.enable_playlist_import && self.import_busy)))
             || (!self.now_playing_open
                 && self.profile_view_open
-                && (self.profile_busy || self.profile_tracks_busy || self.profile_likes_busy))
+                && (self.profile_busy
+                    || self.profile_tracks_busy
+                    || self.profile_reposts_busy
+                    || self.profile_likes_busy))
             || (self.now_playing_open
                 && ((self.show_lyrics && self.config.enable_lyrics && self.lyrics_busy)
                     || (self.config.enable_radio && self.radio_busy)))

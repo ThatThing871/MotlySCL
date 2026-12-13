@@ -513,6 +513,7 @@ impl MotlyApp {
             &mut self.recent_history,
             &mut self.profile_popular,
             &mut self.profile_tracks,
+            &mut self.profile_reposts,
             &mut self.profile_likes,
         ] {
             for t in list.iter_mut() {

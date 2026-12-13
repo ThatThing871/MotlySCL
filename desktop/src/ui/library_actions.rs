@@ -146,12 +146,19 @@ impl MotlyApp {
             self.profile_tracks_next = None;
             self.profile_playlists.clear();
             self.profile_playlists.shrink_to_fit();
+        }
+        if switching || force_refresh {
+            self.profile_reposts.clear();
+            self.profile_reposts.shrink_to_fit();
+            self.profile_reposts_next = None;
+            self.profile_reposts_loaded = false;
             self.profile_likes.clear();
             self.profile_likes.shrink_to_fit();
             self.profile_likes_next = None;
         }
         self.profile_busy = true;
         self.profile_tracks_busy = false;
+        self.profile_reposts_busy = false;
         self.profile_likes_busy = false;
         self.profile_error = None;
         self.profile_load_gen += 1;
@@ -221,47 +228,48 @@ impl MotlyApp {
         });
     }
 
-    pub(super) fn load_profile_likes(&mut self, append: bool) {
+    pub(super) fn load_profile_track_list(&mut self, kind: ProfileTrackListKind, append: bool) {
         let Some(uid) = self.active_profile.as_ref().map(|p| p.id) else {
             return;
         };
-        if self.profile_likes_busy {
+        let (busy_slot, next_slot) = match kind {
+            ProfileTrackListKind::Likes => (&mut self.profile_likes_busy, &self.profile_likes_next),
+            ProfileTrackListKind::Reposts => {
+                (&mut self.profile_reposts_busy, &self.profile_reposts_next)
+            }
+        };
+        if *busy_slot {
             return;
         }
         let next = if append {
-            let Some(n) = self.profile_likes_next.clone() else {
+            let Some(n) = next_slot.clone() else {
                 return;
             };
             Some(n)
         } else {
             None
         };
-        self.profile_likes_busy = true;
+        *busy_slot = true;
         let gen = self.profile_load_gen;
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
         self.rt.spawn(async move {
-            match client.fetch_user_likes(uid, next.as_deref()).await {
-                Ok((tracks, next_href)) => {
-                    let _ = tx.send(AppEvent::ProfileLikesPage {
-                        gen,
-                        user_id: uid,
-                        tracks,
-                        next_href,
-                        append,
-                    });
+            let res = match kind {
+                ProfileTrackListKind::Likes => client.fetch_user_likes(uid, next.as_deref()).await,
+                ProfileTrackListKind::Reposts => {
+                    client.fetch_user_reposts(uid, next.as_deref()).await
                 }
-                Err(_) => {
-                    let _ = tx.send(AppEvent::ProfileLikesPage {
-                        gen,
-                        user_id: uid,
-                        tracks: Vec::new(),
-                        next_href: None,
-                        append,
-                    });
-                }
-            }
+            };
+            let (tracks, next_href) = res.unwrap_or_default();
+            let _ = tx.send(AppEvent::ProfileTrackListPage {
+                kind,
+                gen,
+                user_id: uid,
+                tracks,
+                next_href,
+                append,
+            });
             wake();
         });
     }
