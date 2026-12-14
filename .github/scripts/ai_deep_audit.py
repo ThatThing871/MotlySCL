@@ -7,23 +7,26 @@ Reads DEPLOY_API_KEY from the environment without ever printing or logging it.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import pathlib
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_MODEL = "deepseek-ai/deepseek-v4.1-flash-1017"
+DEFAULT_MODEL = "zai-org/glm-5.3-flash"
 DEFAULT_BASE_URL = "https://api-sf1.deploy.com/api/v1"
 ALLOWED_BASE_URL_HOSTS = frozenset({"api-sf1.deploy.com"})
 DEFAULT_FOCUS = "full-security-and-logic"
 DEFAULT_SCOPE = "core-security"
-DEFAULT_CHUNK_BYTES = 110_000  # ~107 KiB (~26K tokens) so reasoning models finish cleanly
+DEFAULT_CHUNK_BYTES = 160_000  # ~156 KiB (~38K tokens) balanced for parallel throughput
 DEFAULT_MAX_TOKENS = 24000
 DEFAULT_SOCKET_TIMEOUT_SECS = 150
+DEFAULT_CONCURRENCY = 5
 PROGRESS_INTERVAL_SECS = 15.0
 REPORT_FILENAME = "ai-audit-report.md"
 GITHUB_SUMMARY_MAX_BYTES = 950_000
@@ -539,9 +542,12 @@ def main() -> int:
         socket_timeout = int(
             os.environ.get("AUDIT_TIMEOUT_SECS", str(DEFAULT_SOCKET_TIMEOUT_SECS))
         )
+        concurrency = max(
+            1, min(8, int(os.environ.get("AUDIT_CONCURRENCY", str(DEFAULT_CONCURRENCY))))
+        )
     except ValueError:
         print(
-            "ERROR: AUDIT_CHUNK_BYTES, AUDIT_MAX_TOKENS, and AUDIT_TIMEOUT_SECS must be integers.",
+            "ERROR: AUDIT_CHUNK_BYTES, AUDIT_MAX_TOKENS, AUDIT_TIMEOUT_SECS, and AUDIT_CONCURRENCY must be integers.",
             file=sys.stderr,
             flush=True,
         )
@@ -557,16 +563,35 @@ def main() -> int:
     chunks = build_chunks(entries, max_chunk_bytes)
     total_files = len(entries)
     total_bytes = sum(e[2] for e in entries)
+    workers = min(concurrency, len(chunks))
     log(
         f"Collected {total_files} files ({total_bytes / 1024:.1f} KB with line numbers), "
-        f"packed into {len(chunks)} chunk(s) (max {max_chunk_bytes / 1024:.0f} KB/chunk)."
+        f"packed into {len(chunks)} chunk(s) (max {max_chunk_bytes / 1024:.0f} KB/chunk, "
+        f"concurrency={workers})."
     )
 
     overall_start = time.monotonic()
-    results: list[dict[str, object]] = []
+    file_map = {rel: (block, bsize) for rel, block, bsize in entries}
+    report_path = repo_root / REPORT_FILENAME
+    results_by_idx: dict[int, dict[str, object]] = {}
+    write_lock = threading.Lock()
     failed_chunks = 0
 
-    for idx, ch in enumerate(chunks, start=1):
+    def persist_incremental() -> None:
+        ordered = [results_by_idx[i] for i in sorted(results_by_idx)]
+        partial = format_report(
+            results=ordered,
+            model=model,
+            focus=focus,
+            scope=scope,
+            total_files=total_files,
+            total_bytes=total_bytes,
+            skipped=skipped,
+            total_elapsed=time.monotonic() - overall_start,
+        )
+        report_path.write_text(partial, encoding="utf-8")
+
+    def run_one_chunk(idx: int, ch: dict[str, object]) -> tuple[dict[str, object], bool]:
         ch_files = ch["files"]
         ch_bundle = ch["bundle"]
         ch_bytes = ch["bytes"]
@@ -588,22 +613,19 @@ def main() -> int:
                 socket_timeout_secs=socket_timeout,
             )
             # If a multi-file chunk exhausted tokens in reasoning_content, automatically split
-            # it in half once so reasoning models produce a complete structured report.
+            # it in half once (running both halves in parallel) so reasoning models finish cleanly.
             if meta.get("output_kind") == "truncated-reasoning" and len(ch_files) > 1:
                 mid = len(ch_files) // 2
-                file_map = {rel: (block, bsize) for rel, block, bsize in entries}
-                sub_parts: list[str] = []
-                sub_elapsed = elapsed
-                sub_kinds: list[str] = []
-                sub_reasons: list[str] = []
+                halves = (ch_files[:mid], ch_files[mid:])
                 log(
                     f"[chunk {idx}/{len(chunks)}] Truncated in reasoning; auto-splitting into "
-                    f"2 sub-chunks ({mid} + {len(ch_files) - mid} files)..."
+                    f"2 parallel sub-chunks ({mid} + {len(ch_files) - mid} files)..."
                 )
-                for sub_i, sub_files in enumerate((ch_files[:mid], ch_files[mid:]), start=1):
+
+                def run_sub(sub_i: int, sub_files: list[str]) -> tuple[str, dict[str, object], float]:
                     sub_bundle = "".join(file_map[f][0] for f in sub_files)
                     sub_bytes = sum(file_map[f][1] for f in sub_files)
-                    sc, sm, se = request_chunk_audit(
+                    return request_chunk_audit(
                         base_url=base_url,
                         api_key=api_key,
                         model=model,
@@ -617,12 +639,21 @@ def main() -> int:
                         max_tokens=max_tokens,
                         socket_timeout_secs=socket_timeout,
                     )
-                    sub_elapsed += se
-                    sub_kinds.append(str(sm.get("output_kind", "report")))
-                    sub_reasons.append(str(sm.get("finish_reason", "unknown")))
-                    sub_parts.append(f"### Sub-chunk {idx}.{sub_i} ({len(sub_files)} files)\n\n{sc}")
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as sub_pool:
+                    f1 = sub_pool.submit(run_sub, 1, halves[0])
+                    f2 = sub_pool.submit(run_sub, 2, halves[1])
+                    sc1, sm1, se1 = f1.result()
+                    sc2, sm2, se2 = f2.result()
+
+                sub_parts = [
+                    f"### Sub-chunk {idx}.1 ({len(halves[0])} files)\n\n{sc1}",
+                    f"### Sub-chunk {idx}.2 ({len(halves[1])} files)\n\n{sc2}",
+                ]
+                sub_kinds = [str(sm1.get("output_kind", "report")), str(sm2.get("output_kind", "report"))]
+                sub_reasons = [str(sm1.get("finish_reason", "unknown")), str(sm2.get("finish_reason", "unknown"))]
                 content = "\n\n".join(sub_parts)
-                elapsed = sub_elapsed
+                elapsed = elapsed + max(se1, se2)
                 meta = {
                     "finish_reason": "+".join(sub_reasons),
                     "output_kind": (
@@ -631,7 +662,7 @@ def main() -> int:
                         else "partial-split"
                     ),
                 }
-            results.append(
+            return (
                 {
                     "index": idx,
                     "files": ch_files,
@@ -640,22 +671,38 @@ def main() -> int:
                     "finish_reason": meta.get("finish_reason", "unknown"),
                     "output_kind": meta.get("output_kind", "report"),
                     "content": content,
-                }
+                },
+                False,
             )
         except RuntimeError as exc:
-            failed_chunks += 1
             print(f"ERROR: {exc}", file=sys.stderr, flush=True)
-            results.append(
+            return (
                 {
                     "index": idx,
                     "files": ch_files,
                     "bytes": ch_bytes,
                     "elapsed": 0.0,
                     "finish_reason": "error",
+                    "output_kind": "error",
                     "content": f"> **Chunk audit failed:** {exc}",
-                }
+                },
+                True,
             )
 
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {
+            pool.submit(run_one_chunk, idx, ch): idx
+            for idx, ch in enumerate(chunks, start=1)
+        }
+        for fut in concurrent.futures.as_completed(future_map):
+            res, failed = fut.result()
+            if failed:
+                failed_chunks += 1
+            with write_lock:
+                results_by_idx[int(res["index"])] = res
+                persist_incremental()
+
+    results = [results_by_idx[i] for i in range(1, len(chunks) + 1)]
     total_elapsed = time.monotonic() - overall_start
     report = format_report(
         results=results,
@@ -668,7 +715,6 @@ def main() -> int:
         total_elapsed=total_elapsed,
     )
 
-    report_path = repo_root / REPORT_FILENAME
     report_path.write_text(report, encoding="utf-8")
     write_step_summary(report)
     log(
