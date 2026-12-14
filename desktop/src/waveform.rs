@@ -5,15 +5,16 @@
 //!
 //! - **Zero idle overhead**: fetches strictly on demand when `TrackLayout::Wave` renders a
 //!   visible track card; `clear()` drops all entries on Tray hide / mode switch / logout.
-//! - **Tiny RAM ceiling**: 32 tracks × 96 `u8` bars ≈ **~3 KB** total RAM, reusing the shared
-//!   `SoundCloudClient::media_http_client()` (zero extra TLS cert stores or connection pools).
+//! - **Tiny RAM ceiling**: 32 tracks × 96 `u8` bars ≈ **~3 KB** total RAM, lazily building a
+//!   zero-idle-pool (`pool_max_idle_per_host(0)`), no-redirect HTTPS client backed by
+//!   `crate::api::shared_rustls_client_config()` (zero duplicate TLS root stores or idle sockets).
 //! - **Strict SSRF & size guard**: allows ONLY `https://wave.sndcdn.com/*.json` with no
 //!   userinfo/port and streams response chunks capped early at `256 KiB`.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -138,13 +139,27 @@ pub fn fallback_waveform_bars(track_id: u64) -> [u8; WAVEFORM_BARS] {
     out
 }
 
+fn build_waveform_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .https_only(true)
+        .use_preconfigured_tls(crate::api::shared_rustls_client_config().clone())
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(6))
+        .read_timeout(Duration::from_secs(8))
+        .user_agent(crate::api::SC_USER_AGENT)
+        .build()
+        .expect("Failed to build waveform HTTP client")
+}
+
 pub struct WaveformCache {
     entries: lru::LruCache<u64, Arc<[u8; WAVEFORM_BARS]>>,
     inflight: HashSet<u64>,
     failed: HashMap<u64, Instant>,
     tx: Sender<LoadedWaveform>,
     rx: Receiver<LoadedWaveform>,
-    http: reqwest::Client,
+    http: OnceLock<reqwest::Client>,
     rt: tokio::runtime::Handle,
     sem: Arc<Semaphore>,
     window_hidden: Arc<AtomicBool>,
@@ -152,11 +167,7 @@ pub struct WaveformCache {
 }
 
 impl WaveformCache {
-    pub fn new(
-        rt: tokio::runtime::Handle,
-        http: reqwest::Client,
-        window_hidden: Arc<AtomicBool>,
-    ) -> Self {
+    pub fn new(rt: tokio::runtime::Handle, window_hidden: Arc<AtomicBool>) -> Self {
         let (tx, rx) = crossbeam_channel::bounded(WAVEFORM_LRU_CAPACITY);
         Self {
             entries: lru::LruCache::new(NonZeroUsize::new(WAVEFORM_LRU_CAPACITY).expect("non-zero")),
@@ -164,7 +175,7 @@ impl WaveformCache {
             failed: HashMap::new(),
             tx,
             rx,
-            http,
+            http: OnceLock::new(),
             rt,
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             window_hidden,
@@ -227,7 +238,7 @@ impl WaveformCache {
         self.inflight.insert(track_id);
         let my_gen = self.fetch_gen.load(Ordering::Acquire);
         let url = raw_url.trim().to_string();
-        let http = self.http.clone();
+        let http = self.http.get_or_init(build_waveform_http_client).clone();
         let tx = self.tx.clone();
         let sem = Arc::clone(&self.sem);
         let hidden = Arc::clone(&self.window_hidden);
@@ -377,9 +388,12 @@ mod tests {
     #[test]
     fn clear_bumps_generation_and_drops_stale_waveform_messages() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let http = reqwest::Client::new();
         let hidden = Arc::new(AtomicBool::new(false));
-        let mut cache = WaveformCache::new(rt.handle().clone(), http, hidden);
+        let mut cache = WaveformCache::new(rt.handle().clone(), hidden);
+        assert!(
+            cache.http.get().is_none(),
+            "waveform HTTP client must stay unallocated until Wave mode fetches a track"
+        );
         let ctx = Context::default();
 
         let old_gen = cache.fetch_gen.load(Ordering::Acquire);

@@ -15,7 +15,7 @@ pub mod stream;
 pub mod users;
 pub mod youtube_import;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{
@@ -50,6 +50,57 @@ pub(crate) enum WebDiscoverRequestError {
     Other(String),
 }
 
+/// `rustls 0.23.48` deprecated `ring::default_provider` in favor of post-quantum `aws-lc-rs`,
+/// which needs CMake/C++ tooling we deliberately avoid for clean static cross-platform builds.
+#[allow(deprecated)]
+fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()))
+}
+
+/// Process-wide shared `rustls::ClientConfig` (`RootCertStore` + `WebPkiServerVerifier` +
+/// `ring` `CryptoProvider` + 256-slot TLS session resumption cache) reused across every
+/// HTTPS `reqwest::Client` in MotlySCL so multiple clients never duplicate parsed root CAs
+/// or session caches in private heap.
+pub fn shared_rustls_client_config() -> &'static rustls::ClientConfig {
+    static TLS_CFG: OnceLock<rustls::ClientConfig> = OnceLock::new();
+    TLS_CFG.get_or_init(|| {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = ring_crypto_provider();
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("valid default TLS versions")
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        tls
+    })
+}
+
+fn build_neutral_default_headers() -> HeaderMap {
+    let mut default_headers = HeaderMap::new();
+    default_headers.insert(USER_AGENT, HeaderValue::from_static(SC_USER_AGENT));
+    default_headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
+    default_headers
+}
+
+fn build_no_redirect_http_client() -> Client {
+    Client::builder()
+        .https_only(true)
+        .use_preconfigured_tls(shared_rustls_client_config().clone())
+        .default_headers(build_neutral_default_headers())
+        .redirect(reqwest::redirect::Policy::none())
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(6))
+        .read_timeout(Duration::from_secs(12))
+        .build()
+        .expect("Failed to build no-redirect HTTP client")
+}
+
 /// Direct SoundCloud API v2 client supporting both `oauth_token` (direct api-v2 non-DRM HQ)
 /// and one-click `oauth_session_id` (OAuth Allow flow via `motlysuana.org` or self-hosted gateway),
 /// plus an optional secondary `web_discover_token` strictly scoped to read-only Discover/history
@@ -57,7 +108,7 @@ pub(crate) enum WebDiscoverRequestError {
 #[derive(Clone)]
 pub struct SoundCloudClient {
     pub(crate) http: Client,
-    pub(crate) no_redirect_http: Client,
+    pub(crate) no_redirect_http: Arc<OnceLock<Client>>,
     pub(crate) oauth_token: Arc<RwLock<Option<String>>>,
     pub(crate) oauth_session_id: Arc<RwLock<Option<String>>>,
     pub(crate) web_discover_token: Arc<RwLock<Option<String>>>,
@@ -70,15 +121,12 @@ pub struct SoundCloudClient {
 impl SoundCloudClient {
     pub fn new(oauth_token: Option<String>, client_id: Option<String>) -> Result<Self, String> {
         // Single clean neutral HTTP client (zero default Authorization/Origin/Referer headers)
-        // shared across API, CDN media, artwork, and gateway traffic so only one TLS root-cert
-        // store and connection pool lives in RAM, and credentials can never leak to external hosts.
-        let mut default_headers = HeaderMap::new();
-        default_headers.insert(USER_AGENT, HeaderValue::from_static(SC_USER_AGENT));
-        default_headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
-
+        // shared across API, CDN media, and artwork traffic, backed by `shared_rustls_client_config`
+        // so only one TLS root-cert store and session cache ever lives in RAM.
         let http = Client::builder()
             .https_only(true)
-            .default_headers(default_headers.clone())
+            .use_preconfigured_tls(shared_rustls_client_config().clone())
+            .default_headers(build_neutral_default_headers())
             .redirect(reqwest::redirect::Policy::limited(10))
             .tcp_nodelay(true)
             .pool_max_idle_per_host(2)
@@ -88,18 +136,6 @@ impl SoundCloudClient {
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
-        let no_redirect_http = Client::builder()
-            .https_only(true)
-            .default_headers(default_headers)
-            .redirect(reqwest::redirect::Policy::none())
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(1)
-            .pool_idle_timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(6))
-            .read_timeout(Duration::from_secs(12))
-            .build()
-            .map_err(|e| format!("Failed to build no-redirect HTTP client: {e}"))?;
-
         let clean_token = oauth_token.as_deref().and_then(normalize_oauth_token);
         let clean_cid = client_id
             .map(|c| c.trim().to_string())
@@ -107,7 +143,7 @@ impl SoundCloudClient {
 
         Ok(Self {
             http,
-            no_redirect_http,
+            no_redirect_http: Arc::new(OnceLock::new()),
             oauth_token: Arc::new(RwLock::new(clean_token)),
             oauth_session_id: Arc::new(RwLock::new(None)),
             web_discover_token: Arc::new(RwLock::new(None)),
@@ -135,8 +171,13 @@ impl SoundCloudClient {
         self.http.clone()
     }
 
+    pub(crate) fn no_redirect_http_ref(&self) -> &Client {
+        self.no_redirect_http
+            .get_or_init(build_no_redirect_http_client)
+    }
+
     pub fn no_redirect_http_client(&self) -> Client {
-        self.no_redirect_http.clone()
+        self.no_redirect_http_ref().clone()
     }
 
     pub async fn set_oauth_token(&self, token: Option<String>) {
@@ -459,7 +500,7 @@ impl SoundCloudClient {
         let host_tail = strip_https_prefix(&host)?;
         let url = format!("https://{host_tail}{path}");
         let mut req = self
-            .no_redirect_http
+            .no_redirect_http_ref()
             .request(method, &url)
             .header("x-session-id", &sid)
             .timeout(Duration::from_secs(12));
@@ -493,7 +534,7 @@ impl SoundCloudClient {
         let host_tail = strip_https_prefix(&host)?;
         let url = format!("https://{host_tail}{path}");
         match self
-            .no_redirect_http
+            .no_redirect_http_ref()
             .request(method, &url)
             .header("x-session-id", &sid)
             .timeout(Duration::from_secs(10))
@@ -886,5 +927,21 @@ mod tests {
             "https://github.com/motly-suana/../evil"
         ));
         assert!(!is_safe_external_https_url("https://soundcloud.com/\n"));
+    }
+
+    #[test]
+    fn shared_tls_config_is_singleton_and_no_redirect_client_is_lazy() {
+        let a = shared_rustls_client_config();
+        let b = shared_rustls_client_config();
+        assert!(std::ptr::eq(a, b));
+        assert_eq!(a.alpn_protocols, vec![b"http/1.1".to_vec()]);
+
+        let client = SoundCloudClient::new(None, None).unwrap();
+        assert!(
+            client.no_redirect_http.get().is_none(),
+            "no-redirect HTTP client must stay unallocated until first gateway/redirect-free call"
+        );
+        let _ = client.no_redirect_http_client();
+        assert!(client.no_redirect_http.get().is_some());
     }
 }

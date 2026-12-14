@@ -7,13 +7,21 @@ use super::*;
 
 impl MotlyApp {
     pub(super) fn drain_events(&mut self, ctx: &egui::Context) {
+        let mut headless_settled_gen: Option<u64> = None;
         if let Some(synced) = self.headless.take_ui_sync() {
             let prev_idx = self.queue_index;
             self.queue_index = synced.queue_index;
             self.active_load_gen = synced.active_load_gen;
             self.is_buffering = synced.is_buffering;
+            if !synced.is_buffering {
+                headless_settled_gen = Some(synced.active_load_gen);
+            }
             if let Some(q) = synced.quality {
                 self.current_quality = Some(q);
+            }
+            if let Some(err) = synced.load_error {
+                let msg = playback_failed_toast(self.config.language, &err);
+                self.show_toast(ctx, ToastKind::Error, msg);
             }
             if synced.queue_index != prev_idx {
                 self.restored_resume_secs = None;
@@ -547,7 +555,9 @@ impl MotlyApp {
                     generation,
                     buffering,
                 } => {
-                    if generation >= self.active_load_gen {
+                    if buffering && headless_settled_gen.is_some_and(|g| generation <= g) {
+                        // Headless playback already completed or failed this generation while hidden.
+                    } else if generation >= self.active_load_gen {
                         self.active_load_gen = generation;
                         self.is_buffering = buffering;
                     }

@@ -303,9 +303,12 @@ impl SoundCloudClient {
 
         if let Some(ref sid) = snapshot.1 {
             let host = self.active_gateway_url().await;
-            let user =
-                crate::api::oauth_login::fetch_scnative_me(&self.no_redirect_http, &host, sid)
-                    .await?;
+            let user = crate::api::oauth_login::fetch_scnative_me(
+                self.no_redirect_http_ref(),
+                &host,
+                sid,
+            )
+            .await?;
             if snapshot
                 == (
                     self.oauth_token_value().await,

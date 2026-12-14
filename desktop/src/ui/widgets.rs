@@ -1834,7 +1834,80 @@ where
     (hit, load_more_clicked)
 }
 
-/// Unified virtualized Grid / Wave dispatcher (`ScrollArea::show_rows`, zero track clones)
+#[allow(clippy::too_many_arguments)]
+fn render_track_list_virtualized<'a, F>(
+    ui: &mut Ui,
+    scroll_id: impl std::hash::Hash,
+    id_prefix: impl std::hash::Hash + Copy,
+    count: usize,
+    mut get_item: F,
+    current_id: Option<u64>,
+    is_playing: bool,
+    compact: bool,
+    artwork: &mut ArtworkCache,
+    accent: Color32,
+    time: f64,
+    lang: Language,
+    load_more_label: Option<&str>,
+    load_more_busy: bool,
+) -> (Option<(usize, TrackRowAction)>, bool)
+where
+    F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
+{
+    let row_h = if compact { 48.0 } else { 58.0 };
+    let total_rows = count + usize::from(load_more_label.is_some());
+    let mut hit: Option<(usize, TrackRowAction)> = None;
+    let mut load_more_clicked = false;
+
+    ScrollArea::vertical()
+        .id_salt(scroll_id)
+        .auto_shrink([false, false])
+        .show_rows(ui, row_h, total_rows, |ui, row_range| {
+            for row_idx in row_range {
+                if row_idx == count {
+                    if let Some(label) = load_more_label {
+                        ui.allocate_ui(vec2(ui.available_width(), row_h), |ui| {
+                            ui.add_space(8.0);
+                            ui.vertical_centered(|ui| {
+                                if pill_button(ui, label, false, accent).clicked()
+                                    && !load_more_busy
+                                {
+                                    load_more_clicked = true;
+                                }
+                            });
+                        });
+                    }
+                    continue;
+                }
+                if let Some((t, repost_badge, repost_by)) = get_item(row_idx) {
+                    let r = track_row_with_repost(
+                        ui,
+                        (id_prefix, row_idx, t.id),
+                        row_idx,
+                        t,
+                        current_id == Some(t.id),
+                        is_playing,
+                        false,
+                        compact,
+                        artwork,
+                        accent,
+                        time,
+                        lang,
+                        repost_badge,
+                        repost_by,
+                    );
+                    if r.any_triggered() {
+                        hit = Some((row_idx, r));
+                    }
+                }
+            }
+            ui.add_space(16.0);
+        });
+
+    (hit, load_more_clicked)
+}
+
+/// Unified virtualized List / Grid / Wave dispatcher (`ScrollArea::show_rows`, zero track clones)
 /// shared across Liked Tracks and Following Feed.
 #[allow(clippy::too_many_arguments)]
 pub fn render_tracks_virtualized<'a, F>(
@@ -1847,6 +1920,7 @@ pub fn render_tracks_virtualized<'a, F>(
     current_id: Option<u64>,
     is_playing: bool,
     active_pos_secs: f64,
+    compact: bool,
     artwork: &mut ArtworkCache,
     waveform: &mut WaveformCache,
     accent: Color32,
@@ -1858,8 +1932,24 @@ pub fn render_tracks_virtualized<'a, F>(
 where
     F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
 {
-    if layout == TrackLayout::Wave {
-        render_track_wave_virtualized(
+    match layout {
+        TrackLayout::List => render_track_list_virtualized(
+            ui,
+            (scroll_id, "list"),
+            (id_prefix, "list"),
+            count,
+            get_item,
+            current_id,
+            is_playing,
+            compact,
+            artwork,
+            accent,
+            time,
+            lang,
+            load_more_label,
+            load_more_busy,
+        ),
+        TrackLayout::Wave => render_track_wave_virtualized(
             ui,
             (scroll_id, "wave"),
             (id_prefix, "wave"),
@@ -1874,9 +1964,8 @@ where
             lang,
             load_more_label,
             load_more_busy,
-        )
-    } else {
-        render_track_grid_virtualized(
+        ),
+        TrackLayout::Grid => render_track_grid_virtualized(
             ui,
             (scroll_id, "grid"),
             (id_prefix, "grid"),
@@ -1890,7 +1979,7 @@ where
             lang,
             load_more_label,
             load_more_busy,
-        )
+        ),
     }
 }
 

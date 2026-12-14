@@ -418,6 +418,8 @@ pub fn build_update_if_newer(current_version: &str, location: &str) -> Option<Up
 /// the isolated HTTP client immediately on completion.
 pub async fn check_latest_release_once() -> Result<Option<UpdateInfo>, String> {
     let client = reqwest::Client::builder()
+        .https_only(true)
+        .use_preconfigured_tls(crate::api::shared_rustls_client_config().clone())
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(0)
         .connect_timeout(Duration::from_secs(5))

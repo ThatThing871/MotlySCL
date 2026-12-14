@@ -2035,6 +2035,7 @@ dependencies = [
  "url",
  "urlencoding",
  "webbrowser",
+ "webpki-roots",
  "windows-sys 0.61.2",
  "winit",
  "zbus-secret-service-keyring-store",

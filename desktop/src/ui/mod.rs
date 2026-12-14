@@ -432,11 +432,7 @@ impl MotlyApp {
             TrackLayout::List => THUMB_SIZE_LIST_PX,
             TrackLayout::Grid | TrackLayout::Wave => THUMB_SIZE_GRID_PX,
         });
-        let waveform = WaveformCache::new(
-            rt.clone(),
-            client.no_redirect_http_client(),
-            window_hidden.clone(),
-        );
+        let waveform = WaveformCache::new(rt.clone(), window_hidden.clone());
         let media =
             MediaController::start(hwnd_ptr, media_tx, window_hidden.clone(), wake_ui.clone());
         media.set_allow_cover_url(config.artwork_mode != ArtworkMode::Off);
@@ -1590,6 +1586,10 @@ impl NativeApp for MotlyApp {
         if let Some(ref tray) = self.tray {
             tray.update_now_playing(track, playing);
         }
+    }
+
+    fn is_background_playback_active(&self) -> bool {
+        self.audio.is_background_playback_active()
     }
 
     fn on_exit(&mut self) {

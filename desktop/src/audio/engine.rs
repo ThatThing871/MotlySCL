@@ -277,11 +277,21 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn drop_sink_detached(sink: Option<MixerDeviceSink>) {
+fn drop_sink_detached(
+    sink: Option<MixerDeviceSink>,
+    trim_when_hidden_and_suspended: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+) {
     if let Some(s) = sink {
         let _ = std::thread::Builder::new()
             .name("audio-sink-drop".into())
-            .spawn(move || drop(s));
+            .spawn(move || {
+                drop(s);
+                if let Some((hidden, suspended)) = trim_when_hidden_and_suspended {
+                    if hidden.load(Ordering::Acquire) && suspended.load(Ordering::Acquire) {
+                        crate::platform::trim_process_memory();
+                    }
+                }
+            });
     }
 }
 
@@ -343,6 +353,7 @@ impl AudioEngine {
         let wake_thread = watcher_wake.clone();
         let tx_thread = cmd_tx.clone();
         let dev_thread = selected_device.clone();
+        let hidden_thread = window_hidden.clone();
 
         let _ = std::thread::Builder::new()
             .name("audio-output".into())
@@ -422,12 +433,15 @@ impl AudioEngine {
                         let was_suspended = suspended_thread.load(Ordering::Acquire);
                         match cmd {
                             AudioThreadCmd::Suspend => {
-                                if sink.is_some() {
-                                    drop_sink_detached(sink.take());
-                                }
                                 suspended_thread.store(true, Ordering::Release);
                                 ready_thread.store(false, Ordering::Release);
                                 err_thread.store(false, Ordering::Release);
+                                if sink.is_some() {
+                                    drop_sink_detached(
+                                        sink.take(),
+                                        Some((hidden_thread.clone(), suspended_thread.clone())),
+                                    );
+                                }
                                 need_open = false;
                                 is_reconnect_open = false;
                                 fail_streak = 0;
@@ -442,7 +456,7 @@ impl AudioEngine {
                                 }
                                 last_reconnect = Instant::now();
                                 let had_sink = sink.is_some();
-                                drop_sink_detached(sink.take());
+                                drop_sink_detached(sink.take(), None);
                                 ready_thread.store(false, Ordering::Release);
                                 suspended_thread.store(false, Ordering::Release);
                                 need_open = true;
@@ -451,7 +465,7 @@ impl AudioEngine {
                             }
                             AudioThreadCmd::SwitchDevice(new_dev) => {
                                 *lock_unpoisoned(&dev_thread) = new_dev;
-                                drop_sink_detached(sink.take());
+                                drop_sink_detached(sink.take(), None);
                                 ready_thread.store(false, Ordering::Release);
                                 suspended_thread.store(false, Ordering::Release);
                                 err_thread.store(false, Ordering::Release);
@@ -1273,11 +1287,10 @@ impl AudioEngine {
                                 dur,
                                 generation,
                             );
-                            let _ = engine.event_tx.send(AppEvent::TrackLoadReady {
+                            engine.emit_track_load_event(AppEvent::TrackLoadReady {
                                 generation,
                                 quality,
                             });
-                            (engine.repaint_notify)();
                             return;
                         }
                     }
@@ -1449,11 +1462,10 @@ impl AudioEngine {
                 old.stop();
             }
 
-            let _ = engine.event_tx.send(AppEvent::TrackBuffering {
+            engine.emit_track_load_event(AppEvent::TrackBuffering {
                 generation,
                 buffering: true,
             });
-            (engine.repaint_notify)();
 
             engine
                 .stream_from_offset_pipeline(
@@ -1506,11 +1518,10 @@ impl AudioEngine {
                 drop(live_guard);
                 self.remove_part_file_with_retry(part_path);
                 self.clear_loading_if(generation);
-                let _ = self.event_tx.send(AppEvent::TrackLoadFailed {
+                self.emit_track_load_event(AppEvent::TrackLoadFailed {
                     generation,
                     error: err,
                 });
-                (self.repaint_notify)();
                 return;
             }
         };
@@ -1677,11 +1688,10 @@ impl AudioEngine {
                                     generation,
                                     true,
                                 );
-                                let _ = self.event_tx.send(AppEvent::TrackLoadReady {
+                                self.emit_track_load_event(AppEvent::TrackLoadReady {
                                     generation,
                                     quality: active_quality,
                                 });
-                                (self.repaint_notify)();
                                 stream_started = true;
                                 break;
                             }
@@ -1736,11 +1746,10 @@ impl AudioEngine {
                             act.live = None;
                         }
                     }
-                    let _ = self.event_tx.send(AppEvent::TrackLoadReady {
+                    self.emit_track_load_event(AppEvent::TrackLoadReady {
                         generation,
                         quality: active_quality,
                     });
-                    (self.repaint_notify)();
                     // Incomplete (ranged) downloads: the committed
                     // ActiveSource carries `part_path`, so the seek part
                     // is removed when this source is replaced or stopped.
@@ -1824,7 +1833,7 @@ impl AudioEngine {
                                 used_mgen,
                             );
                             self.spawn_play_report(client, track_id, dur, generation, true);
-                            let _ = self.event_tx.send(AppEvent::TrackLoadReady {
+                            self.emit_track_load_event(AppEvent::TrackLoadReady {
                                 generation,
                                 quality: active_quality,
                             });
@@ -1834,13 +1843,12 @@ impl AudioEngine {
                                 self.remove_part_file_with_retry(part_path);
                             }
                             self.clear_loading_if(generation);
-                            let _ = self.event_tx.send(AppEvent::TrackLoadFailed {
+                            self.emit_track_load_event(AppEvent::TrackLoadFailed {
                                 generation,
                                 error: e,
                             });
                         }
                     }
-                    (self.repaint_notify)();
                 }
 
                 if outcome.is_complete_from_zero {
@@ -1854,22 +1862,20 @@ impl AudioEngine {
                 self.clear_loading_if(generation);
                 self.remove_part_file_with_retry(part_path);
                 if self.load_gen.load(Ordering::Acquire) == generation && !stream_started {
-                    let _ = self.event_tx.send(AppEvent::TrackLoadFailed {
+                    self.emit_track_load_event(AppEvent::TrackLoadFailed {
                         generation,
                         error: err,
                     });
-                    (self.repaint_notify)();
                 }
             }
             Err(err) => {
                 self.clear_loading_if(generation);
                 self.remove_part_file_with_retry(part_path);
                 if self.load_gen.load(Ordering::Acquire) == generation && !stream_started {
-                    let _ = self.event_tx.send(AppEvent::TrackLoadFailed {
+                    self.emit_track_load_event(AppEvent::TrackLoadFailed {
                         generation,
                         error: format!("Download task failed: {err}"),
                     });
-                    (self.repaint_notify)();
                 }
             }
         }
@@ -3023,6 +3029,60 @@ impl AudioEngine {
                 engine.cleanup_fading_out();
             }
         });
+    }
+
+    fn emit_track_load_event(&self, ev: AppEvent) {
+        let ev = if self.window_hidden.load(Ordering::Acquire) {
+            if let Some(ref tx) = *lock_unpoisoned(&self.bg_tx) {
+                match ev {
+                    AppEvent::TrackBuffering {
+                        generation,
+                        buffering,
+                    } => {
+                        let _ = tx.send(BgAction::TrackBuffering {
+                            generation,
+                            buffering,
+                        });
+                        return;
+                    }
+                    AppEvent::TrackLoadReady {
+                        generation,
+                        quality,
+                    } => {
+                        let _ = tx.send(BgAction::TrackLoadReady {
+                            generation,
+                            quality,
+                        });
+                        return;
+                    }
+                    AppEvent::TrackLoadFailed { generation, error } => {
+                        let _ = tx.send(BgAction::TrackLoadFailed { generation, error });
+                        return;
+                    }
+                    other => other,
+                }
+            } else {
+                ev
+            }
+        } else {
+            ev
+        };
+        let _ = self.event_tx.send(ev);
+        (self.repaint_notify)();
+    }
+
+    /// Returns `true` while audio playback, stream loading, crossfade, or Cast streaming is active.
+    pub fn is_background_playback_active(&self) -> bool {
+        if self.cast.is_active() || self.loading_gen.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        let playing = lock_unpoisoned(&self.player)
+            .as_ref()
+            .is_some_and(|p| !p.is_paused() && !p.empty());
+        if playing {
+            return true;
+        }
+        lock_unpoisoned(&self.fading_out).is_some()
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {

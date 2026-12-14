@@ -1319,99 +1319,48 @@ fn render_likes_tab(
         return;
     }
 
-    if matches!(*track_layout, TrackLayout::Grid | TrackLayout::Wave) {
-        let load_more_label = has_more.then_some(if busy { s.loading } else { s.load_more_likes });
-        let (hit, load_more_clicked) = render_tracks_virtualized(
-            ui,
-            *track_layout,
-            "motly_likes_virt_scroll",
-            "lk_virt",
-            visible_indices.len(),
-            |display_idx| {
-                visible_indices
-                    .get(display_idx)
-                    .and_then(|&orig_idx| tracks.get(orig_idx))
-                    .map(|t| (t, None, None))
-            },
-            current_id,
-            is_playing,
-            active_pos_secs,
-            artwork,
-            waveform,
-            accent,
-            time,
-            lang,
-            load_more_label,
-            busy,
-        );
-        if let Some((display_idx, r)) = hit {
-            if let Some(track) = visible_indices
+    let load_more_label = has_more.then_some(if busy { s.loading } else { s.load_more_likes });
+    let (hit, load_more_clicked) = render_tracks_virtualized(
+        ui,
+        *track_layout,
+        "motly_likes_virt_scroll",
+        "lk_virt",
+        visible_indices.len(),
+        |display_idx| {
+            visible_indices
                 .get(display_idx)
                 .and_then(|&orig_idx| tracks.get(orig_idx))
-            {
-                action.apply_track_action(track, current_id, r, || {
-                    let list: Vec<Track> = visible_indices
-                        .iter()
-                        .filter_map(|&i| tracks.get(i).cloned())
-                        .collect();
-                    (display_idx, list)
-                });
-            }
+                .map(|t| (t, None, None))
+        },
+        current_id,
+        is_playing,
+        active_pos_secs,
+        compact,
+        artwork,
+        waveform,
+        accent,
+        time,
+        lang,
+        load_more_label,
+        busy,
+    );
+    if let Some((display_idx, r)) = hit {
+        if let Some(track) = visible_indices
+            .get(display_idx)
+            .and_then(|&orig_idx| tracks.get(orig_idx))
+        {
+            action.apply_track_action(track, current_id, r, || {
+                let list: Vec<Track> = visible_indices
+                    .iter()
+                    .filter_map(|&i| tracks.get(i).cloned())
+                    .collect();
+                (display_idx, list)
+            });
         }
-        if load_more_clicked {
-            action.load_more_likes = true;
-        }
-        return;
     }
-
-    ScrollArea::vertical()
-        .id_salt("motly_likes_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for (display_idx, &orig_idx) in visible_indices.iter().enumerate() {
-                let Some(track) = tracks.get(orig_idx) else {
-                    continue;
-                };
-                let r = track_row(
-                    ui,
-                    ("lk", orig_idx, track.id),
-                    display_idx,
-                    track,
-                    current_id == Some(track.id),
-                    is_playing,
-                    false,
-                    compact,
-                    artwork,
-                    accent,
-                    time,
-                    lang,
-                );
-                action.apply_track_action(track, current_id, r, || {
-                    let list: Vec<Track> = visible_indices
-                        .iter()
-                        .filter_map(|&i| tracks.get(i).cloned())
-                        .collect();
-                    (display_idx, list)
-                });
-            }
-            if has_more {
-                ui.add_space(12.0);
-                ui.vertical_centered(|ui| {
-                    if pill_button(
-                        ui,
-                        if busy { s.loading } else { s.load_more_likes },
-                        false,
-                        accent,
-                    )
-                    .clicked()
-                        && !busy
-                    {
-                        action.load_more_likes = true;
-                    }
-                });
-            }
-            ui.add_space(20.0);
-        });
+    if load_more_clicked {
+        action.load_more_likes = true;
+    }
 }
 
 fn render_discover_mix_shelf(

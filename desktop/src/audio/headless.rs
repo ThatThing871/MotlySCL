@@ -35,6 +35,18 @@ pub enum BgAction {
         generation: u64,
         quality: StreamQuality,
     },
+    TrackBuffering {
+        generation: u64,
+        buffering: bool,
+    },
+    TrackLoadReady {
+        generation: u64,
+        quality: StreamQuality,
+    },
+    TrackLoadFailed {
+        generation: u64,
+        error: String,
+    },
     Play,
     Pause,
     Toggle,
@@ -64,6 +76,7 @@ pub struct HeadlessSnapshot {
     pub active_load_gen: u64,
     pub is_buffering: bool,
     pub quality: Option<StreamQuality>,
+    pub load_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -77,6 +90,7 @@ struct SharedInner {
     active_load_gen: u64,
     is_buffering: bool,
     quality: Option<StreamQuality>,
+    load_error: Option<String>,
     is_preview: bool,
     artwork_off: bool,
     progress_enabled: bool,
@@ -199,6 +213,8 @@ impl HeadlessController {
         g.transitions_enabled = transitions_enabled;
         g.active_load_gen = active_load_gen;
         g.is_buffering = is_buffering;
+        g.quality = None;
+        g.load_error = None;
         g.is_preview = is_preview;
         g.artwork_off = artwork_off;
         g.progress_enabled = progress_enabled;
@@ -217,6 +233,7 @@ impl HeadlessController {
             active_load_gen: g.active_load_gen,
             is_buffering: g.is_buffering,
             quality: g.quality.take(),
+            load_error: g.load_error.take(),
         })
     }
 }
@@ -485,6 +502,89 @@ fn handle_bg_action(
                 }
             }
         }
+        BgAction::TrackBuffering {
+            generation,
+            buffering,
+        } => {
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            if generation >= g.active_load_gen {
+                g.active_load_gen = generation;
+                g.is_buffering = buffering;
+                if buffering {
+                    g.load_error = None;
+                }
+                g.dirty = true;
+            }
+        }
+        BgAction::TrackLoadReady {
+            generation,
+            quality,
+        } => {
+            let update = {
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                if generation < g.active_load_gen {
+                    None
+                } else {
+                    let entered_preview = quality.is_preview() && !g.is_preview;
+                    g.active_load_gen = generation;
+                    g.is_buffering = false;
+                    g.quality = Some(quality);
+                    g.load_error = None;
+                    g.is_preview = quality.is_preview();
+                    g.dirty = true;
+                    let track = g.queue_index.and_then(|i| g.queue.get(i)).cloned();
+                    Some((track, entered_preview, g.is_preview, g.artwork_off))
+                }
+            };
+            if let Some((Some(track), entered_preview, is_preview, artwork_off)) = update {
+                let snap = audio.snapshot();
+                if entered_preview {
+                    media.set_metadata(
+                        &track.title,
+                        &track.artist,
+                        snap.duration_secs,
+                        track.artwork_url.as_deref(),
+                    );
+                    media.set_playback(snap.is_playing, snap.position_secs);
+                }
+                presence.update_playback(
+                    Some(&track),
+                    snap.is_playing,
+                    snap.position_secs,
+                    is_preview,
+                    artwork_off,
+                );
+            }
+        }
+        BgAction::TrackLoadFailed { generation, error } => {
+            let became_failed = {
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                if generation >= g.active_load_gen {
+                    g.active_load_gen = generation;
+                    g.is_buffering = false;
+                    g.load_error = Some(error);
+                    g.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if became_failed {
+                let snap = audio.snapshot();
+                if !snap.is_playing {
+                    media.set_playback(false, snap.position_secs);
+                    sync_tray(current_tray_meta(state), false);
+                    let (track, is_preview, artwork_off) = current_presence_state(state);
+                    presence.update_playback(
+                        track.as_ref(),
+                        false,
+                        snap.position_secs,
+                        is_preview,
+                        artwork_off,
+                    );
+                }
+            }
+        }
         BgAction::TrackCrossfaded {
             queue_index,
             track_id,
@@ -507,6 +607,7 @@ fn handle_bg_action(
                     g.active_load_gen = generation;
                     g.is_buffering = false;
                     g.quality = Some(quality);
+                    g.load_error = None;
                     g.is_preview = quality.is_preview();
                     g.dirty = true;
                     let tr_opt = g.queue.get(idx).cloned();
@@ -643,6 +744,7 @@ fn play_index_locked(
         g.queue_index = Some(idx);
         g.is_buffering = true;
         g.quality = None;
+        g.load_error = None;
         g.is_preview = false;
         g.dirty = true;
         let hint = if g.transitions_enabled {

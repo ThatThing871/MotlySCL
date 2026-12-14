@@ -76,6 +76,9 @@ pub trait NativeApp {
     fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context);
     fn on_restore_from_minimize(&mut self);
     fn on_headless_tray_sync(&mut self, _track: Option<(&str, &str)>, _playing: bool) {}
+    fn is_background_playback_active(&self) -> bool {
+        false
+    }
     fn on_exit(&mut self);
 }
 
@@ -239,6 +242,10 @@ impl GlState {
 }
 
 const STARTUP_TRIM_DELAY: Duration = Duration::from_secs(4);
+/// One-shot post-hide settle delay (`22s`, just past the `20s` HTTP idle pool timeout and
+/// `20s` idle audio output suspend) to reclaim pages faulted in by finishing background tasks
+/// while hidden/minimized and not playing audio, before parking in `ControlFlow::Wait` at 0 Hz.
+const IDLE_SETTLE_TRIM_DELAY: Duration = Duration::from_secs(22);
 
 fn compute_wait_deadline(
     next_repaint: Option<Instant>,
@@ -267,6 +274,7 @@ struct ActiveRunner {
     /// one-shot OpenGL shader compiler, TLS cert setup, and startup JSON pages from the OS
     /// working set without releasing visible textures or causing flicker.
     startup_trim_at: Option<Instant>,
+    idle_settle_trim_at: Option<Instant>,
     redraw_queued: bool,
     first_frame_shown: bool,
     is_maximized: bool,
@@ -347,7 +355,9 @@ impl MotlyRunner {
         st.gl_state.window.set_visible(false);
         st.app.on_hide_to_tray(&st.egui_ctx, &st.gl_state.window);
         Self::flush_and_trim_working_set(st);
-        event_loop.set_control_flow(ControlFlow::Wait);
+        let settle_at = Instant::now() + IDLE_SETTLE_TRIM_DELAY;
+        st.idle_settle_trim_at = Some(settle_at);
+        event_loop.set_control_flow(ControlFlow::WaitUntil(settle_at));
     }
 
     fn enter_minimized_sleep(
@@ -369,7 +379,9 @@ impl MotlyRunner {
         // the Taskbar button intact and routing track changes via HeadlessController.
         st.app.on_minimize_to_taskbar(&st.egui_ctx);
         Self::flush_and_trim_working_set(st);
-        event_loop.set_control_flow(ControlFlow::Wait);
+        let settle_at = Instant::now() + IDLE_SETTLE_TRIM_DELAY;
+        st.idle_settle_trim_at = Some(settle_at);
+        event_loop.set_control_flow(ControlFlow::WaitUntil(settle_at));
     }
 
     fn raise_window_to_front(window: &Window) {
@@ -394,6 +406,7 @@ impl MotlyRunner {
         }
         st.minimized_sleep = false;
         st.occluded = false;
+        st.idle_settle_trim_at = None;
         hidden.store(false, Ordering::Release);
         st.app.on_restore_from_minimize();
         Self::raise_window_to_front(&st.gl_state.window);
@@ -407,6 +420,7 @@ impl MotlyRunner {
     fn restore_from_tray(st: &mut ActiveRunner, hidden: &Arc<AtomicBool>) {
         st.minimized_sleep = false;
         st.occluded = false;
+        st.idle_settle_trim_at = None;
         hidden.store(false, Ordering::Release);
         st.gl_state.window.set_visible(true);
         st.gl_state.window.set_minimized(false);
@@ -599,10 +613,13 @@ impl MotlyRunner {
                 && st.app.should_close_to_tray()
                 && !st.app.explicit_quit_requested())
         {
-            // Commit pending texture uploads (such as newly rasterized font-atlas glyphs)
-            // before hiding so egui's TextureManager stays in sync after tray restore.
+            // Commit only the primary font-atlas delta before hiding so egui's
+            // glyph cache stays in sync after tray restore without uploading
+            // transient artwork/icon textures that `on_hide_to_tray` immediately frees.
             for (id, image_delta) in &textures_delta.set {
-                st.painter.set_texture(*id, image_delta);
+                if *id == egui::TextureId::default() {
+                    st.painter.set_texture(*id, image_delta);
+                }
             }
             for &id in &textures_delta.free {
                 st.painter.free_texture(id);
@@ -763,6 +780,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             app,
             next_repaint: Some(Instant::now()),
             startup_trim_at: None,
+            idle_settle_trim_at: None,
             redraw_queued: true,
             first_frame_shown: false,
             is_maximized: false,
@@ -777,14 +795,13 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         });
     }
 
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         let Some(st) = self.state.as_mut() else {
             return;
         };
         if self.window_hidden.load(Ordering::Acquire) {
             st.next_repaint = None;
             st.redraw_queued = false;
-            event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
@@ -993,7 +1010,20 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         {
             st.next_repaint = None;
             st.redraw_queued = false;
-            event_loop.set_control_flow(ControlFlow::Wait);
+            if let Some(trim_at) = st.idle_settle_trim_at {
+                let now = Instant::now();
+                if now >= trim_at {
+                    st.idle_settle_trim_at = None;
+                    if !st.app.is_background_playback_active() {
+                        crate::platform::trim_process_memory();
+                    }
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                } else {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(trim_at));
+                }
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
             return;
         }
 
