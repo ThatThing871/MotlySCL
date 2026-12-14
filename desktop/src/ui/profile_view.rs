@@ -49,6 +49,7 @@ pub struct ProfileViewProps<'a> {
     pub likes: &'a [Track],
     pub likes_has_more: bool,
     pub likes_busy: bool,
+    pub likes_loaded: bool,
     pub current_user_id: Option<u64>,
     pub follow_busy: bool,
     pub current_track_id: Option<u64>,
@@ -91,7 +92,7 @@ pub struct ProfileViewAction {
 }
 
 pub fn format_compact_count(n: u64) -> String {
-    if n >= 1_000_000 {
+    if n >= 999_950 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if n >= 10_000 {
         format!("{:.0}K", n as f64 / 1_000.0)
@@ -368,7 +369,10 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                 .color(ERROR_RED),
         );
         ui.add_space(6.0);
-        if props.profile.is_none() && pill_button(ui, s.retry_btn, true, props.accent).clicked() {
+        if props.profile.is_none()
+            && !props.loading
+            && pill_button(ui, s.retry_btn, true, props.accent).clicked()
+        {
             action.refresh = true;
         }
         if props.profile.is_none() {
@@ -507,16 +511,12 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                     );
 
                     if let Some(ref bio) = p.description {
-                        let clean: String = bio
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .chars()
-                            .take(150)
-                            .collect();
-                        if !clean.is_empty() {
+                        let collapsed = bio.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if !collapsed.is_empty() {
+                            let mut chars = collapsed.chars();
+                            let clean: String = chars.by_ref().take(150).collect();
+                            let suffix = if chars.next().is_some() { "…" } else { "" };
                             ui.add_space(4.0);
-                            let suffix = if bio.chars().count() > 150 { "…" } else { "" };
                             ui.add(
                                 egui::Label::new(display_rich_text(
                                     ui,
@@ -619,7 +619,7 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                 if tab == ProfileTab::Reposts && !props.reposts_loaded && !props.reposts_busy {
                     action.switch_to_reposts = true;
                 }
-                if tab == ProfileTab::Likes && props.likes.is_empty() && !props.likes_busy {
+                if tab == ProfileTab::Likes && !props.likes_loaded && !props.likes_busy {
                     action.switch_to_likes = true;
                 }
             }

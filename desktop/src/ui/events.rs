@@ -318,6 +318,8 @@ impl MotlyApp {
                 AppEvent::ProfileTracksFailed { gen, error } => {
                     if gen == self.profile_load_gen {
                         self.profile_tracks_busy = false;
+                        self.profile_reposts_busy = false;
+                        self.profile_likes_busy = false;
                         self.show_toast(ctx, ToastKind::Error, error);
                     }
                 }
@@ -343,11 +345,14 @@ impl MotlyApp {
                         self.scan_tracks_scripts(&tracks);
                         const MAX_PROFILE_LIST_TRACKS: usize = 200;
                         let (busy_slot, list_slot, next_slot) = match kind {
-                            ProfileTrackListKind::Likes => (
-                                &mut self.profile_likes_busy,
-                                &mut self.profile_likes,
-                                &mut self.profile_likes_next,
-                            ),
+                            ProfileTrackListKind::Likes => {
+                                self.profile_likes_loaded = true;
+                                (
+                                    &mut self.profile_likes_busy,
+                                    &mut self.profile_likes,
+                                    &mut self.profile_likes_next,
+                                )
+                            }
                             ProfileTrackListKind::Reposts => {
                                 self.profile_reposts_loaded = true;
                                 (
@@ -917,9 +922,12 @@ impl MotlyApp {
                         self.sync_headless();
                     }
                 }
-                AppEvent::UrlResolved(res) => {
+                AppEvent::UrlResolved { gen, result } => {
+                    if gen != self.url_resolve_gen {
+                        continue;
+                    }
                     self.url_resolve_busy = false;
-                    match res {
+                    match result {
                         ResolvedSoundCloudUrl::Track(t) => {
                             let seed_id = t.id;
                             self.queue = vec![t];
@@ -951,7 +959,10 @@ impl MotlyApp {
                         }
                     }
                 }
-                AppEvent::UrlResolveFailed(error) => {
+                AppEvent::UrlResolveFailed { gen, error } => {
+                    if gen != self.url_resolve_gen {
+                        continue;
+                    }
                     self.url_resolve_busy = false;
                     self.show_toast(ctx, ToastKind::Error, error);
                 }

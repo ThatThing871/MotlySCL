@@ -37,8 +37,8 @@ impl<'de> Deserialize<'de> for Language {
     where
         D: Deserializer<'de>,
     {
-        let raw = Option::<String>::deserialize(deserializer)?;
-        Ok(match raw.as_deref().map(str::trim) {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        Ok(match raw.as_str().map(str::trim) {
             Some("english") => Self::English,
             Some("vietnamese") => Self::Vietnamese,
             Some("german") => Self::German,
@@ -1223,6 +1223,9 @@ mod tests {
 
         let null_lang: Language = serde_json::from_str("null").expect("null lang must fallback");
         assert_eq!(null_lang, Language::English);
+
+        let num_lang: Language = serde_json::from_str("42").expect("number lang must fallback");
+        assert_eq!(num_lang, Language::English);
     }
 
     #[test]

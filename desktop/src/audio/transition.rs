@@ -154,7 +154,7 @@ pub fn analyze_envelope_frames(
     is_head: bool,
 ) -> TrackBeatProfile {
     let n = rms.len().min(lp_rms.len());
-    if n == 0 {
+    if n < 3 {
         return TrackBeatProfile {
             bpm: None,
             confidence: 0.0,
@@ -379,7 +379,9 @@ pub fn plan_transition(
                     } else {
                         raw_beats * beat_period
                     };
-                    let fade_secs = snapped_secs.clamp(MIN_TRANSITION_SECS, max_allowed * 1.15);
+                    let max_fade = (max_allowed * 1.15).max(1.0);
+                    let min_fade = MIN_TRANSITION_SECS.min(max_fade);
+                    let fade_secs = snapped_secs.clamp(min_fade, max_fade);
 
                     let target_out_start = (out_end - f64::from(fade_secs)).max(0.0);
                     let k = ((f64::from(tail.anchor_secs) - target_out_start) / f64::from(beat_period))
@@ -558,5 +560,33 @@ mod tests {
         assert!((plan.fade_secs - 6.0).abs() < 1e-4);
         assert!((plan.in_start_secs - 0.0).abs() < 1e-6);
         assert!((plan.in_speed_ratio - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn short_track_and_tiny_envelope_never_panic() {
+        let tiny = analyze_envelope_frames(&[0.2, 0.3], &[0.1, 0.2], 0.0, true);
+        assert!(tiny.bpm.is_none());
+
+        let tail = TrackBeatProfile {
+            bpm: Some(120.0),
+            confidence: 0.9,
+            anchor_secs: 175.0,
+            content_edge_secs: 179.0,
+        };
+        let head = TrackBeatProfile {
+            bpm: Some(120.0),
+            confidence: 0.9,
+            anchor_secs: 0.5,
+            content_edge_secs: 0.1,
+        };
+        let plan = plan_transition(
+            TransitionMode::AutoMix,
+            5.0,
+            180.0,
+            3.0,
+            Some(&tail),
+            Some(&head),
+        );
+        assert!(plan.fade_secs >= 1.0 && plan.fade_secs <= 1.5);
     }
 }

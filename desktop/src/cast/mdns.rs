@@ -225,7 +225,12 @@ fn parse_mdns_packet(
                         Ok(target) if p <= rdata_end => {
                             record_instance(acc, &target);
                             if let Some(ip) = sender_ip.filter(|&ip| is_safe_lan_ipv4(ip)) {
-                                acc.fallback_ips.entry(target.to_ascii_lowercase()).or_insert(ip);
+                                let key = target.to_ascii_lowercase();
+                                if acc.fallback_ips.len() < MAX_DISCOVERED_DEVICES * 4
+                                    || acc.fallback_ips.contains_key(&key)
+                                {
+                                    acc.fallback_ips.entry(key).or_insert(ip);
+                                }
                             }
                         }
                         _ => {}
@@ -238,10 +243,18 @@ fn parse_mdns_packet(
                     match read_dns_name(pkt, &mut p) {
                         Ok(target_host) if p <= rdata_end => {
                             record_instance(acc, &name_lc);
-                            acc.srv
-                                .insert(name_lc.clone(), (target_host.to_ascii_lowercase(), port));
+                            if acc.srv.len() < MAX_DISCOVERED_DEVICES * 4
+                                || acc.srv.contains_key(&name_lc)
+                            {
+                                acc.srv
+                                    .insert(name_lc.clone(), (target_host.to_ascii_lowercase(), port));
+                            }
                             if let Some(ip) = sender_ip.filter(|&ip| is_safe_lan_ipv4(ip)) {
-                                acc.fallback_ips.entry(name_lc).or_insert(ip);
+                                if acc.fallback_ips.len() < MAX_DISCOVERED_DEVICES * 4
+                                    || acc.fallback_ips.contains_key(&name_lc)
+                                {
+                                    acc.fallback_ips.entry(name_lc).or_insert(ip);
+                                }
                             }
                         }
                         _ => {}
@@ -252,7 +265,11 @@ fn parse_mdns_packet(
                 let txt_map = parse_txt_rdata(&pkt[rdata_start..rdata_end]);
                 if !txt_map.is_empty() {
                     record_instance(acc, &name_lc);
-                    acc.txt.insert(name_lc, txt_map);
+                    if acc.txt.len() < MAX_DISCOVERED_DEVICES * 4
+                        || acc.txt.contains_key(&name_lc)
+                    {
+                        acc.txt.insert(name_lc, txt_map);
+                    }
                 }
             }
             DNS_TYPE_A if rdlen == 4 => {
@@ -262,7 +279,10 @@ fn parse_mdns_packet(
                     pkt[rdata_start + 2],
                     pkt[rdata_start + 3],
                 );
-                if is_safe_lan_ipv4(ip) {
+                if is_safe_lan_ipv4(ip)
+                    && (acc.a_records.len() < MAX_DISCOVERED_DEVICES * 4
+                        || acc.a_records.contains_key(&name_lc))
+                {
                     acc.a_records.insert(name_lc, ip);
                 }
             }

@@ -475,8 +475,14 @@ pub enum AppEvent {
         generation: u64,
         quality: StreamQuality,
     },
-    UrlResolved(crate::api::catalog::ResolvedSoundCloudUrl),
-    UrlResolveFailed(String),
+    UrlResolved {
+        gen: u64,
+        result: crate::api::catalog::ResolvedSoundCloudUrl,
+    },
+    UrlResolveFailed {
+        gen: u64,
+        error: String,
+    },
     SleepTimerTriggered,
     UpdateCheckFinished {
         manual: bool,

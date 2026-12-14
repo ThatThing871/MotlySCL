@@ -103,12 +103,12 @@ impl<S: Source> Iterator for LoudnessSource<S> {
         }
         self.check_counter = self.check_counter.wrapping_add(1) & 63;
 
-        if !self.cached_enabled {
-            return Some(s);
-        }
-
         if !s.is_finite() {
             return Some(0.0);
+        }
+
+        if !self.cached_enabled {
+            return Some(s);
         }
 
         self.rms_sq += self.env_alpha * (s * s - self.rms_sq);

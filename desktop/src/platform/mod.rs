@@ -28,9 +28,9 @@ pub fn trim_process_memory() {
     #[cfg(target_os = "macos")]
     unsafe {
         extern "C" {
-            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize);
         }
-        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

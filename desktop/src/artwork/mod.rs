@@ -546,7 +546,15 @@ impl ArtworkCache {
                     return;
                 }
                 let maybe = tokio::task::spawn_blocking(move || {
-                    let dyn_img = image::load_from_memory(&bytes).ok()?;
+                    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                        .with_guessed_format()
+                        .ok()?;
+                    let mut limits = image::Limits::default();
+                    limits.max_image_width = Some(4096);
+                    limits.max_image_height = Some(4096);
+                    limits.max_alloc = Some(64 * 1024 * 1024);
+                    reader.limits(limits);
+                    let dyn_img = reader.decode().ok()?;
                     drop(bytes);
                     let resized = if dyn_img.width() == size_px && dyn_img.height() == size_px {
                         dyn_img.into_rgba8()

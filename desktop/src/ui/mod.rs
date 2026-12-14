@@ -196,6 +196,7 @@ pub struct MotlyApp {
     profile_selected_playlist: Option<Playlist>,
     profile_likes: Vec<Track>,
     profile_likes_next: Option<String>,
+    profile_likes_loaded: bool,
     profile_busy: bool,
     profile_tracks_busy: bool,
     profile_reposts_busy: bool,
@@ -296,6 +297,7 @@ pub struct MotlyApp {
     cast_devices: Vec<CastDevice>,
     shortcuts_open: bool,
     url_resolve_busy: bool,
+    url_resolve_gen: u64,
     wrapped_export_busy: bool,
     available_update: Option<UpdateInfo>,
     install_channel: InstallChannel,
@@ -601,6 +603,7 @@ impl MotlyApp {
             profile_selected_playlist: None,
             profile_likes: Vec::new(),
             profile_likes_next: None,
+            profile_likes_loaded: false,
             profile_busy: false,
             profile_tracks_busy: false,
             profile_reposts_busy: false,
@@ -684,6 +687,7 @@ impl MotlyApp {
             cast_devices: Vec::new(),
             shortcuts_open: false,
             url_resolve_busy: false,
+            url_resolve_gen: 0,
             wrapped_export_busy: false,
             available_update: None,
             install_channel: detect_install_channel(),
@@ -896,6 +900,7 @@ impl MotlyApp {
         self.profile_reposts_next = None;
         self.profile_reposts_loaded = false;
         self.profile_likes_next = None;
+        self.profile_likes_loaded = false;
         self.profile_popular.clear();
         self.profile_popular.shrink_to_fit();
         self.profile_tracks.clear();
@@ -2276,6 +2281,7 @@ impl NativeApp for MotlyApp {
                 profile_likes: &self.profile_likes,
                 profile_likes_has_more: self.profile_likes_next.is_some(),
                 profile_likes_busy: self.profile_likes_busy,
+                profile_likes_loaded: self.profile_likes_loaded,
                 profile_busy: self.profile_busy,
                 profile_follow_busy: self.profile_follow_busy,
                 profile_error: self.profile_error.as_deref(),

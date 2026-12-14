@@ -155,6 +155,7 @@ impl MotlyApp {
             self.profile_likes.clear();
             self.profile_likes.shrink_to_fit();
             self.profile_likes_next = None;
+            self.profile_likes_loaded = false;
         }
         self.profile_busy = true;
         self.profile_tracks_busy = false;
@@ -261,15 +262,21 @@ impl MotlyApp {
                     client.fetch_user_reposts(uid, next.as_deref()).await
                 }
             };
-            let (tracks, next_href) = res.unwrap_or_default();
-            let _ = tx.send(AppEvent::ProfileTrackListPage {
-                kind,
-                gen,
-                user_id: uid,
-                tracks,
-                next_href,
-                append,
-            });
+            match res {
+                Ok((tracks, next_href)) => {
+                    let _ = tx.send(AppEvent::ProfileTrackListPage {
+                        kind,
+                        gen,
+                        user_id: uid,
+                        tracks,
+                        next_href,
+                        append,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::ProfileTracksFailed { gen, error });
+                }
+            }
             wake();
         });
     }
@@ -474,6 +481,8 @@ impl MotlyApp {
             return;
         }
         self.url_resolve_busy = true;
+        self.url_resolve_gen = self.url_resolve_gen.wrapping_add(1);
+        let gen = self.url_resolve_gen;
         let msg = tr(self.config.language).toast_url_resolving;
         self.show_toast(ctx, ToastKind::Info, msg);
         let client = self.client.clone();
@@ -481,11 +490,11 @@ impl MotlyApp {
         let wake = self.wake_ui_closure();
         self.rt.spawn(async move {
             match client.resolve_soundcloud_url(&url).await {
-                Ok(res) => {
-                    let _ = tx.send(AppEvent::UrlResolved(res));
+                Ok(result) => {
+                    let _ = tx.send(AppEvent::UrlResolved { gen, result });
                 }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::UrlResolveFailed(e));
+                Err(error) => {
+                    let _ = tx.send(AppEvent::UrlResolveFailed { gen, error });
                 }
             }
             wake();

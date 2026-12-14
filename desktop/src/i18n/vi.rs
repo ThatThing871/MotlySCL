@@ -276,7 +276,7 @@ pub(super) static STRINGS: Strings = Strings {
     perf_status_lite: "Chế độ Siêu nhẹ",
     perf_visual_card_title: "Đồ họa, Ảnh bìa & Font chữ (Giảm RAM trực tiếp)",
     perf_visual_card_sub: "Tắt các mục này giúp giảm rõ rệt bộ nhớ đệm GPU (VRAM), tải font hệ thống và RAM khi mở cửa sổ.",
-    perf_backdrop_title: "Nền động Kawarp & Hiệu ứng kính Liquid Glass",
+    perf_backdrop_title: "Nền động & Hiệu ứng kính Liquid Glass",
     perf_backdrop_sub: "Hiển thị nền ảnh bìa chuyển động, đổ bóng và viền sáng kính mờ. Tắt để chuyển sang nền phẳng siêu nhẹ.",
     perf_artwork_title: "Bộ nhớ đệm ảnh bìa Album",
     perf_artwork_sub: "Giảm hoặc tắt tải ảnh bìa ở danh sách để cắt giảm RAM driver OpenGL trên máy cấu hình thấp.",

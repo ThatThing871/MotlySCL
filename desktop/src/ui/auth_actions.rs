@@ -263,6 +263,8 @@ impl MotlyApp {
         self.import_cancel.store(true, Ordering::Release);
         self.import_gen = self.import_gen.wrapping_add(1);
         self.import_busy = false;
+        self.url_resolve_busy = false;
+        self.url_resolve_gen = self.url_resolve_gen.wrapping_add(1);
         self.profile_view_open = false;
         self.clear_profile_state();
         self.playlists = self.imported_playlists.clone();

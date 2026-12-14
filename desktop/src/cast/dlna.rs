@@ -49,6 +49,7 @@ pub struct DlnaPositionInfo {
 /// Builds a no-redirect HTTP client strictly for local LAN UPnP XML & SOAP requests.
 pub fn build_lan_http_client() -> Result<Client, String> {
     Client::builder()
+        .no_proxy()
         .tls_built_in_root_certs(false)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(4))
