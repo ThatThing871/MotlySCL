@@ -523,12 +523,18 @@ async fn send_media_ok(client: &Client, url: &str) -> Result<reqwest::Response, 
     Ok(resp)
 }
 
-async fn fetch_segment_with_retry(client: &Client, url: &str) -> Result<Vec<u8>, String> {
+const MAX_HLS_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HLS_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RANGE_PROBE_BYTES: usize = 512;
+
+async fn fetch_segment_with_retry(
+    client: &Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let first = match send_media_ok(client, url).await {
-        Ok(resp) => resp
-            .bytes()
+        Ok(resp) => crate::api::read_bounded_bytes(resp, max_bytes)
             .await
-            .map(|b| b.to_vec())
             .map_err(|e| format!("Segment body error: {e}")),
         Err(e) => Err(e),
     };
@@ -549,9 +555,8 @@ async fn fetch_segment_with_retry(client: &Client, url: &str) -> Result<Vec<u8>,
             }
             tokio::time::sleep(Duration::from_millis(SEGMENT_RETRY_DELAY_MS)).await;
             let resp = send_media_ok(client, url).await?;
-            resp.bytes()
+            crate::api::read_bounded_bytes(resp, max_bytes)
                 .await
-                .map(|b| b.to_vec())
                 .map_err(|e| format!("Segment body error: {e}"))
         }
     }
@@ -668,7 +673,9 @@ async fn stream_progressive_from_offset_inner(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let head = probe.bytes().await.unwrap_or_default();
+            let head = crate::api::read_bounded_bytes(probe, MAX_RANGE_PROBE_BYTES)
+                .await
+                .unwrap_or_default();
             let is_mp4_or_ogg = ct.contains("mp4")
                 || ct.contains("ogg")
                 || head.get(4..8) == Some(b"ftyp")
@@ -819,14 +826,16 @@ async fn stream_hls_from_offset_inner(
     }
 
     let mut playlist_url = m3u8_url.to_string();
-    let m3u8_bytes = fetch_segment_with_retry(&sc.http, &playlist_url).await?;
+    let m3u8_bytes =
+        fetch_segment_with_retry(&sc.http, &playlist_url, MAX_HLS_PLAYLIST_BYTES).await?;
     let mut m3u8_text = String::from_utf8_lossy(&m3u8_bytes).into_owned();
 
     if let Some(variant_url) = resolve_master_m3u8_variant(&m3u8_text, &playlist_url) {
         if !allow_preview && is_preview_url(&variant_url) {
             return Err("Rejected 30s preview HLS variant".to_string());
         }
-        let variant_bytes = fetch_segment_with_retry(&sc.http, &variant_url).await?;
+        let variant_bytes =
+            fetch_segment_with_retry(&sc.http, &variant_url, MAX_HLS_PLAYLIST_BYTES).await?;
         playlist_url = variant_url;
         m3u8_text = String::from_utf8_lossy(&variant_bytes).into_owned();
     }
@@ -879,7 +888,7 @@ async fn stream_hls_from_offset_inner(
 
     let mut emitted_audio_header = false;
     if let Some(ref init) = playlist.init_url {
-        let mut init_data = fetch_segment_with_retry(&sc.http, init).await?;
+        let mut init_data = fetch_segment_with_retry(&sc.http, init, MAX_HLS_SEGMENT_BYTES).await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.init_key {
             let key = key_cache
                 .get(uri)
@@ -894,7 +903,9 @@ async fn stream_hls_from_offset_inner(
         sink.on_chunk(&init_data)?;
     } else if !is_complete {
         // Check whether segment 0 contains Ogg Opus headers needed when jumping mid-stream.
-        let mut seg0 = fetch_segment_with_retry(&sc.http, &playlist.segments[0].url).await?;
+        let mut seg0 =
+            fetch_segment_with_retry(&sc.http, &playlist.segments[0].url, MAX_HLS_SEGMENT_BYTES)
+                .await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[0].key {
             let key = if let Some(k) = key_cache.get(uri) {
                 *k
@@ -928,7 +939,12 @@ async fn stream_hls_from_offset_inner(
             let c = sc.http.clone();
             let u = playlist.segments[next_idx].url.clone();
             let idx = next_idx;
-            inflight.push_back(async move { (idx, fetch_segment_with_retry(&c, &u).await) });
+            inflight.push_back(async move {
+                (
+                    idx,
+                    fetch_segment_with_retry(&c, &u, MAX_HLS_SEGMENT_BYTES).await,
+                )
+            });
             next_idx += 1;
         }
 
@@ -1171,35 +1187,35 @@ impl SoundCloudClient {
             None
         };
         if let Some(anon_track) = anon_opt {
-                let anon_dur = anon_track
-                    .duration
-                    .filter(|&ms| (5_000..=45_000).contains(&ms))
-                    .map(|ms| ms as f64 / 1000.0)
-                    .unwrap_or(hint_secs);
-                let anon_list = anon_track
-                    .media
-                    .and_then(|m| m.transcodings)
-                    .unwrap_or_default();
-                let mut anon_previews = rank_preview_transcodings(&anon_list);
-                if anon_previews.is_empty() && anon_track.duration.unwrap_or(0) <= 45_000 {
-                    anon_previews = rank_transcodings_inner(&anon_list, false, false);
-                }
-                if !anon_previews.is_empty() {
-                    if let Some(outcome) = self
-                        .try_stream_preview_candidates(
-                            &anon_previews,
-                            anon_track.track_authorization.as_deref(),
-                            false,
-                            anon_dur,
-                            start_offset_secs,
-                            sink,
-                        )
-                        .await
-                    {
-                        return Some(outcome);
-                    }
+            let anon_dur = anon_track
+                .duration
+                .filter(|&ms| (5_000..=45_000).contains(&ms))
+                .map(|ms| ms as f64 / 1000.0)
+                .unwrap_or(hint_secs);
+            let anon_list = anon_track
+                .media
+                .and_then(|m| m.transcodings)
+                .unwrap_or_default();
+            let mut anon_previews = rank_preview_transcodings(&anon_list);
+            if anon_previews.is_empty() && anon_track.duration.unwrap_or(0) <= 45_000 {
+                anon_previews = rank_transcodings_inner(&anon_list, false, false);
+            }
+            if !anon_previews.is_empty() {
+                if let Some(outcome) = self
+                    .try_stream_preview_candidates(
+                        &anon_previews,
+                        anon_track.track_authorization.as_deref(),
+                        false,
+                        anon_dur,
+                        start_offset_secs,
+                        sink,
+                    )
+                    .await
+                {
+                    return Some(outcome);
                 }
             }
+        }
 
         None
     }
@@ -1496,8 +1512,9 @@ impl SoundCloudClient {
                         .await
                     };
                     if let Ok((_actual_start, is_complete_from_zero, hls_dur)) = res {
-                        let resolved_duration_secs = hls_dur
-                            .or_else(|| (effective_duration_secs > 1.0).then_some(effective_duration_secs));
+                        let resolved_duration_secs = hls_dur.or_else(|| {
+                            (effective_duration_secs > 1.0).then_some(effective_duration_secs)
+                        });
                         return Ok(OffsetStreamOutcome {
                             quality: quality_for_transcoding(t),
                             is_complete_from_zero,

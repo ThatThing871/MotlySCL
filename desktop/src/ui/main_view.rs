@@ -1300,19 +1300,21 @@ fn render_likes_tab(
     }
     ui.add_space(8.0);
 
-    // Recompute only when raw filter string or likes list revision changes (zero alloc on idle frames).
+    // Recompute only when raw filter string or likes list revision changes (zero alloc on idle frames,
+    // and zero per-track heap allocation when filtering ASCII queries).
     let valid = cache
         .as_ref()
         .is_some_and(|(f, rev, _)| f == filter && *rev == likes_rev);
     if !valid {
         let needle = filter.trim().to_lowercase();
+        let needle_ascii = needle.is_ascii();
         let new_indices: Vec<usize> = tracks
             .iter()
             .enumerate()
             .filter(|(_, t)| {
                 needle.is_empty()
-                    || t.title.to_lowercase().contains(&needle)
-                    || t.artist.to_lowercase().contains(&needle)
+                    || matches_filter(&t.title, &needle, needle_ascii)
+                    || matches_filter(&t.artist, &needle, needle_ascii)
             })
             .map(|(i, _)| i)
             .collect();
@@ -2127,6 +2129,8 @@ fn render_queue_tab(
     });
     ui.add_space(12.0);
 
+    let row_h = if compact { 48.0 } else { 58.0 };
+
     if *queue_page_recent {
         if recent_history.is_empty() {
             empty_state(ui, s.recent_empty_title, s.recent_empty_sub);
@@ -2136,8 +2140,11 @@ fn render_queue_tab(
         ScrollArea::vertical()
             .id_salt("motly_recent_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for (i, t) in recent_history.iter().enumerate() {
+            .show_rows(ui, row_h, recent_history.len(), |ui, row_range| {
+                for i in row_range {
+                    let Some(t) = recent_history.get(i) else {
+                        continue;
+                    };
                     let r = track_row(
                         ui,
                         ("rec_row", i, t.id),
@@ -2175,7 +2182,6 @@ fn render_queue_tab(
                         action.open_artist = Some(aid);
                     }
                 }
-                ui.add_space(20.0);
             });
         return;
     }
@@ -2188,8 +2194,11 @@ fn render_queue_tab(
     ScrollArea::vertical()
         .id_salt("motly_queue_scroll")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for (i, t) in queue.iter().enumerate() {
+        .show_rows(ui, row_h, queue.len(), |ui, row_range| {
+            for i in row_range {
+                let Some(t) = queue.get(i) else {
+                    continue;
+                };
                 let r = track_row(
                     ui,
                     ("q_row", i, t.id),
@@ -2230,6 +2239,24 @@ fn render_queue_tab(
                     action.open_artist = Some(aid);
                 }
             }
-            ui.add_space(20.0);
         });
+}
+
+fn matches_filter(field: &str, needle_lower: &str, needle_ascii: bool) -> bool {
+    if needle_ascii && field.is_ascii() {
+        contains_ascii_icase(field, needle_lower)
+    } else {
+        field.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn contains_ascii_icase(haystack: &str, needle_lower_ascii: &str) -> bool {
+    let n = needle_lower_ascii.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
 }

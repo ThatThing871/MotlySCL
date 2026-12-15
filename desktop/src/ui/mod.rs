@@ -39,9 +39,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::api::auth::is_unauthorized_auth_error;
-use crate::api::catalog::{
-    is_soundcloud_url, playlist_needs_full_fetch, ResolvedSoundCloudUrl,
-};
+use crate::api::catalog::{is_soundcloud_url, playlist_needs_full_fetch, ResolvedSoundCloudUrl};
 use crate::api::feed::{append_dedup_capped, MAX_FEED_ITEMS};
 use crate::api::importer::{
     extract_playlist_seeds, load_imported_playlists, match_seeds_on_soundcloud,
@@ -57,6 +55,7 @@ use crate::audio::{
     list_output_devices, AudioEngine, EqParams, HeadlessController, MediaAction, MediaController,
     PlayTrackRequest,
 };
+use crate::bookmarks::{format_tracklist_text, parse_timestamp_range_secs, BookmarkStore};
 use crate::cast::{CastConnectionState, CastDevice, CastManager};
 use crate::config::{
     extract_smart_token, normalize_oauth_token, AppConfig, ArtworkMode, BackdropStyle, TrackLayout,
@@ -65,7 +64,6 @@ use crate::config::{
 use crate::history::{
     load_recent_history, merge_remote_history, record_recent_track, save_recent_history,
 };
-use crate::bookmarks::{format_tracklist_text, parse_timestamp_range_secs, BookmarkStore};
 use crate::i18n::{
     added_to_queue_toast, audio_output_toast, bookmarks_imported_toast, cast_connect_failed_toast,
     cast_connected_toast, cleared_cache_toast, imported_playlist_toast, play_next_toast,
@@ -450,7 +448,11 @@ impl MotlyApp {
             TrackLayout::List => THUMB_SIZE_LIST_PX,
             TrackLayout::Grid | TrackLayout::Wave => THUMB_SIZE_GRID_PX,
         });
-        let waveform = WaveformCache::new(rt.clone(), window_hidden.clone());
+        let waveform = WaveformCache::new(
+            rt.clone(),
+            client.no_redirect_http_slot(),
+            window_hidden.clone(),
+        );
         let media =
             MediaController::start(hwnd_ptr, media_tx, window_hidden.clone(), wake_ui.clone());
         media.set_allow_cover_url(config.artwork_mode != ArtworkMode::Off);
@@ -964,6 +966,7 @@ impl MotlyApp {
         self.waveform.clear();
         self.backdrop.release_texture();
         icons::clear_icon_cache(ctx);
+        display_text::clear_wrapped_text_cache(ctx);
         ctx.clear_animations();
         reset_heavy_script_fonts(ctx, &mut self.loaded_script_fonts);
         if !self.profile_view_open {
@@ -1699,10 +1702,8 @@ impl NativeApp for MotlyApp {
                 .enable_playback_progress
                 .then(|| self.progress.clone()),
         );
-        let _frame_like_guard = FrameLikeOverlayGuard::enter(
-            self.user.as_ref().map(|u| u.id),
-            &self.like_toggle_gens,
-        );
+        let _frame_like_guard =
+            FrameLikeOverlayGuard::enter(self.user.as_ref().map(|u| u.id), &self.like_toggle_gens);
 
         if snap.has_track && self.last_media_playing != Some(snap.is_playing) {
             self.last_media_playing = Some(snap.is_playing);
@@ -1783,9 +1784,9 @@ impl NativeApp for MotlyApp {
                     self.queue_drawer_open = false;
                 } else if self.now_playing_open {
                     if self.now_playing_open && self.config.artwork_mode == ArtworkMode::Full {
-                    self.artwork.release_hero();
-                }
-                self.now_playing_open = false;
+                        self.artwork.release_hero();
+                    }
+                    self.now_playing_open = false;
                 }
             } else if ctx.input(|i| {
                 i.key_pressed(egui::Key::Questionmark)
@@ -3093,13 +3094,10 @@ impl NativeApp for MotlyApp {
                 if let Some((raw_time, raw_label)) = bm_act.add {
                     match parse_timestamp_range_secs(&raw_time) {
                         Some((start_s, end_s)) => {
-                            if self.bookmarks.add_or_update(
-                                track.id,
-                                start_s,
-                                end_s,
-                                &raw_label,
-                                dur_opt,
-                            ) {
+                            if self
+                                .bookmarks
+                                .add_or_update(track.id, start_s, end_s, &raw_label, dur_opt)
+                            {
                                 let _ = self.bookmarks.save(&self.cfg_path);
                                 self.bookmarks_ui.label_input.clear();
                                 let msg = tr(self.config.language).bookmarks_toast_saved;

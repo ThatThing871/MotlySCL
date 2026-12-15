@@ -41,6 +41,7 @@ struct LoadedWaveform {
     track_id: u64,
     gen: u64,
     bars: Option<Arc<[u8; WAVEFORM_BARS]>>,
+    cancelled: bool,
 }
 
 /// Strictly validates that `raw` is a genuine SoundCloud waveform CDN JSON URL
@@ -132,25 +133,15 @@ pub fn fallback_waveform_bars(track_id: u64) -> [u8; WAVEFORM_BARS] {
         let pos = i as f32 / (WAVEFORM_BARS - 1) as f32;
         // Intro/outro taper + gentle musical phrase envelope
         let edge = (pos * 7.0).min(1.0) * ((1.0 - pos) * 7.0).min(1.0);
-        let phrase = 0.55 + 0.35 * (pos * std::f32::consts::TAU * 2.5 + (track_id % 7) as f32).sin().abs();
+        let phrase = 0.55
+            + 0.35
+                * (pos * std::f32::consts::TAU * 2.5 + (track_id % 7) as f32)
+                    .sin()
+                    .abs();
         let h = (0.18 + (0.28 + 0.54 * rnd) * phrase) * (0.45 + 0.55 * edge);
         *slot = (h * 255.0).round().clamp(20.0, 240.0) as u8;
     }
     out
-}
-
-fn build_waveform_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .https_only(true)
-        .use_preconfigured_tls(crate::api::shared_rustls_client_config().clone())
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(0)
-        .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(6))
-        .read_timeout(Duration::from_secs(8))
-        .user_agent(crate::api::SC_USER_AGENT)
-        .build()
-        .expect("Failed to build waveform HTTP client")
 }
 
 pub struct WaveformCache {
@@ -159,7 +150,7 @@ pub struct WaveformCache {
     failed: HashMap<u64, Instant>,
     tx: Sender<LoadedWaveform>,
     rx: Receiver<LoadedWaveform>,
-    http: OnceLock<reqwest::Client>,
+    http: Arc<OnceLock<reqwest::Client>>,
     rt: tokio::runtime::Handle,
     sem: Arc<Semaphore>,
     window_hidden: Arc<AtomicBool>,
@@ -167,15 +158,21 @@ pub struct WaveformCache {
 }
 
 impl WaveformCache {
-    pub fn new(rt: tokio::runtime::Handle, window_hidden: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        rt: tokio::runtime::Handle,
+        http: Arc<OnceLock<reqwest::Client>>,
+        window_hidden: Arc<AtomicBool>,
+    ) -> Self {
         let (tx, rx) = crossbeam_channel::bounded(WAVEFORM_LRU_CAPACITY);
         Self {
-            entries: lru::LruCache::new(NonZeroUsize::new(WAVEFORM_LRU_CAPACITY).expect("non-zero")),
+            entries: lru::LruCache::new(
+                NonZeroUsize::new(WAVEFORM_LRU_CAPACITY).expect("non-zero"),
+            ),
             inflight: HashSet::with_capacity(MAX_INFLIGHT_DOWNLOADS),
             failed: HashMap::new(),
             tx,
             rx,
-            http: OnceLock::new(),
+            http,
             rt,
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             window_hidden,
@@ -192,6 +189,9 @@ impl WaveformCache {
                 continue;
             }
             self.inflight.remove(&msg.track_id);
+            if msg.cancelled {
+                continue;
+            }
             if let Some(bars) = msg.bars {
                 self.failed.remove(&msg.track_id);
                 self.entries.put(msg.track_id, bars);
@@ -238,7 +238,10 @@ impl WaveformCache {
         self.inflight.insert(track_id);
         let my_gen = self.fetch_gen.load(Ordering::Acquire);
         let url = raw_url.trim().to_string();
-        let http = self.http.get_or_init(build_waveform_http_client).clone();
+        let http = self
+            .http
+            .get_or_init(crate::api::build_no_redirect_http_client)
+            .clone();
         let tx = self.tx.clone();
         let sem = Arc::clone(&self.sem);
         let hidden = Arc::clone(&self.window_hidden);
@@ -252,6 +255,7 @@ impl WaveformCache {
                         track_id,
                         gen: my_gen,
                         bars: None,
+                        cancelled: true,
                     });
                 }
                 return;
@@ -264,6 +268,7 @@ impl WaveformCache {
                     track_id,
                     gen: my_gen,
                     bars: None,
+                    cancelled: true,
                 });
                 return;
             }
@@ -276,6 +281,7 @@ impl WaveformCache {
                 track_id,
                 gen: my_gen,
                 bars,
+                cancelled: false,
             });
             if !hidden.load(Ordering::Relaxed) {
                 ctx_clone.request_repaint();
@@ -290,7 +296,9 @@ impl WaveformCache {
         self.fetch_gen.fetch_add(1, Ordering::AcqRel);
         self.entries.clear();
         self.inflight.clear();
+        self.inflight.shrink_to_fit();
         self.failed.clear();
+        self.failed.shrink_to_fit();
         while self.rx.try_recv().is_ok() {}
     }
 }
@@ -389,7 +397,7 @@ mod tests {
     fn clear_bumps_generation_and_drops_stale_waveform_messages() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let hidden = Arc::new(AtomicBool::new(false));
-        let mut cache = WaveformCache::new(rt.handle().clone(), hidden);
+        let mut cache = WaveformCache::new(rt.handle().clone(), Arc::new(OnceLock::new()), hidden);
         assert!(
             cache.http.get().is_none(),
             "waveform HTTP client must stay unallocated until Wave mode fetches a track"
@@ -406,15 +414,30 @@ mod tests {
             track_id: 42,
             gen: old_gen,
             bars: Some(Arc::new([128u8; WAVEFORM_BARS])),
+            cancelled: false,
         });
         cache.poll(&ctx);
         assert!(cache.entries.get(&42).is_none());
+
+        // A cancelled message (e.g. window hidden before request started) clears inflight
+        // without putting the track on the 60s failure cooldown.
+        cache.inflight.insert(99);
+        let _ = cache.tx.send(LoadedWaveform {
+            track_id: 99,
+            gen: new_gen,
+            bars: None,
+            cancelled: true,
+        });
+        cache.poll(&ctx);
+        assert!(!cache.inflight.contains(&99));
+        assert!(!cache.failed.contains_key(&99));
 
         // A current-generation message populates the cache normally.
         let _ = cache.tx.send(LoadedWaveform {
             track_id: 42,
             gen: new_gen,
             bars: Some(Arc::new([200u8; WAVEFORM_BARS])),
+            cancelled: false,
         });
         cache.poll(&ctx);
         assert!(cache.entries.get(&42).is_some());

@@ -86,7 +86,7 @@ fn build_neutral_default_headers() -> HeaderMap {
     default_headers
 }
 
-fn build_no_redirect_http_client() -> Client {
+pub(crate) fn build_no_redirect_http_client() -> Client {
     Client::builder()
         .https_only(true)
         .use_preconfigured_tls(shared_rustls_client_config().clone())
@@ -178,6 +178,10 @@ impl SoundCloudClient {
 
     pub fn no_redirect_http_client(&self) -> Client {
         self.no_redirect_http_ref().clone()
+    }
+
+    pub(crate) fn no_redirect_http_slot(&self) -> Arc<OnceLock<Client>> {
+        Arc::clone(&self.no_redirect_http)
     }
 
     pub async fn set_oauth_token(&self, token: Option<String>) {
@@ -597,7 +601,13 @@ pub(crate) fn decode_json_body<T: DeserializeOwned>(
     serde_json::from_slice::<T>(bytes).map_err(|e| {
         let preview: String = String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
             .chars()
-            .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+            .map(|c| {
+                if matches!(c, '\r' | '\n' | '\t') {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .take(120)
             .collect();
         let trimmed = preview.trim();
@@ -626,10 +636,7 @@ pub(crate) fn is_safe_external_https_url(raw: &str) -> bool {
         return false;
     }
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("..")
-        || trimmed.chars().any(char::is_whitespace)
-    {
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.chars().any(char::is_whitespace) {
         return false;
     }
     url::Url::parse(trimmed).is_ok_and(|u| {
@@ -828,7 +835,9 @@ mod tests {
 
     #[test]
     fn web_discover_url_allowlist_scopes_host_and_paths_strictly() {
-        assert!(is_allowed_web_discover_url("https://api-v2.soundcloud.com/me"));
+        assert!(is_allowed_web_discover_url(
+            "https://api-v2.soundcloud.com/me"
+        ));
         assert!(is_allowed_web_discover_url(
             "https://api-v2.soundcloud.com/mixed-selections?limit=12&app_locale=vi"
         ));
@@ -902,7 +911,10 @@ mod tests {
         assert!(sc_req.headers().get(AUTHORIZATION).is_none());
 
         let cdn_req = client
-            .sc_api_request(Method::GET, "https://i1.sndcdn.com/artworks-123-t200x200.jpg")
+            .sc_api_request(
+                Method::GET,
+                "https://i1.sndcdn.com/artworks-123-t200x200.jpg",
+            )
             .build()
             .unwrap();
         assert!(cdn_req.headers().get(ORIGIN).is_none());

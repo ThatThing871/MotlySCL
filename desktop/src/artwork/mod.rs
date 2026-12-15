@@ -221,6 +221,7 @@ impl ArtworkCache {
     /// Lightweight 12-byte palettes are preserved so colors resume immediately on show.
     pub fn release_gpu_textures(&mut self) {
         self.fetch_gen.fetch_add(1, Ordering::AcqRel);
+        self.hero_gen.fetch_add(1, Ordering::AcqRel);
         self.textures.clear();
         self.release_hero();
         self.inflight.clear();
@@ -999,7 +1000,9 @@ mod tests {
         cache
             .failed
             .insert("https://example.com/bad.jpg".to_string(), Instant::now());
-        cache.inflight.insert("https://example.com/in.jpg".to_string());
+        cache
+            .inflight
+            .insert("https://example.com/in.jpg".to_string());
         cache.hero_inflight = Some("https://example.com/hero.jpg".to_string());
         let _ = cache.tx.send(LoadedArtwork {
             url: "https://example.com/queued.jpg".to_string(),
@@ -1031,23 +1034,22 @@ mod tests {
         cache.set_mode(ArtworkMode::Off);
         assert!(cache.rx.is_empty());
         assert!(cache.failed.is_empty());
-        assert_eq!(cache.mode_atomic.load(Ordering::Acquire), ArtworkMode::Off.as_u8());
+        assert_eq!(
+            cache.mode_atomic.load(Ordering::Acquire),
+            ArtworkMode::Off.as_u8()
+        );
     }
 
     #[test]
     fn artwork_fallback_candidates_cover_large_and_upgrade_http() {
-        let thumb = artwork_fallback_candidates(
-            "http://i1.sndcdn.com/artworks-123-t200x200.jpg",
-            false,
-        );
+        let thumb =
+            artwork_fallback_candidates("http://i1.sndcdn.com/artworks-123-t200x200.jpg", false);
         assert_eq!(thumb[0], "https://i1.sndcdn.com/artworks-123-t200x200.jpg");
         assert!(thumb.contains(&"https://i1.sndcdn.com/artworks-123-large.jpg".to_string()));
         assert!(thumb.contains(&"https://i1.sndcdn.com/artworks-123-t500x500.jpg".to_string()));
 
-        let hero = artwork_fallback_candidates(
-            "https://i1.sndcdn.com/artworks-123-t500x500.jpg",
-            true,
-        );
+        let hero =
+            artwork_fallback_candidates("https://i1.sndcdn.com/artworks-123-t500x500.jpg", true);
         assert_eq!(hero[0], "https://i1.sndcdn.com/artworks-123-t500x500.jpg");
         assert!(hero.contains(&"https://i1.sndcdn.com/artworks-123-large.jpg".to_string()));
     }
@@ -1128,12 +1130,24 @@ mod tests {
         );
 
         cache.evict_offscreen(Some(active_raw));
-        assert!(cache.textures.contains(&active_key), "active track cover must stay");
-        assert!(cache.textures.contains(&visible_key), "visible/buffer cover must stay");
-        assert!(!cache.textures.contains(&offscreen_key), "offscreen stale cover must evict");
+        assert!(
+            cache.textures.contains(&active_key),
+            "active track cover must stay"
+        );
+        assert!(
+            cache.textures.contains(&visible_key),
+            "visible/buffer cover must stay"
+        );
+        assert!(
+            !cache.textures.contains(&offscreen_key),
+            "offscreen stale cover must evict"
+        );
 
         cache.set_thumb_size_px(THUMB_SIZE_GRID_PX);
         assert_eq!(cache.thumb_size_px, THUMB_SIZE_GRID_PX);
-        assert!(cache.textures.is_empty(), "switching 96->128 clears old sized thumbs");
+        assert!(
+            cache.textures.is_empty(),
+            "switching 96->128 clears old sized thumbs"
+        );
     }
 }

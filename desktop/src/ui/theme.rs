@@ -270,6 +270,29 @@ fn insert_deduped_font(
         if !bytes.is_empty() {
             defs.font_data
                 .insert(key.to_string(), FontData::from_static(bytes).into());
+            // Pre-register standard Linux Noto Sans disk paths so `fb_intl` deduplicates
+            // against the embedded `"ui_regular"` buffer instead of mapping a duplicate copy.
+            #[cfg(target_os = "linux")]
+            {
+                let disk_name = match key {
+                    "ui_regular" => Some("NotoSans-Regular.ttf"),
+                    "ui_semibold" => Some("NotoSans-Medium.ttf"),
+                    "ui_bold" => Some("NotoSans-Bold.ttf"),
+                    _ => None,
+                };
+                if let Some(fname) = disk_name {
+                    for dir in [
+                        "/usr/share/fonts/noto",
+                        "/usr/share/fonts/truetype/noto",
+                        "/usr/share/fonts/opentype/noto",
+                    ] {
+                        let p = PathBuf::from(dir).join(fname);
+                        if let Ok(canon) = std::fs::canonicalize(&p) {
+                            seen_paths.insert(canon, key.to_string());
+                        }
+                    }
+                }
+            }
             return Some(key.to_string());
         }
     }
@@ -696,12 +719,27 @@ mod tests {
 
     #[test]
     fn detect_script_mask_skips_latin_and_detects_cjk_emoji_scripts() {
-        assert_eq!(detect_script_mask("ODESZA — The Last Goodbye (feat. Bettye LaVette)"), 0);
-        assert_eq!(detect_script_mask("Sơn Tùng M-TP - Chúng Ta Của Hiện Tại · 256×"), 0);
-        assert_eq!(detect_script_mask("YOASOBI - 夜に駆ける") & SCRIPT_JP, SCRIPT_JP);
-        assert_eq!(detect_script_mask("BTS (방탄소년단)") & SCRIPT_KR, SCRIPT_KR);
+        assert_eq!(
+            detect_script_mask("ODESZA — The Last Goodbye (feat. Bettye LaVette)"),
+            0
+        );
+        assert_eq!(
+            detect_script_mask("Sơn Tùng M-TP - Chúng Ta Của Hiện Tại · 256×"),
+            0
+        );
+        assert_eq!(
+            detect_script_mask("YOASOBI - 夜に駆ける") & SCRIPT_JP,
+            SCRIPT_JP
+        );
+        assert_eq!(
+            detect_script_mask("BTS (방탄소년단)") & SCRIPT_KR,
+            SCRIPT_KR
+        );
         assert_eq!(detect_script_mask("周杰倫 - 晴天") & SCRIPT_CN, SCRIPT_CN);
-        assert_eq!(detect_script_mask("Night Drive 🌙✨") & SCRIPT_SYM, SCRIPT_SYM);
+        assert_eq!(
+            detect_script_mask("Night Drive 🌙✨") & SCRIPT_SYM,
+            SCRIPT_SYM
+        );
     }
 
     #[test]
@@ -729,7 +767,10 @@ mod tests {
                     "Añadir · Álbum · Configuración",
                     "Настройки · Поиск · Плейлисты",
                 ] {
-                    assert!(fonts.has_glyphs(&regular(14.0), sample), "missing glyphs for {sample}");
+                    assert!(
+                        fonts.has_glyphs(&regular(14.0), sample),
+                        "missing glyphs for {sample}"
+                    );
                 }
             });
         });
