@@ -4,13 +4,31 @@ All notable changes to **MotlySCL** are summarized below. Detailed bilingual rel
 
 ## [Unreleased]
 
-- **Security & Supply-Chain Hardening:**
-  - Added GitHub Build Provenance Attestations (`actions/attest-build-provenance`) and automated VirusTotal scanning to the release pipeline (`.github/workflows/release.yml`), with preservation in `release-notes.yml`.
-  - Added automated security scanning workflows: RustSec dependency advisory audit + Gitleaks secret scanning (`.github/workflows/security.yml`), CodeQL static analysis for `actions` & `rust` (`.github/workflows/codeql.yml`), and weekly Dependabot updates (`.github/dependabot.yml`, minor/patch + security updates).
-  - Added manual 2-step SignPath Foundation test-signing dry-run workflow (`.github/workflows/signpath-test.yml`).
-  - Removed the Firefox `cookies.sqlite` browser profile scanner so MotlySCL never reads browser cookie databases.
-  - Cleaned unused Cargo dependencies (`rustls-pki-types`, `tokio/process`, `getrandom 0.2`), migrated Linux Secret Service to `keyring-core` + `zbus-secret-service-keyring-store` (eliminating duplicate `zbus 3` stack), unified `tray-icon 0.28` across all three OSes, and bumped `windows-sys 0.61`, `souvlaki 0.9.3`, and `rustls 0.23.48`.
-- **Community Standards:** Added `CODE_OF_CONDUCT.md`, `.github/CODEOWNERS`, `.github/ISSUE_TEMPLATE/config.yml`, and this `CHANGELOG.md`.
+## [v1.9.0-rc.1] — 2026-12-15 *(Pre-release)*
+
+Full bilingual notes & checksums: [`docs/releases/v1.9.0-rc.1.md`](docs/releases/v1.9.0-rc.1.md) · [GitHub Pre-release](https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.0-rc.1)
+
+- **Personalized Discover, Made For You & Dual-Auth Web Boost:**
+  - Multi-shelf SoundCloud Web Discover experience (`Mixed for You` / `Made For You` personalized mixes, curated shelves, Charts, and full stub playlist hydration).
+  - Direct `oauth_token` now supports both modern SoundCloud Web JWTs (`eyJ...`) and legacy tokens, with defensive null-safe JSON parsing.
+  - Optional **Dual-Auth Web Boost** lets 1-click Browser OAuth users (`motlysuana.org`) pair a secondary read-only SoundCloud Web token for personalized Discover mixes & cross-device play history while keeping Official OAuth for reliable Likes and playback.
+- **Wave Stream Layout, Borderless Grid & Artist Reposts:**
+  - Global **List / Grid / Wave** layout switcher with borderless square cover Grid cards, buffered viewport artwork eviction, and lazy-loaded real SoundCloud audio waveforms (`https://wave.sndcdn.com/*.json`, bounded 32-entry LRU ≈ ~3 KB RAM).
+  - Lazy-loaded, bounded (200-track cap) **Reposts** tab on Artist Profiles.
+- **Track Bookmarks, Right-Drag A-B Loop & Library Controls:**
+  - Local track timestamp bookmarks popover (`bookmarks.json`) with seekbar markers, plus right-click drag range selection on the seekbar with jitter guard and 1-click A-B loop toggle.
+  - Option to **remove any song from any list** (Search, Queue, Recently Played, Popular, Playlists), with session-persistent removal guards so remote history syncs do not re-add removed items.
+  - Accurate live Like counters (`favoritings_count` + `likes_count`), instant hover counts, and confirmed-only Likes/Profile synchronization via a zero-RAM read-time UI overlay.
+  - Play history synchronization across devices and SoundCloud Playback reporting.
+- **Performance, Memory & Audio Engine Overhaul:**
+  - Virtualized `ScrollArea::show_rows` rendering across Likes, Grid, Queue, and Recently Played; zero-allocation ASCII Likes filtering; unified neutral `reqwest::Client` and shared `rustls::ClientConfig` across API, media, artwork, and waveforms.
+  - Eliminated idle artwork, pitch DSP, and font thrashing; bounded HLS playlist (`4 MiB`), segment (`16 MiB`), and Range probe (`512 B`) reads; prevented duplicate Linux Noto Sans font loads; trimmed unused `vorbis`/`symphonia-ogg` decoders (Opus handled by `opus-decoder` + `ogg`); non-blocking writes for rebuildable caches while preserving durable `sync_all()` for user config, keystore, and bookmarks.
+- **Security, Licensing & Supply-Chain Hardening:**
+  - Removed the legacy Firefox `cookies.sqlite` browser scanner completely (zero browser profile or cookie DB access).
+  - Added full SPDX `GPL-3.0-only` headers across all Rust sources (companion `motly-auth-api` upgraded to `AGPL-3.0-only`).
+  - Added GitHub Build Provenance Attestations (`actions/attest-build-provenance`), automated VirusTotal scanning, CodeQL (`rust` + `actions`), Semgrep, RustSec, Gitleaks, SonarCloud Quality Gate, `https_only` transport enforcement, `O_NOFOLLOW` crash logging, Windows DLL `LOAD_LIBRARY_SEARCH_SYSTEM32`, and hardened Cast/Audio/Network bounds across two full-codebase audits.
+  - Cleaned unused Cargo dependencies (`rustls-pki-types`, `tokio/process`, `getrandom 0.2`), migrated Linux Secret Service to `keyring-core` + `zbus-secret-service-keyring-store`, unified `tray-icon 0.28`, and bumped `windows-sys 0.61`, `souvlaki 0.9.3`, and `rustls 0.23.48`.
+- **Community Standards:** Added `CODE_OF_CONDUCT.md`, `.github/CODEOWNERS`, `.github/ISSUE_TEMPLATE/config.yml`, and `CHANGELOG.md`.
 
 ## [v1.8.3] — 2026-12-10
 

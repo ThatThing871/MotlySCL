@@ -31,6 +31,12 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.9.0-rc.1" type="development" date="2026-12-15">
+      <url>https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.0-rc.1</url>
+      <description>
+        <p>Release Candidate for v1.9.0: multi-shelf SoundCloud Web Discover and Made For You mixes, optional Dual-Auth Web Boost pairing 1-click OAuth with a secondary read-only Web token, modern SoundCloud Web JWT token support, global List/Grid/Wave layouts with lazy-loaded SoundCloud waveforms, Artist Profile Reposts tab, local track timestamp bookmarks and right-drag A-B loop selection, remove-from-any-list context action, synced live Like counters with zero-RAM read-time UI overlay, play history sync, virtualized Likes/Grid/Queue/Recent scrolling, bounded media buffers, zero browser cookie scanning, and supply-chain hardening.</p>
+      </description>
+    </release>
     <release version="1.8.3" date="2026-12-10">
       <url>https://github.com/motly-suana/MotlySCL/releases/tag/v1.8.3</url>
       <description>

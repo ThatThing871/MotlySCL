@@ -170,12 +170,30 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
-/// Returns `true` when `candidate` is strictly newer than `current`.
+/// Parses a current app version string (`v?MAJOR.MINOR.PATCH` with an optional `-prerelease`
+/// suffix) returning `(major, minor, patch, is_prerelease)`.
+fn parse_current_semver(raw: &str) -> Option<(u64, u64, u64, bool)> {
+    let trimmed = raw.trim();
+    let (core, is_prerelease) = match trimmed.split_once('-') {
+        Some((base, pre)) if !pre.is_empty() => (base, true),
+        Some(_) => return None,
+        None => (trimmed, false),
+    };
+    let (maj, min, pat) = parse_semver(core)?;
+    Some((maj, min, pat, is_prerelease))
+}
+
+/// Returns `true` when `candidate` (a strict stable `v?MAJOR.MINOR.PATCH` release)
+/// is strictly newer than `current` (allowing pre-release builds like `1.9.0-rc.1`
+/// to upgrade cleanly to stable `v1.9.0` or newer).
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
-    matches!(
-        (parse_semver(current), parse_semver(candidate)),
-        (Some(cur), Some(cand)) if cand > cur
-    )
+    match (parse_current_semver(current), parse_semver(candidate)) {
+        (Some((cmaj, cmin, cpat, is_pre)), Some(cand)) => {
+            let cur = (cmaj, cmin, cpat);
+            cand > cur || (is_pre && cand == cur)
+        }
+        _ => false,
+    }
 }
 
 /// Extracts and validates a canonical `vX.Y.Z` release tag from a `Location` header
@@ -471,6 +489,10 @@ mod tests {
         assert!(!is_newer_version("1.7.6", "v1.7.6"));
         assert!(!is_newer_version("1.8.0", "v1.7.9"));
         assert!(!is_newer_version("1.7.6", "v1.8.0-rc.1"));
+        assert!(is_newer_version("1.9.0-rc.1", "v1.9.0"));
+        assert!(is_newer_version("1.9.0-rc.1", "v1.9.1"));
+        assert!(!is_newer_version("1.9.0-rc.1", "v1.8.3"));
+        assert!(!is_newer_version("1.9.0-rc.1", "v1.9.0-rc.2"));
     }
 
     #[test]

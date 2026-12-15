@@ -66,7 +66,7 @@ jobs:
             throw "Invalid release tag: '$tag'"
           }
           $appVersion = $tag.TrimStart('v', 'V')
-          if ($appVersion -notmatch '^\d+\.\d+\.\d+$') {
+          if ($appVersion -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
             $appVersion = (Select-String -Path desktop/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -431,6 +431,10 @@ jobs:
             exit 1
           fi
           NOTES_FILE="release-notes-repo/docs/releases/${RELEASE_TAG}.md"
+          PRERELEASE_ARGS=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            PRERELEASE_ARGS+=(--prerelease)
+          fi
           if gh release view "$RELEASE_TAG" -R "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" -R "$GH_REPO" \
               release-dist/motly-scl.exe \
@@ -445,7 +449,7 @@ jobs:
               release-dist/LICENSE \
               --clobber
             if [ -f "$NOTES_FILE" ]; then
-              gh release edit "$RELEASE_TAG" -R "$GH_REPO" --title "MotlySCL $RELEASE_TAG" --notes-file "$NOTES_FILE"
+              gh release edit "$RELEASE_TAG" -R "$GH_REPO" --title "MotlySCL $RELEASE_TAG" --notes-file "$NOTES_FILE" "${PRERELEASE_ARGS[@]}"
             fi
           else
             if [ -f "$NOTES_FILE" ]; then
@@ -461,7 +465,8 @@ jobs:
                 release-dist/THIRD_PARTY_NOTICES.md \
                 release-dist/LICENSE \
                 --title "MotlySCL $RELEASE_TAG" \
-                --notes-file "$NOTES_FILE"
+                --notes-file "$NOTES_FILE" \
+                "${PRERELEASE_ARGS[@]}"
             else
               gh release create "$RELEASE_TAG" -R "$GH_REPO" \
                 release-dist/motly-scl.exe \
@@ -475,7 +480,8 @@ jobs:
                 release-dist/THIRD_PARTY_NOTICES.md \
                 release-dist/LICENSE \
                 --title "MotlySCL $RELEASE_TAG" \
-                --generate-notes
+                --generate-notes \
+                "${PRERELEASE_ARGS[@]}"
             fi
           fi
 

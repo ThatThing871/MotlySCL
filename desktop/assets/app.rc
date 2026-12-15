@@ -1,8 +1,8 @@
 1 ICON "icon.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,8,3,0
-PRODUCTVERSION 1,8,3,0
+FILEVERSION 1,9,0,0
+PRODUCTVERSION 1,9,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -12,11 +12,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "MotlySCL"
       VALUE "FileDescription", "MotlySCL - Native Rust SoundCloud Desktop Client"
-      VALUE "FileVersion", "1.8.3.0"
+      VALUE "FileVersion", "1.9.0.0"
       VALUE "InternalName", "motly-scl"
       VALUE "OriginalFilename", "motly-scl.exe"
       VALUE "ProductName", "MotlySCL"
-      VALUE "ProductVersion", "1.8.3"
+      VALUE "ProductVersion", "1.9.0-rc.1"
     END
   END
   BLOCK "VarFileInfo"
