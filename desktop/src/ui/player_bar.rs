@@ -31,8 +31,8 @@ use crate::ui::theme::{
     TEXT_SECONDARY,
 };
 use crate::ui::widgets::{
-    paint_artwork_active, paint_liquid_glass_panel, paint_spinner, quality_pill, soft_shadow,
-    text_elided,
+    attach_like_hover, effective_track_like, paint_artwork_active, paint_liquid_glass_panel,
+    paint_spinner, quality_pill, soft_shadow, text_elided,
 };
 
 pub const PLAYER_BAR_HEIGHT: f32 = 90.0;
@@ -826,16 +826,15 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                             .max(text_right + 16.0)
                             .min(left_limit - 16.0);
                         if heart_x - 16.0 >= text_right + 2.0 {
+                            let (liked, likes_count) = effective_track_like(track);
                             let heart_c = pos2(heart_x, cy);
                             let heart_r = Rect::from_center_size(heart_c, Vec2::splat(32.0));
-                            let hresp = ui
-                                .interact(heart_r, Id::new("motly_bar_like"), Sense::click())
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(if track.liked {
-                                    s.unlike_tip
-                                } else {
-                                    s.like_tip
-                                });
+                            let hresp = attach_like_hover(
+                                ui.interact(heart_r, Id::new("motly_bar_like"), Sense::click())
+                                    .on_hover_cursor(CursorIcon::PointingHand),
+                                likes_count,
+                                if liked { s.unlike_tip } else { s.like_tip },
+                            );
                             let hh = ease_out_cubic(anim_bool(
                                 ctx,
                                 Id::new("motly_bar_like_h"),
@@ -851,14 +850,14 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                             if hh > 0.01 {
                                 ui.painter().circle_filled(heart_c, 15.0, glass(0.11 * hh));
                             }
-                            let hcol = if track.liked {
+                            let hcol = if liked {
                                 props.accent
                             } else {
                                 lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hh)
                             };
-                            paint_heart(ctx, ui.painter(), heart_c, 15.5 * pop, track.liked, hcol);
+                            paint_heart(ctx, ui.painter(), heart_c, 15.5 * pop, liked, hcol);
                             if hresp.clicked() {
-                                action.toggle_like = Some((track.id, !track.liked));
+                                action.toggle_like = Some((track.id, !liked));
                             }
                         }
                     }

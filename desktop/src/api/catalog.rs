@@ -77,6 +77,7 @@ pub(crate) struct RawTrackDto {
     pub waveform_url: Option<String>,
     pub playback_count: Option<u64>,
     pub likes_count: Option<u64>,
+    pub favoritings_count: Option<u64>,
     pub reposts_count: Option<u64>,
     pub comment_count: Option<u64>,
     pub policy: Option<String>,
@@ -323,7 +324,7 @@ pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track
         genre,
         waveform_url,
         playback_count: raw.playback_count.unwrap_or(0),
-        likes_count: raw.likes_count.unwrap_or(0),
+        likes_count: raw.likes_count.or(raw.favoritings_count).unwrap_or(0),
         reposts_count: raw.reposts_count.unwrap_or(0),
         comment_count: raw.comment_count.unwrap_or(0),
         is_go_plus,
@@ -1113,5 +1114,22 @@ mod tests {
         assert_eq!(stub.playback_count, 12_345);
         assert_eq!(stub.likes_count, 456);
         assert!(!SoundCloudClient::needs_hydration(&stub));
+    }
+
+    #[test]
+    fn map_raw_track_reads_favoritings_count_and_prefers_likes_count() {
+        let official_raw: RawTrackDto = serde_json::from_str(
+            r#"{"id": 101, "title": "Official Track", "duration": 120000, "favoritings_count": 321}"#,
+        )
+        .unwrap();
+        let official_track = map_raw_track(official_raw, false).unwrap();
+        assert_eq!(official_track.likes_count, 321);
+
+        let hybrid_raw: RawTrackDto = serde_json::from_str(
+            r#"{"id": 102, "title": "Hybrid Track", "duration": 120000, "likes_count": 456, "favoritings_count": 321}"#,
+        )
+        .unwrap();
+        let hybrid_track = map_raw_track(hybrid_raw, false).unwrap();
+        assert_eq!(hybrid_track.likes_count, 456);
     }
 }

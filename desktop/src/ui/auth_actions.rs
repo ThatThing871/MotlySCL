@@ -255,6 +255,7 @@ impl MotlyApp {
         self.likes_busy = false;
         self.like_toggle_gens.clear();
         self.like_toggle_gens.shrink_to_fit();
+        self.likes_native_paging_shifted = false;
         self.play_history_busy = false;
         self.waveform.clear();
         self.clear_feed_state();

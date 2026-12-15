@@ -322,11 +322,18 @@ pub enum AppEvent {
     },
     ProfileLoaded {
         gen: u64,
+        confirmed_like_rev: u64,
         profile: Box<UserProfile>,
         popular: Vec<Track>,
         tracks: Vec<Track>,
         tracks_next: Option<String>,
         playlists: Vec<Playlist>,
+    },
+    OwnProfileLikesCountSynced {
+        auth_gen: u64,
+        confirmed_like_rev: u64,
+        user_id: u64,
+        likes_count: u64,
     },
     ProfileFailed {
         gen: u64,
@@ -344,6 +351,7 @@ pub enum AppEvent {
     ProfileTrackListPage {
         kind: ProfileTrackListKind,
         gen: u64,
+        confirmed_like_rev: u64,
         user_id: u64,
         tracks: Vec<Track>,
         next_href: Option<String>,
@@ -356,6 +364,7 @@ pub enum AppEvent {
     },
     LikesLoaded {
         auth_gen: u64,
+        confirmed_like_rev: u64,
         tracks: Vec<Track>,
         next_href: Option<String>,
         append: bool,
@@ -388,7 +397,6 @@ pub enum AppEvent {
     LikeToggleFailed {
         track_id: u64,
         req_gen: u64,
-        revert_to: bool,
         error: String,
     },
     TrackBuffering {

@@ -11,7 +11,7 @@ use egui::{
 
 use crate::artwork::ArtworkCache;
 use crate::audio::PlaybackSnapshot;
-use crate::i18n::Language;
+use crate::i18n::{tr, Language};
 use crate::models::Track;
 use crate::ui::icons::{
     paint_heart, paint_lucide, paint_pause, paint_play, LUCIDE_CHEVRON_DOWN, LUCIDE_CHEVRON_UP,
@@ -21,7 +21,10 @@ use crate::ui::theme::{
     anim_bool, format_duration_secs, glass, lerp_color, regular, semibold, TEXT_MUTED,
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use crate::ui::widgets::{paint_artwork_active, paint_liquid_glass_panel, text_elided};
+use crate::ui::widgets::{
+    attach_like_hover, effective_track_like, paint_artwork_active, paint_liquid_glass_panel,
+    text_elided,
+};
 
 /// Visual density mode for the floating Miniplayer window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -380,28 +383,33 @@ fn render_card(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAct
 
         // Like heart
         if let Some(track) = props.current_track {
+            let (liked, likes_count) = effective_track_like(track);
             let heart_c = pos2(inner.right() - 16.0, ctrl_y);
-            let hresp = ui
-                .interact(
+            let s = tr(props.lang);
+            let hresp = attach_like_hover(
+                ui.interact(
                     Rect::from_center_size(heart_c, Vec2::splat(26.0)),
                     Id::new("mini_like"),
                     Sense::click(),
                 )
-                .on_hover_cursor(CursorIcon::PointingHand);
+                .on_hover_cursor(CursorIcon::PointingHand),
+                likes_count,
+                if liked { s.unlike_tip } else { s.like_tip },
+            );
             paint_heart(
                 ctx,
                 ui.painter(),
                 heart_c,
                 14.5,
-                track.liked,
-                if track.liked {
+                liked,
+                if liked {
                     props.accent
                 } else {
                     TEXT_SECONDARY
                 },
             );
             if hresp.clicked() {
-                action.toggle_like = Some((track.id, !track.liked));
+                action.toggle_like = Some((track.id, !liked));
             }
         }
 

@@ -24,8 +24,8 @@ use crate::ui::theme::{
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
-    chip_toggle, paint_artwork_hero, paint_liquid_glass_card, paint_spinner, quality_pill,
-    soft_shadow, track_row,
+    attach_like_hover, chip_toggle, effective_track_like, paint_artwork_hero,
+    paint_liquid_glass_card, paint_spinner, quality_pill, soft_shadow, track_row,
 };
 
 pub struct NowPlayingProps<'a> {
@@ -332,14 +332,17 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                         }
 
                         // Like action button
+                        let (liked, likes_count) = effective_track_like(track);
                         let (lr, lresp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-                        let lresp = lresp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(if track.liked {
+                        let lresp = attach_like_hover(
+                            lresp.on_hover_cursor(CursorIcon::PointingHand),
+                            likes_count,
+                            if liked {
                                 s.unlike_track_tip
                             } else {
                                 s.like_track_tip
-                            });
+                            },
+                        );
                         let lh = anim_bool(ui.ctx(), lresp.id.with("h"), lresp.hovered(), 0.14);
                         ui.painter()
                             .circle_filled(lr.center(), 17.0, glass(0.08 + 0.08 * lh));
@@ -348,15 +351,15 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                             ui.painter(),
                             lr.center(),
                             16.0,
-                            track.liked,
-                            if track.liked {
+                            liked,
+                            if liked {
                                 props.accent
                             } else {
                                 lerp_color(TEXT_SECONDARY, Color32::WHITE, lh)
                             },
                         );
                         if lresp.clicked() {
-                            action.toggle_like = Some((track.id, !track.liked));
+                            action.toggle_like = Some((track.id, !liked));
                         }
 
                         // Copy link button
@@ -650,7 +653,8 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                             action.play_next_track = Some(item.clone());
                         }
                         if r.toggle_like {
-                            action.toggle_like = Some((item.id, !item.liked));
+                            let (liked, _) = effective_track_like(item);
+                            action.toggle_like = Some((item.id, !liked));
                         }
                         if r.move_up {
                             action.move_queue_item = Some((i, -1));

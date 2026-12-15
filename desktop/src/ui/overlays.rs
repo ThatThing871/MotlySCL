@@ -32,8 +32,8 @@ use crate::ui::theme::{
 };
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
 use crate::ui::widgets::{
-    card_divider, chip_toggle, empty_state, paint_liquid_glass_panel, paint_spinner, pill_button,
-    soft_shadow, text_elided, track_row,
+    card_divider, chip_toggle, effective_track_like, empty_state, paint_liquid_glass_panel,
+    paint_spinner, pill_button, soft_shadow, text_elided, track_row,
 };
 
 #[derive(Default)]
@@ -645,7 +645,8 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                                     act.remove_recent_index = Some(i);
                                 }
                                 if r.toggle_like {
-                                    act.toggle_like = Some((t.id, !t.liked));
+                                    let (liked, _) = effective_track_like(t);
+                                    act.toggle_like = Some((t.id, !liked));
                                 }
                                 if r.copy_link {
                                     act.copy_link = t.permalink_url.clone();
@@ -694,7 +695,8 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                                 act.remove_queue_index = Some(i);
                             }
                             if r.toggle_like {
-                                act.toggle_like = Some((t.id, !t.liked));
+                                let (liked, _) = effective_track_like(t);
+                                act.toggle_like = Some((t.id, !liked));
                             }
                             if r.copy_link {
                                 act.copy_link = t.permalink_url.clone();

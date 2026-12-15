@@ -5,7 +5,8 @@
 //! rounded specular glass panels with corner artwork refraction, frosted cards,
 //! spring-responsive buttons/toggles, pills, equalizer bars, and rounded track rows.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use egui::{
@@ -36,6 +37,89 @@ use crate::waveform::WaveformCache;
 thread_local! {
     static FRAME_PROGRESS_STORE: RefCell<Option<Arc<Mutex<PlaybackProgressStore>>>> =
         const { RefCell::new(None) };
+    static FRAME_PENDING_LIKES: RefCell<Vec<(u64, bool)>> = const { RefCell::new(Vec::new()) };
+    static FRAME_OWN_PROFILE_LIKE_DELTA: Cell<(Option<u64>, i64)> =
+        const { Cell::new((None, 0)) };
+}
+
+/// Scoped RAII frame binding exposing in-flight Like/Unlike display targets without
+/// mutating confirmed `Track` / library state or allocating when idle (`0 B` heap at rest).
+pub struct FrameLikeOverlayGuard {
+    active: bool,
+}
+
+impl FrameLikeOverlayGuard {
+    pub(super) fn enter(
+        own_user_id: Option<u64>,
+        pending: &HashMap<u64, super::PendingLikeToggle>,
+    ) -> Self {
+        if pending.is_empty() {
+            return Self { active: false };
+        }
+        let mut own_delta: i64 = 0;
+        FRAME_PENDING_LIKES.with(|slot| {
+            let mut list = slot.borrow_mut();
+            list.clear();
+            list.reserve(pending.len());
+            for (&tid, p) in pending {
+                list.push((tid, p.target_liked));
+                own_delta += i64::from(p.target_liked) - i64::from(p.confirmed_liked);
+            }
+        });
+        FRAME_OWN_PROFILE_LIKE_DELTA.with(|cell| {
+            cell.set((own_user_id, own_delta));
+        });
+        Self { active: true }
+    }
+}
+
+impl Drop for FrameLikeOverlayGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        FRAME_PENDING_LIKES.with(|slot| {
+            let mut list = slot.borrow_mut();
+            list.clear();
+            list.shrink_to_fit();
+        });
+        FRAME_OWN_PROFILE_LIKE_DELTA.with(|cell| {
+            cell.set((None, 0));
+        });
+    }
+}
+
+pub fn resolve_track_like_display(
+    confirmed_liked: bool,
+    confirmed_count: u64,
+    desired: Option<bool>,
+) -> (bool, u64) {
+    match desired {
+        Some(true) if !confirmed_liked => (true, confirmed_count.saturating_add(1)),
+        Some(false) if confirmed_liked => (false, confirmed_count.saturating_sub(1)),
+        _ => (confirmed_liked, confirmed_count),
+    }
+}
+
+pub fn effective_track_like(track: &Track) -> (bool, u64) {
+    let desired = FRAME_PENDING_LIKES.with(|slot| {
+        let list = slot.borrow();
+        list.iter()
+            .find(|&&(id, _)| id == track.id)
+            .map(|&(_, liked)| liked)
+    });
+    resolve_track_like_display(track.liked, track.likes_count, desired)
+}
+
+pub fn effective_profile_likes_delta(profile_user_id: u64) -> i64 {
+    FRAME_OWN_PROFILE_LIKE_DELTA.with(|cell| {
+        let (own_id, delta) = cell.get();
+        if own_id == Some(profile_user_id) {
+            delta
+        } else {
+            0
+        }
+    })
 }
 
 /// Scoped RAII frame binding so `track_row` paints the subtle 2px YouTube progress bar
@@ -831,7 +915,8 @@ impl TrackListActions {
             self.play_track_in_list = Some(make_queue());
         }
         if r.toggle_like {
-            self.toggle_like = Some((track.id, !track.liked));
+            let (liked, _) = effective_track_like(track);
+            self.toggle_like = Some((track.id, !liked));
         }
         if r.enqueue {
             self.enqueue_track = Some(track.clone());
@@ -926,7 +1011,8 @@ pub(crate) fn render_track_context_menu_items(
         }
     }
     ui.separator();
-    let like_lbl = if track.liked {
+    let (liked, _) = effective_track_like(track);
+    let like_lbl = if liked {
         s.unlike_track_tip
     } else {
         s.like_track_tip
@@ -1120,16 +1206,15 @@ pub fn track_row_with_repost(
         TEXT_MUTED,
     );
 
+    let (liked, likes_count) = effective_track_like(track);
     let like_center = pos2(dur_right - 72.0, rect.center().y);
     let like_rect = Rect::from_center_size(like_center, vec2(30.0, 30.0));
-    let like_resp = ui
-        .interact(like_rect, id.with("like"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(if track.liked {
-            s.unlike_tip
-        } else {
-            s.like_tip
-        });
+    let like_resp = attach_like_hover(
+        ui.interact(like_rect, id.with("like"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand),
+        likes_count,
+        if liked { s.unlike_tip } else { s.like_tip },
+    );
     let lh = ease_out_cubic(anim_bool(
         ui.ctx(),
         id.with("lh"),
@@ -1140,8 +1225,8 @@ pub fn track_row_with_repost(
         ui.painter()
             .circle_filled(like_center, 14.0, glass(0.11 * lh));
     }
-    if track.liked || pointer_in_row || like_resp.hovered() {
-        let heart_col = if track.liked {
+    if liked || pointer_in_row || like_resp.hovered() {
+        let heart_col = if liked {
             accent
         } else {
             lerp_color(TEXT_MUTED, TEXT_PRIMARY, lh.max(h * 0.7))
@@ -1157,7 +1242,7 @@ pub fn track_row_with_repost(
             like_center,
             15.0,
             heart_sz,
-            track.liked,
+            liked,
             heart_col,
         );
     }
@@ -1589,25 +1674,24 @@ pub fn track_grid_card(
     paint_cover_repost_badge(ui.painter(), art_r, repost_badge);
 
     // Floating heart button in top-right corner of cover (visible on hover or when liked)
+    let (liked, likes_count) = effective_track_like(track);
     let heart_c = pos2(art_r.right() - 16.0, art_r.top() + 16.0);
     let heart_r = Rect::from_center_size(heart_c, Vec2::splat(26.0));
-    let heart_resp = ui
-        .interact(heart_r, id.with("glike"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(if track.liked {
-            s.unlike_tip
-        } else {
-            s.like_tip
-        });
-    if track.liked || h > 0.05 || heart_resp.hovered() {
-        let a = if track.liked { 0.72 } else { 0.58 * h.max(if heart_resp.hovered() { 1.0 } else { 0.0 }) };
+    let heart_resp = attach_like_hover(
+        ui.interact(heart_r, id.with("glike"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand),
+        likes_count,
+        if liked { s.unlike_tip } else { s.like_tip },
+    );
+    if liked || h > 0.05 || heart_resp.hovered() {
+        let a = if liked { 0.72 } else { 0.58 * h.max(if heart_resp.hovered() { 1.0 } else { 0.0 }) };
         ui.painter().circle_filled(heart_c, 12.0, shade(a));
-        let hcol = if track.liked {
+        let hcol = if liked {
             accent
         } else {
             Color32::WHITE
         };
-        paint_heart(ui.ctx(), ui.painter(), heart_c, 13.0, track.liked, hcol);
+        paint_heart(ui.ctx(), ui.painter(), heart_c, 13.0, liked, hcol);
     }
     if heart_resp.clicked() {
         act.toggle_like = true;
@@ -2237,7 +2321,8 @@ pub fn render_playlist_detail(
                         act.play_track_at = Some((i, pl.tracks.clone()));
                     }
                     if r.toggle_like {
-                        act.toggle_like = Some((t.id, !t.liked));
+                        let (liked, _) = effective_track_like(t);
+                        act.toggle_like = Some((t.id, !liked));
                     }
                     if r.enqueue {
                         act.enqueue_track = Some(t.clone());
@@ -2269,6 +2354,33 @@ pub fn render_playlist_detail(
     act
 }
 
+pub fn format_grouped_count(n: u64) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, b) in digits.bytes().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// Attaches a zero-idle-cost hover tooltip showing the localized Like/Unlike label
+/// and (when > 0) the exact thousand-grouped like count. Only formats while hovered.
+pub fn attach_like_hover(resp: Response, likes_count: u64, tip: &'static str) -> Response {
+    if likes_count == 0 {
+        return resp.on_hover_text(tip);
+    }
+    resp.on_hover_ui(move |ui| {
+        ui.label(format!("{tip} · {}", format_grouped_count(likes_count)));
+    })
+}
+
 pub fn empty_state(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.add_space(56.0);
     ui.vertical_centered(|ui| {
@@ -2284,4 +2396,70 @@ pub fn empty_state(ui: &mut Ui, title: &str, subtitle: &str) {
                 .color(TEXT_SECONDARY),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_grouped_count_inserts_thousand_separators() {
+        assert_eq!(format_grouped_count(0), "0");
+        assert_eq!(format_grouped_count(7), "7");
+        assert_eq!(format_grouped_count(999), "999");
+        assert_eq!(format_grouped_count(1_000), "1,000");
+        assert_eq!(format_grouped_count(1_241), "1,241");
+        assert_eq!(format_grouped_count(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn resolve_track_like_display_handles_zero_clamped_unlike_and_queued_relike() {
+        // Track starts confirmed liked at count 0.
+        assert_eq!(resolve_track_like_display(true, 0, Some(false)), (false, 0));
+        // If unlike fails, pending entry is dropped -> confirmed (true, 0) stays 0 (not 1).
+        assert_eq!(resolve_track_like_display(true, 0, None), (true, 0));
+        // If user clicks relike while unlike is still in flight -> displays (true, 0).
+        assert_eq!(resolve_track_like_display(true, 0, Some(true)), (true, 0));
+        // Once unlike confirms on server (confirmed becomes (false, 0)) while relike is queued -> (true, 1).
+        assert_eq!(resolve_track_like_display(false, 0, Some(true)), (true, 1));
+    }
+
+    #[test]
+    fn frame_like_overlay_guard_projects_pending_state_and_frees_heap_on_drop() {
+        let track = Track {
+            id: 42,
+            likes_count: 100,
+            liked: false,
+            ..Track::default()
+        };
+        let empty: HashMap<u64, super::super::PendingLikeToggle> = HashMap::new();
+        {
+            let _g = FrameLikeOverlayGuard::enter(Some(7), &empty);
+            assert_eq!(effective_track_like(&track), (false, 100));
+            assert_eq!(effective_profile_likes_delta(7), 0);
+            FRAME_PENDING_LIKES.with(|s| assert_eq!(s.borrow().capacity(), 0));
+        }
+
+        let mut pending = HashMap::new();
+        pending.insert(
+            42,
+            super::super::PendingLikeToggle {
+                req_gen: 1,
+                in_flight_target: true,
+                target_liked: true,
+                confirmed_liked: false,
+                track_snapshot: None,
+            },
+        );
+        {
+            let _g = FrameLikeOverlayGuard::enter(Some(7), &pending);
+            assert_eq!(effective_track_like(&track), (true, 101));
+            assert_eq!(effective_profile_likes_delta(7), 1);
+            assert_eq!(effective_profile_likes_delta(99), 0);
+        }
+        // Dropping the guard releases all thread-local heap capacity (`0 B` at rest).
+        assert_eq!(effective_track_like(&track), (false, 100));
+        assert_eq!(effective_profile_likes_delta(7), 0);
+        FRAME_PENDING_LIKES.with(|s| assert_eq!(s.borrow().capacity(), 0));
+    }
 }

@@ -475,23 +475,12 @@ impl MotlyApp {
         }
     }
 
-    pub(super) fn toggle_like(&mut self, ctx: &egui::Context, track_id: u64, now_liked: bool) {
-        let Some(uid) = self.user.as_ref().map(|u| u.id) else {
-            self.enter_settings(SettingsTab::Account);
-            let msg = tr(self.config.language).toast_signin_to_like;
-            self.show_toast(ctx, ToastKind::Info, msg);
-            return;
-        };
-        self.apply_like_state(track_id, now_liked);
-        self.next_like_toggle_gen = self.next_like_toggle_gen.wrapping_add(1);
-        let req_gen = self.next_like_toggle_gen;
-        self.like_toggle_gens.insert(track_id, req_gen);
-
+    fn spawn_like_toggle_request(&self, uid: u64, track_id: u64, req_gen: u64, liked: bool) {
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
         self.rt.spawn(async move {
-            match client.set_track_liked(uid, track_id, now_liked).await {
+            match client.set_track_liked(uid, track_id, liked).await {
                 Ok(()) => {
                     let _ = tx.send(AppEvent::LikeToggleSucceeded { track_id, req_gen });
                 }
@@ -499,13 +488,91 @@ impl MotlyApp {
                     let _ = tx.send(AppEvent::LikeToggleFailed {
                         track_id,
                         req_gen,
-                        revert_to: !now_liked,
                         error: e,
                     });
                 }
             }
             wake();
         });
+    }
+
+    fn find_confirmed_track(&self, track_id: u64) -> Option<&Track> {
+        for list in [
+            &self.likes_tracks,
+            &self.discover_tracks,
+            &self.search_results,
+            &self.queue,
+            &self.recent_history,
+            &self.profile_popular,
+            &self.profile_tracks,
+            &self.profile_reposts,
+            &self.profile_likes,
+        ] {
+            if let Some(t) = list.iter().find(|t| t.id == track_id) {
+                return Some(t);
+            }
+        }
+        if let Some(item) = self.feed_items.iter().find(|it| it.track.id == track_id) {
+            return Some(&item.track);
+        }
+        self.playlists
+            .iter()
+            .chain(self.imported_playlists.iter())
+            .chain(self.discover_playlists.iter())
+            .chain(self.selected_discover_playlist.iter())
+            .chain(self.profile_playlists.iter())
+            .chain(self.profile_selected_playlist.iter())
+            .flat_map(|pl| pl.tracks.iter())
+            .find(|t| t.id == track_id)
+    }
+
+    pub(super) fn effective_likes_len(&self) -> usize {
+        if self.like_toggle_gens.is_empty() {
+            return self.likes_tracks.len();
+        }
+        let mut len = self.likes_tracks.len();
+        for (&tid, p) in &self.like_toggle_gens {
+            let in_likes = self.likes_tracks.iter().any(|t| t.id == tid);
+            if p.target_liked && !in_likes {
+                len = len.saturating_add(1);
+            } else if !p.target_liked && in_likes {
+                len = len.saturating_sub(1);
+            }
+        }
+        len
+    }
+
+    pub(super) fn toggle_like(&mut self, ctx: &egui::Context, track_id: u64, now_liked: bool) {
+        let Some(uid) = self.user.as_ref().map(|u| u.id) else {
+            self.enter_settings(SettingsTab::Account);
+            let msg = tr(self.config.language).toast_signin_to_like;
+            self.show_toast(ctx, ToastKind::Info, msg);
+            return;
+        };
+        let track_snapshot = self.find_confirmed_track(track_id).cloned();
+        if let Some(prev) = self.like_toggle_gens.get_mut(&track_id) {
+            // Coalesce rapid clicks per track: update the read-time display target immediately,
+            // keep the single in-flight HTTP write running, and send a follow-up only after it settles.
+            prev.target_liked = now_liked;
+            if prev.track_snapshot.is_none() {
+                prev.track_snapshot = track_snapshot;
+            }
+            return;
+        }
+
+        self.next_like_toggle_gen = self.next_like_toggle_gen.wrapping_add(1);
+        let req_gen = self.next_like_toggle_gen;
+        self.like_toggle_gens.insert(
+            track_id,
+            PendingLikeToggle {
+                req_gen,
+                in_flight_target: now_liked,
+                target_liked: now_liked,
+                confirmed_liked: !now_liked,
+                track_snapshot,
+            },
+        );
+        self.spawn_like_toggle_request(uid, track_id, req_gen, now_liked);
     }
 
     pub(super) fn remember_removed_history_id(&mut self, track_id: u64) {
@@ -634,28 +701,31 @@ impl MotlyApp {
         }
     }
 
-    pub(super) fn apply_like_state(&mut self, track_id: u64, liked: bool) {
+    fn for_each_secondary_track_mut(
+        &mut self,
+        include_profile_likes: bool,
+        mut f: impl FnMut(&mut Track),
+    ) {
         for list in [
             &mut self.discover_tracks,
             &mut self.search_results,
-            &mut self.likes_tracks,
             &mut self.queue,
             &mut self.recent_history,
             &mut self.profile_popular,
             &mut self.profile_tracks,
             &mut self.profile_reposts,
-            &mut self.profile_likes,
         ] {
             for t in list.iter_mut() {
-                if t.id == track_id {
-                    t.liked = liked;
-                }
+                f(t);
+            }
+        }
+        if include_profile_likes {
+            for t in &mut self.profile_likes {
+                f(t);
             }
         }
         for item in &mut self.feed_items {
-            if item.track.id == track_id {
-                item.track.liked = liked;
-            }
+            f(&mut item.track);
         }
         for pl in self
             .playlists
@@ -667,14 +737,282 @@ impl MotlyApp {
             .chain(self.profile_selected_playlist.iter_mut())
         {
             for t in &mut pl.tracks {
-                if t.id == track_id {
-                    t.liked = liked;
-                }
+                f(t);
             }
         }
+    }
+
+    fn commit_confirmed_like(
+        &mut self,
+        track_id: u64,
+        liked: bool,
+        was_confirmed_liked: bool,
+        fallback_snapshot: Option<Track>,
+    ) {
+        let is_own_profile = self
+            .user
+            .as_ref()
+            .zip(self.active_profile.as_ref())
+            .is_some_and(|(u, p)| u.id == p.id);
+        let sync_own_profile_likes = is_own_profile && self.profile_likes_loaded;
+
+        let mut any_changed = false;
+        let mut candidate: Option<Track> = None;
+        self.for_each_secondary_track_mut(!sync_own_profile_likes, |t| {
+            if t.id == track_id {
+                if apply_track_like_change(t, liked) {
+                    any_changed = true;
+                }
+                if liked && candidate.is_none() {
+                    candidate = Some(t.clone());
+                }
+            }
+        });
+        if liked && candidate.is_none() {
+            candidate = fallback_snapshot;
+        }
+        let history_touched = self.recent_history.iter().any(|t| t.id == track_id);
+
+        let profile_candidate = if sync_own_profile_likes {
+            candidate.clone()
+        } else {
+            None
+        };
+        let likes_changed =
+            commit_confirmed_likes_vec(&mut self.likes_tracks, track_id, liked, candidate, None);
+        if likes_changed {
+            shrink_excess_capacity(&mut self.likes_tracks);
+            if self
+                .likes_next_href
+                .as_deref()
+                .is_some_and(|h| h.starts_with("scnative_page:"))
+            {
+                self.likes_native_paging_shifted = true;
+            }
+        }
+
+        let profile_likes_changed = if sync_own_profile_likes {
+            let changed = commit_confirmed_likes_vec(
+                &mut self.profile_likes,
+                track_id,
+                liked,
+                profile_candidate,
+                Some(MAX_PROFILE_LIST_TRACKS),
+            );
+            if changed {
+                shrink_excess_capacity(&mut self.profile_likes);
+                if self.profile_likes.len() >= MAX_PROFILE_LIST_TRACKS {
+                    self.profile_likes_next = None;
+                }
+            }
+            changed
+        } else {
+            false
+        };
+
+        if let Some(prof) = self.active_profile.as_mut().filter(|_| {
+            is_own_profile
+                && (any_changed
+                    || likes_changed
+                    || profile_likes_changed
+                    || was_confirmed_liked != liked)
+        }) {
+            if liked {
+                prof.likes_count = prof.likes_count.saturating_add(1);
+            } else {
+                prof.likes_count = prof.likes_count.saturating_sub(1);
+            }
+        }
+
+        self.confirmed_like_rev = self.confirmed_like_rev.wrapping_add(1);
         self.likes_rev = self.likes_rev.wrapping_add(1);
         self.likes_filtered_cache = None;
         self.persist_library_cache();
+        if history_touched {
+            let _ = save_recent_history(&self.cfg_path, &self.recent_history);
+        }
+        if let Some(uid) = self.user.as_ref().map(|u| u.id).filter(|_| is_own_profile) {
+            self.refresh_own_profile_likes_count(uid);
+        }
+    }
+
+    pub(super) fn finalize_like_toggle_success(&mut self, track_id: u64, req_gen: u64) {
+        let Some((committed, desired, was_confirmed, mut snapshot)) = self
+            .like_toggle_gens
+            .get_mut(&track_id)
+            .filter(|p| p.req_gen == req_gen)
+            .map(|p| {
+                (
+                    p.in_flight_target,
+                    p.target_liked,
+                    p.confirmed_liked,
+                    p.track_snapshot.take(),
+                )
+            })
+        else {
+            return;
+        };
+
+        if let Some(ref mut snap) = snapshot {
+            apply_track_like_change(snap, committed);
+        }
+        let retained_for_followup = (desired != committed).then(|| snapshot.clone()).flatten();
+
+        self.commit_confirmed_like(track_id, committed, was_confirmed, snapshot);
+
+        if let Some(uid) = self
+            .user
+            .as_ref()
+            .map(|u| u.id)
+            .filter(|_| desired != committed)
+        {
+            let next_snap = retained_for_followup
+                .or_else(|| self.find_confirmed_track(track_id).cloned());
+            self.next_like_toggle_gen = self.next_like_toggle_gen.wrapping_add(1);
+            let next_gen = self.next_like_toggle_gen;
+            if let Some(p) = self.like_toggle_gens.get_mut(&track_id) {
+                p.req_gen = next_gen;
+                p.confirmed_liked = committed;
+                p.in_flight_target = desired;
+                if p.track_snapshot.is_none() {
+                    p.track_snapshot = next_snap;
+                }
+            }
+            self.spawn_like_toggle_request(uid, track_id, next_gen, desired);
+            return;
+        }
+
+        self.like_toggle_gens.remove(&track_id);
+        if self.like_toggle_gens.is_empty() {
+            self.like_toggle_gens.shrink_to_fit();
+        }
+    }
+
+    pub(super) fn handle_like_toggle_failed(
+        &mut self,
+        ctx: &egui::Context,
+        track_id: u64,
+        req_gen: u64,
+        error: String,
+    ) {
+        if self
+            .like_toggle_gens
+            .get(&track_id)
+            .is_none_or(|p| p.req_gen != req_gen)
+        {
+            return;
+        }
+        self.like_toggle_gens.remove(&track_id);
+        if self.like_toggle_gens.is_empty() {
+            self.like_toggle_gens.shrink_to_fit();
+        }
+        let msg = if error == crate::api::catalog::DIRECT_TOKEN_LIKE_BLOCKED_ERR {
+            tr(self.config.language)
+                .toast_direct_token_like_blocked
+                .to_string()
+        } else {
+            error
+        };
+        self.show_toast(ctx, ToastKind::Error, msg);
+    }
+
+    pub(super) fn stamp_confirmed_likes(&self, tracks: &mut [Track]) {
+        self.stamp_confirmed_likes_iter(tracks.iter_mut());
+    }
+
+    pub(super) fn stamp_confirmed_likes_iter<'a>(
+        &self,
+        tracks: impl Iterator<Item = &'a mut Track>,
+    ) {
+        if self.likes_tracks.is_empty() {
+            return;
+        }
+        let liked_set: Option<HashSet<u64>> = (tracks.size_hint().0 > 4
+            && self.likes_tracks.len() > 8)
+            .then(|| self.likes_tracks.iter().map(|t| t.id).collect());
+        for t in tracks {
+            if liked_set.as_ref().map_or_else(
+                || self.likes_tracks.iter().any(|l| l.id == t.id),
+                |s| s.contains(&t.id),
+            ) {
+                t.liked = true;
+            }
+        }
+    }
+
+    pub(super) fn stamp_confirmed_likes_across_lists(&mut self) {
+        if self.likes_tracks.is_empty() {
+            return;
+        }
+        let liked_ids: HashSet<u64> = self.likes_tracks.iter().map(|t| t.id).collect();
+        self.for_each_secondary_track_mut(true, |t| {
+            if liked_ids.contains(&t.id) {
+                t.liked = true;
+            }
+        });
+    }
+}
+
+pub(super) const MAX_PROFILE_LIST_TRACKS: usize = 200;
+
+pub(super) fn apply_track_like_change(t: &mut Track, liked: bool) -> bool {
+    if t.liked == liked {
+        return false;
+    }
+    if liked {
+        t.likes_count = t.likes_count.saturating_add(1);
+    } else {
+        t.likes_count = t.likes_count.saturating_sub(1);
+    }
+    t.liked = liked;
+    true
+}
+
+pub(super) fn commit_confirmed_likes_vec(
+    likes: &mut Vec<Track>,
+    track_id: u64,
+    liked: bool,
+    candidate: Option<Track>,
+    max_items: Option<usize>,
+) -> bool {
+    if liked {
+        if let Some(existing) = likes.iter_mut().find(|t| t.id == track_id) {
+            return apply_track_like_change(existing, true);
+        }
+        if let Some(mut track) = candidate {
+            apply_track_like_change(&mut track, true);
+            likes.insert(0, track);
+            if let Some(cap) = max_items {
+                likes.truncate(cap);
+            }
+            return true;
+        }
+        return false;
+    }
+    if let Some(idx) = likes.iter().position(|t| t.id == track_id) {
+        likes.remove(idx);
+        return true;
+    }
+    false
+}
+
+pub(super) fn merge_confirmed_likes_page(
+    current: &mut Vec<Track>,
+    incoming: Vec<Track>,
+    append: bool,
+    max_items: Option<usize>,
+) {
+    if !append {
+        current.clear();
+    }
+    let mut seen: HashSet<u64> = current.iter().map(|t| t.id).collect();
+    for t in incoming {
+        if max_items.is_some_and(|cap| current.len() >= cap) {
+            break;
+        }
+        if seen.insert(t.id) {
+            current.push(t);
+        }
     }
 }
 
@@ -764,5 +1102,97 @@ mod tests {
         assert_eq!(remove_track_from_playlist(&mut pl, 0), Some(2));
         assert_eq!(pl.track_count, 49);
         assert!(pl.tracks.is_empty());
+    }
+
+    #[test]
+    fn apply_track_like_change_updates_counter_idempotently() {
+        let mut t = Track {
+            id: 7,
+            likes_count: 142,
+            liked: false,
+            ..Track::default()
+        };
+        assert!(apply_track_like_change(&mut t, true));
+        assert!(t.liked);
+        assert_eq!(t.likes_count, 143);
+
+        // Repeated identical state must not double-increment.
+        assert!(!apply_track_like_change(&mut t, true));
+        assert_eq!(t.likes_count, 143);
+
+        // Unlike decrements symmetrically.
+        assert!(apply_track_like_change(&mut t, false));
+        assert!(!t.liked);
+        assert_eq!(t.likes_count, 142);
+
+        // Zero likes saturates cleanly without underflow.
+        let mut zero = Track {
+            id: 8,
+            likes_count: 0,
+            liked: true,
+            ..Track::default()
+        };
+        assert!(apply_track_like_change(&mut zero, false));
+        assert!(!zero.liked);
+        assert_eq!(zero.likes_count, 0);
+    }
+
+    #[test]
+    fn commit_confirmed_likes_vec_inserts_removes_and_enforces_cap() {
+        let mk = |id: u64, count: u64, liked: bool| Track {
+            id,
+            likes_count: count,
+            liked,
+            ..Track::default()
+        };
+        let mut likes = vec![mk(1, 10, true), mk(2, 20, true)];
+
+        // Confirmed like prepends at 0 and increments track count once.
+        assert!(commit_confirmed_likes_vec(
+            &mut likes,
+            3,
+            true,
+            Some(mk(3, 30, false)),
+            None
+        ));
+        assert_eq!(likes.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3, 1, 2]);
+        assert!(likes[0].liked);
+        assert_eq!(likes[0].likes_count, 31);
+
+        // Confirmed unlike removes the track cleanly.
+        assert!(commit_confirmed_likes_vec(&mut likes, 1, false, None, None));
+        assert_eq!(likes.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3, 2]);
+        assert!(!commit_confirmed_likes_vec(&mut likes, 999, false, None, None));
+
+        // Own-profile Likes enforces the 200-track cap by trimming the tail on row 201.
+        let mut profile_likes: Vec<Track> = (1..=200)
+            .map(|id| mk(id, id, true))
+            .collect();
+        assert!(commit_confirmed_likes_vec(
+            &mut profile_likes,
+            999,
+            true,
+            Some(mk(999, 5, false)),
+            Some(MAX_PROFILE_LIST_TRACKS),
+        ));
+        assert_eq!(profile_likes.len(), MAX_PROFILE_LIST_TRACKS);
+        assert_eq!(profile_likes[0].id, 999);
+        assert_eq!(profile_likes.last().map(|t| t.id), Some(199));
+    }
+
+    #[test]
+    fn merge_confirmed_likes_page_replaces_dedups_and_caps() {
+        let mk = |id: u64| Track {
+            id,
+            likes_count: id,
+            liked: true,
+            ..Track::default()
+        };
+        let mut list = vec![mk(9)];
+        merge_confirmed_likes_page(&mut list, vec![mk(1), mk(2), mk(1)], false, None);
+        assert_eq!(list.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2]);
+
+        merge_confirmed_likes_page(&mut list, vec![mk(2), mk(3), mk(4)], true, Some(3));
+        assert_eq!(list.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2, 3]);
     }
 }

@@ -24,9 +24,10 @@ use crate::ui::theme::{
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::widgets::{
-    chip_toggle, empty_state, layout_mode_toggle, paint_artwork, paint_liquid_glass_card,
-    paint_spinner, pill_button, playlist_card, render_playlist_detail, render_tracks_in_layout,
-    soft_shadow, text_elided, RemoveTrackTarget,
+    chip_toggle, effective_profile_likes_delta, effective_track_like, empty_state,
+    layout_mode_toggle, paint_artwork, paint_liquid_glass_card, paint_spinner, pill_button,
+    playlist_card, render_playlist_detail, render_tracks_in_layout, soft_shadow, text_elided,
+    RemoveTrackTarget,
 };
 use crate::waveform::WaveformCache;
 
@@ -500,6 +501,8 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                         );
                     }
 
+                    let pending_delta = effective_profile_likes_delta(p.id);
+                    let disp_likes_count = p.likes_count.saturating_add_signed(pending_delta);
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(profile_stats_line(
@@ -507,7 +510,7 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                             &format_compact_count(p.followers_count),
                             &format_compact_count(p.followings_count),
                             p.track_count,
-                            &format_compact_count(p.likes_count),
+                            &format_compact_count(disp_likes_count),
                         ))
                         .font(regular(12.5))
                         .color(TEXT_SECONDARY),
@@ -611,7 +614,9 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                 format!(
                     "{} ({})",
                     s.prof_likes_label,
-                    p.likes_count.max(props.likes.len() as u64)
+                    p.likes_count
+                        .max(props.likes.len() as u64)
+                        .saturating_add_signed(effective_profile_likes_delta(p.id))
                 ),
             ),
         ];
@@ -838,7 +843,8 @@ fn render_profile_track_list(
                         action.play_track_in_list = Some((i, tracks.to_vec()));
                     }
                     if r.toggle_like {
-                        action.toggle_like = Some((t.id, !t.liked));
+                        let (liked, _) = effective_track_like(t);
+                        action.toggle_like = Some((t.id, !liked));
                     }
                     if r.enqueue {
                         action.enqueue_track = Some(t.clone());

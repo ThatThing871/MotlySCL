@@ -165,6 +165,7 @@ impl MotlyApp {
         self.profile_error = None;
         self.profile_load_gen += 1;
         let gen = self.profile_load_gen;
+        let confirmed_like_rev = self.confirmed_like_rev;
 
         let client = self.client.clone();
         let tx = self.event_tx.clone();
@@ -183,6 +184,7 @@ impl MotlyApp {
                     let playlists = pls_res.unwrap_or_default();
                     let _ = tx.send(AppEvent::ProfileLoaded {
                         gen,
+                        confirmed_like_rev,
                         profile: Box::new(profile),
                         popular,
                         tracks,
@@ -195,6 +197,28 @@ impl MotlyApp {
                 }
             }
             wake();
+        });
+    }
+
+    pub(super) fn refresh_own_profile_likes_count(&self, user_id: u64) {
+        if user_id == 0 {
+            return;
+        }
+        let auth_gen = self.auth_session_gen;
+        let confirmed_like_rev = self.confirmed_like_rev;
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            if let Ok(profile) = client.fetch_user_profile(user_id).await {
+                let _ = tx.send(AppEvent::OwnProfileLikesCountSynced {
+                    auth_gen,
+                    confirmed_like_rev,
+                    user_id,
+                    likes_count: profile.likes_count,
+                });
+                wake();
+            }
         });
     }
 
@@ -253,6 +277,7 @@ impl MotlyApp {
         };
         *busy_slot = true;
         let gen = self.profile_load_gen;
+        let confirmed_like_rev = self.confirmed_like_rev;
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
@@ -268,6 +293,7 @@ impl MotlyApp {
                     let _ = tx.send(AppEvent::ProfileTrackListPage {
                         kind,
                         gen,
+                        confirmed_like_rev,
                         user_id: uid,
                         tracks,
                         next_href,
@@ -360,6 +386,9 @@ impl MotlyApp {
         if self.likes_busy {
             return;
         }
+        // If a confirmed Like/Unlike shifted native numeric page offsets (`scnative_page:`),
+        // restart from page 0 so no boundary track is skipped; cleared once page 0 loads.
+        let append = append && !self.likes_native_paging_shifted;
         let next = if append {
             self.likes_next_href.clone()
         } else {
@@ -371,6 +400,7 @@ impl MotlyApp {
         self.likes_busy = true;
         self.likes_error = None;
         let auth_gen = self.auth_session_gen;
+        let confirmed_like_rev = self.confirmed_like_rev;
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
@@ -379,6 +409,7 @@ impl MotlyApp {
                 Ok((tracks, next_href)) => {
                     let _ = tx.send(AppEvent::LikesLoaded {
                         auth_gen,
+                        confirmed_like_rev,
                         tracks,
                         next_href,
                         append,

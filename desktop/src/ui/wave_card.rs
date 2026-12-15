@@ -33,8 +33,9 @@ use crate::ui::theme::{
     regular, semibold, shade, with_alpha, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::widgets::{
-    paint_artwork, paint_cover_repost_badge, paint_cover_resume_bar, pill_button,
-    render_track_context_menu, render_track_context_menu_items, text_elided, TrackRowAction,
+    attach_like_hover, effective_track_like, paint_artwork, paint_cover_repost_badge,
+    paint_cover_resume_bar, pill_button, render_track_context_menu, render_track_context_menu_items,
+    text_elided, TrackRowAction,
 };
 use crate::waveform::{fallback_waveform_bars, WaveformCache, WAVEFORM_BARS};
 
@@ -404,12 +405,12 @@ pub fn track_wave_card(
         let mut bx = content_left;
 
         // 1. Like pill button (`♥ <likes_count>`)
-        let like_count_txt = (track.likes_count > 0).then(|| format_compact_count(track.likes_count));
-        let like_galley = like_count_txt.as_ref().map(|t| {
+        let (liked, likes_count) = effective_track_like(track);
+        let like_galley = (likes_count > 0).then(|| {
             ui.painter().layout_no_wrap(
-                t.clone(),
+                format_compact_count(likes_count),
                 semibold(11.0),
-                if track.liked { accent } else { TEXT_SECONDARY },
+                if liked { accent } else { TEXT_SECONDARY },
             )
         });
         let like_w = match &like_galley {
@@ -417,29 +418,36 @@ pub fn track_wave_card(
             None => 30.0,
         };
         let like_r = Rect::from_min_size(pos2(bx, bot_y), vec2(like_w, btn_h));
-        let like_resp = ui
-            .interact(like_r, id.with("wlike"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(if track.liked { s.unlike_tip } else { s.like_tip });
-        paint_wave_pill_bg(ui.painter(), like_r, like_resp.hovered(), track.liked, accent);
+        let like_resp = attach_like_hover(
+            ui.interact(like_r, id.with("wlike"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand),
+            likes_count,
+            if liked { s.unlike_tip } else { s.like_tip },
+        );
+        paint_wave_pill_bg(ui.painter(), like_r, like_resp.hovered(), liked, accent);
         let heart_x = if like_galley.is_some() {
             like_r.left() + 14.0
         } else {
             like_r.center().x
         };
+        let heart_sz = if like_resp.is_pointer_button_down_on() {
+            11.0
+        } else {
+            12.0
+        };
         paint_heart(
             ui.ctx(),
             ui.painter(),
             pos2(heart_x, like_r.center().y),
-            12.0,
-            track.liked,
-            if track.liked { accent } else { TEXT_SECONDARY },
+            heart_sz,
+            liked,
+            if liked { accent } else { TEXT_SECONDARY },
         );
         if let Some(g) = like_galley {
             ui.painter().galley(
                 pos2(like_r.left() + 24.0, like_r.center().y - g.size().y * 0.5),
                 g,
-                if track.liked { accent } else { TEXT_SECONDARY },
+                if liked { accent } else { TEXT_SECONDARY },
             );
         }
         if like_resp.clicked() {

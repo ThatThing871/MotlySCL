@@ -28,7 +28,7 @@ pub mod titlebar;
 pub mod wave_card;
 pub mod widgets;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -106,13 +106,23 @@ use crate::ui::theme::{
     GREEN_GO, TEXT_PRIMARY,
 };
 use crate::ui::titlebar::{handle_resize_edges, render_window_controls};
-use crate::ui::widgets::{ambient_backdrop, soft_shadow, FrameProgressGuard};
+use crate::ui::widgets::{
+    ambient_backdrop, soft_shadow, FrameLikeOverlayGuard, FrameProgressGuard,
+};
 use crate::updater::{
     check_latest_release_once, detect_install_channel, InstallChannel, UpdateInfo,
 };
 use crate::waveform::WaveformCache;
 
 const SEARCH_PAGE_SIZE: usize = 25;
+
+pub(super) struct PendingLikeToggle {
+    pub req_gen: u64,
+    pub in_flight_target: bool,
+    pub target_liked: bool,
+    pub confirmed_liked: bool,
+    pub track_snapshot: Option<Track>,
+}
 
 pub struct MotlyApp {
     rt: tokio::runtime::Handle,
@@ -314,8 +324,10 @@ pub struct MotlyApp {
     current_quality: Option<StreamQuality>,
     active_load_gen: u64,
     is_buffering: bool,
-    like_toggle_gens: HashMap<u64, u64>,
+    like_toggle_gens: HashMap<u64, PendingLikeToggle>,
     next_like_toggle_gen: u64,
+    confirmed_like_rev: u64,
+    likes_native_paging_shifted: bool,
     drag_seek_secs: Option<f64>,
     right_drag_range: Option<(f64, f64, f32, f32)>,
     muted_restore: Option<f32>,
@@ -706,6 +718,8 @@ impl MotlyApp {
             is_buffering: false,
             like_toggle_gens: HashMap::new(),
             next_like_toggle_gen: 0,
+            confirmed_like_rev: 0,
+            likes_native_paging_shifted: false,
             drag_seek_secs: None,
             right_drag_range: None,
             muted_restore: None,
@@ -1685,6 +1699,10 @@ impl NativeApp for MotlyApp {
                 .enable_playback_progress
                 .then(|| self.progress.clone()),
         );
+        let _frame_like_guard = FrameLikeOverlayGuard::enter(
+            self.user.as_ref().map(|u| u.id),
+            &self.like_toggle_gens,
+        );
 
         if snap.has_track && self.last_media_playing != Some(snap.is_playing) {
             self.last_media_playing = Some(snap.is_playing);
@@ -2104,6 +2122,7 @@ impl NativeApp for MotlyApp {
                 now_playing_open: self.now_playing_open,
                 profile_view_open: self.profile_view_open,
             };
+            let sidebar_likes_count = self.effective_likes_len();
             let sidebar_update = self
                 .available_update
                 .as_ref()
@@ -2117,7 +2136,7 @@ impl NativeApp for MotlyApp {
                     artwork: &mut self.artwork,
                     playlists: &self.playlists,
                     selected_playlist_id: self.selected_playlist_id,
-                    likes_count: self.likes_tracks.len(),
+                    likes_count: sidebar_likes_count,
                     queue_count: self.queue.len(),
                     accent: self.accent_color,
                     dominant_tint: self.dominant_tint,

@@ -207,7 +207,7 @@ impl MotlyApp {
                 AppEvent::SearchResults {
                     gen,
                     query,
-                    tracks,
+                    mut tracks,
                     has_more,
                     append,
                 } => {
@@ -217,6 +217,7 @@ impl MotlyApp {
                     self.search_busy = false;
                     self.search_tracks_query = query;
                     self.search_has_more = has_more;
+                    self.stamp_confirmed_likes(&mut tracks);
                     self.scan_tracks_scripts(&tracks);
                     let fetched_len = tracks.len();
                     if append {
@@ -278,24 +279,46 @@ impl MotlyApp {
                 }
                 AppEvent::ProfileLoaded {
                     gen,
+                    confirmed_like_rev,
                     profile,
-                    popular,
-                    tracks,
+                    mut popular,
+                    mut tracks,
                     tracks_next,
-                    playlists,
+                    mut playlists,
                 } => {
                     if gen == self.profile_load_gen {
+                        let prof_id = profile.id;
+                        let is_own_profile = self.user.as_ref().is_some_and(|u| u.id == prof_id);
+                        self.stamp_confirmed_likes(&mut popular);
+                        self.stamp_confirmed_likes(&mut tracks);
+                        for pl in &mut playlists {
+                            self.stamp_confirmed_likes(&mut pl.tracks);
+                        }
                         self.scan_tracks_scripts(&popular);
                         self.scan_tracks_scripts(&tracks);
                         self.scan_playlists_scripts(&playlists);
                         self.profile_busy = false;
                         self.profile_error = None;
-                        self.active_profile = Some(*profile);
+                        let mut incoming_profile = *profile;
+                        let stale_own_count =
+                            is_own_profile && confirmed_like_rev != self.confirmed_like_rev;
+                        if let Some(existing_count) = self
+                            .active_profile
+                            .as_ref()
+                            .filter(|p| stale_own_count && p.id == prof_id)
+                            .map(|p| p.likes_count)
+                        {
+                            incoming_profile.likes_count = existing_count;
+                        }
+                        self.active_profile = Some(incoming_profile);
                         self.profile_popular = popular;
                         self.profile_popular_cleared = false;
                         self.profile_tracks = tracks;
                         self.profile_tracks_next = tracks_next;
                         self.profile_playlists = playlists;
+                        if stale_own_count {
+                            self.refresh_own_profile_likes_count(prof_id);
+                        }
                         if self.profile_tab == ProfileTab::Reposts
                             && !self.profile_reposts_loaded
                             && !self.profile_reposts_busy
@@ -309,6 +332,25 @@ impl MotlyApp {
                         }
                     }
                 }
+                AppEvent::OwnProfileLikesCountSynced {
+                    auth_gen,
+                    confirmed_like_rev,
+                    user_id,
+                    likes_count,
+                } => {
+                    if auth_gen != self.auth_session_gen {
+                        continue;
+                    }
+                    if confirmed_like_rev != self.confirmed_like_rev {
+                        if self.active_profile.as_ref().is_some_and(|p| p.id == user_id) {
+                            self.refresh_own_profile_likes_count(user_id);
+                        }
+                        continue;
+                    }
+                    if let Some(prof) = self.active_profile.as_mut().filter(|p| p.id == user_id) {
+                        prof.likes_count = likes_count;
+                    }
+                }
                 AppEvent::ProfileFailed { gen, error } => {
                     if gen == self.profile_load_gen {
                         self.profile_busy = false;
@@ -318,10 +360,11 @@ impl MotlyApp {
                 }
                 AppEvent::ProfileTracksPage {
                     gen,
-                    tracks,
+                    mut tracks,
                     next_href,
                 } => {
                     if gen == self.profile_load_gen {
+                        self.stamp_confirmed_likes(&mut tracks);
                         self.scan_tracks_scripts(&tracks);
                         self.profile_tracks_busy = false;
                         self.profile_tracks.extend(tracks);
@@ -339,6 +382,7 @@ impl MotlyApp {
                 AppEvent::ProfileTrackListPage {
                     kind,
                     gen,
+                    confirmed_like_rev,
                     user_id,
                     mut tracks,
                     next_href,
@@ -350,13 +394,29 @@ impl MotlyApp {
                             .as_ref()
                             .is_some_and(|p| p.id == user_id)
                     {
-                        for t in &mut tracks {
-                            if self.likes_tracks.iter().any(|lt| lt.id == t.id) {
+                        let is_own_profile = self.user.as_ref().is_some_and(|u| u.id == user_id);
+                        if kind == ProfileTrackListKind::Likes && is_own_profile {
+                            if confirmed_like_rev != self.confirmed_like_rev {
+                                self.profile_likes_busy = false;
+                                let is_numeric = append
+                                    && self
+                                        .profile_likes_next
+                                        .as_deref()
+                                        .is_some_and(|h| h.starts_with("scnative_page:"));
+                                self.load_profile_track_list(
+                                    ProfileTrackListKind::Likes,
+                                    append && !is_numeric,
+                                );
+                                continue;
+                            }
+                            for t in &mut tracks {
                                 t.liked = true;
                             }
+                        } else {
+                            self.stamp_confirmed_likes(&mut tracks);
                         }
                         self.scan_tracks_scripts(&tracks);
-                        const MAX_PROFILE_LIST_TRACKS: usize = 200;
+                        let cap = playback_actions::MAX_PROFILE_LIST_TRACKS;
                         let (busy_slot, list_slot, next_slot) = match kind {
                             ProfileTrackListKind::Likes => {
                                 self.profile_likes_loaded = true;
@@ -376,20 +436,13 @@ impl MotlyApp {
                             }
                         };
                         *busy_slot = false;
-                        if !append {
-                            list_slot.clear();
-                        }
-                        let mut seen: std::collections::HashSet<u64> =
-                            list_slot.iter().map(|t| t.id).collect();
-                        for t in tracks {
-                            if list_slot.len() >= MAX_PROFILE_LIST_TRACKS {
-                                break;
-                            }
-                            if seen.insert(t.id) {
-                                list_slot.push(t);
-                            }
-                        }
-                        *next_slot = if list_slot.len() >= MAX_PROFILE_LIST_TRACKS {
+                        playback_actions::merge_confirmed_likes_page(
+                            list_slot,
+                            tracks,
+                            append,
+                            Some(cap),
+                        );
+                        *next_slot = if list_slot.len() >= cap {
                             None
                         } else {
                             next_href
@@ -418,6 +471,7 @@ impl MotlyApp {
                 }
                 AppEvent::LikesLoaded {
                     auth_gen,
+                    confirmed_like_rev,
                     tracks,
                     next_href,
                     append,
@@ -426,15 +480,32 @@ impl MotlyApp {
                         continue;
                     }
                     self.likes_busy = false;
+                    if confirmed_like_rev != self.confirmed_like_rev {
+                        // A like write settled after this request started; restart from page 0
+                        // when using numeric `scnative_page:` paging so shifted offsets cannot
+                        // skip boundary rows, or retry the linked cursor otherwise.
+                        let is_numeric = append
+                            && self
+                                .likes_next_href
+                                .as_deref()
+                                .is_some_and(|h| h.starts_with("scnative_page:"));
+                        self.trigger_likes(append && !is_numeric);
+                        continue;
+                    }
+                    if !append {
+                        self.likes_native_paging_shifted = false;
+                    }
                     self.likes_next_href = next_href;
                     self.scan_tracks_scripts(&tracks);
+                    playback_actions::merge_confirmed_likes_page(
+                        &mut self.likes_tracks,
+                        tracks,
+                        append,
+                        None,
+                    );
+                    self.stamp_confirmed_likes_across_lists();
                     self.likes_rev = self.likes_rev.wrapping_add(1);
                     self.likes_filtered_cache = None;
-                    if append {
-                        self.likes_tracks.extend(tracks);
-                    } else {
-                        self.likes_tracks = tracks;
-                    }
                     self.persist_library_cache();
                 }
                 AppEvent::PlayHistorySynced {
@@ -456,11 +527,7 @@ impl MotlyApp {
                     if synced.is_empty() {
                         continue;
                     }
-                    for t in &mut synced {
-                        if self.likes_tracks.iter().any(|l| l.id == t.id) {
-                            t.liked = true;
-                        }
-                    }
+                    self.stamp_confirmed_likes(&mut synced);
                     self.scan_tracks_scripts(&synced);
                     if merge_remote_history(&mut self.recent_history, synced) {
                         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
@@ -514,6 +581,7 @@ impl MotlyApp {
                     {
                         tracks.retain(|t| !removed_ids.contains(&t.id));
                     }
+                    self.stamp_confirmed_likes(&mut tracks);
                     self.scan_tracks_scripts(&tracks);
                     for pl in self
                         .playlists
@@ -550,29 +618,14 @@ impl MotlyApp {
                     self.show_toast(ctx, ToastKind::Error, error);
                 }
                 AppEvent::LikeToggleSucceeded { track_id, req_gen } => {
-                    if self.like_toggle_gens.get(&track_id) == Some(&req_gen) {
-                        self.like_toggle_gens.remove(&track_id);
-                    }
+                    self.finalize_like_toggle_success(track_id, req_gen);
                 }
                 AppEvent::LikeToggleFailed {
                     track_id,
                     req_gen,
-                    revert_to,
                     error,
                 } => {
-                    if self.like_toggle_gens.get(&track_id) != Some(&req_gen) {
-                        continue;
-                    }
-                    self.like_toggle_gens.remove(&track_id);
-                    self.apply_like_state(track_id, revert_to);
-                    let msg = if error == crate::api::catalog::DIRECT_TOKEN_LIKE_BLOCKED_ERR {
-                        tr(self.config.language)
-                            .toast_direct_token_like_blocked
-                            .to_string()
-                    } else {
-                        error
-                    };
-                    self.show_toast(ctx, ToastKind::Error, msg);
+                    self.handle_like_toggle_failed(ctx, track_id, req_gen, error);
                 }
                 AppEvent::TrackBuffering {
                     generation,
@@ -637,8 +690,8 @@ impl MotlyApp {
                 }
                 AppEvent::DiscoverLoaded {
                     gen,
-                    tracks,
-                    playlists,
+                    mut tracks,
+                    mut playlists,
                     system_shelves,
                 } => {
                     if gen != self.discover_gen || !self.config.enable_discover {
@@ -647,6 +700,10 @@ impl MotlyApp {
                     self.discover_busy = false;
                     self.discover_inflight_key = None;
                     self.discover_error = None;
+                    self.stamp_confirmed_likes(&mut tracks);
+                    for pl in &mut playlists {
+                        self.stamp_confirmed_likes(&mut pl.tracks);
+                    }
                     self.scan_tracks_scripts(&tracks);
                     self.scan_playlists_scripts(&playlists);
                     self.discover_tracks = tracks;
@@ -674,11 +731,7 @@ impl MotlyApp {
                     }
                     self.playlists_busy = false;
                     self.mfy_inflight_id = None;
-                    for t in &mut playlist.tracks {
-                        if self.likes_tracks.iter().any(|lt| lt.id == t.id) {
-                            t.liked = true;
-                        }
-                    }
+                    self.stamp_confirmed_likes(&mut playlist.tracks);
                     self.scan_tracks_scripts(&playlist.tracks);
                     if autoplay {
                         if !playlist.tracks.is_empty() {
@@ -717,11 +770,7 @@ impl MotlyApp {
                     }
                     self.feed_busy = false;
                     self.feed_error = None;
-                    for item in &mut page.items {
-                        if self.likes_tracks.iter().any(|lt| lt.id == item.track.id) {
-                            item.track.liked = true;
-                        }
-                    }
+                    self.stamp_confirmed_likes_iter(page.items.iter_mut().map(|it| &mut it.track));
                     let new_tracks: Vec<Track> =
                         page.items.iter().map(|it| it.track.clone()).collect();
                     self.scan_tracks_scripts(&new_tracks);
@@ -743,7 +792,7 @@ impl MotlyApp {
                 AppEvent::RelatedTracksLoaded {
                     gen,
                     seed_track_id,
-                    tracks,
+                    mut tracks,
                 } => {
                     if gen != self.radio_gen || !self.config.enable_radio {
                         continue;
@@ -753,6 +802,7 @@ impl MotlyApp {
                         let msg = tr(self.config.language).radio_empty;
                         self.show_toast(ctx, ToastKind::Info, msg);
                     } else if self.current_track().is_some_and(|t| t.id == seed_track_id) {
+                        self.stamp_confirmed_likes(&mut tracks);
                         self.scan_tracks_scripts(&tracks);
                         let mut existing: std::collections::HashSet<u64> =
                             self.queue.iter().map(|t| t.id).collect();
@@ -961,13 +1011,15 @@ impl MotlyApp {
                     }
                     self.url_resolve_busy = false;
                     match result {
-                        ResolvedSoundCloudUrl::Track(t) => {
+                        ResolvedSoundCloudUrl::Track(mut t) => {
+                            self.stamp_confirmed_likes(std::slice::from_mut(&mut t));
                             let seed_id = t.id;
                             self.queue = vec![t];
                             self.play_queue_at(0);
                             self.trigger_related_radio(seed_id);
                         }
-                        ResolvedSoundCloudUrl::Playlist(pl) => {
+                        ResolvedSoundCloudUrl::Playlist(mut pl) => {
+                            self.stamp_confirmed_likes(&mut pl.tracks);
                             let pid = pl.id;
                             let need_fetch = playlist_needs_full_fetch(&pl);
                             if self.config.enable_discover {

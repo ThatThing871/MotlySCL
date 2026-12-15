@@ -48,8 +48,8 @@ use crate::ui::theme::{
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
-    chip_toggle, empty_state, layout_mode_toggle, paint_liquid_glass_panel, paint_spinner,
-    pill_button, playlist_card, render_playlist_detail, render_track_context_menu,
+    chip_toggle, effective_track_like, empty_state, layout_mode_toggle, paint_liquid_glass_panel,
+    paint_spinner, pill_button, playlist_card, render_playlist_detail, render_track_context_menu,
     render_tracks_in_layout, render_tracks_virtualized, track_row, RemoveTrackTarget,
     TrackListActions, TrackRowAction,
 };
@@ -2165,7 +2165,8 @@ fn render_queue_tab(
                         action.remove_list_track = Some(RemoveTrackTarget::RecentHistory(i));
                     }
                     if r.toggle_like {
-                        action.toggle_like = Some((t.id, !t.liked));
+                        let (liked, _) = effective_track_like(t);
+                        action.toggle_like = Some((t.id, !liked));
                     }
                     if r.copy_link {
                         action.copy_track_link = t.permalink_url.clone();
@@ -2210,7 +2211,8 @@ fn render_queue_tab(
                     action.play_next_track = Some(t.clone());
                 }
                 if r.toggle_like {
-                    action.toggle_like = Some((t.id, !t.liked));
+                    let (liked, _) = effective_track_like(t);
+                    action.toggle_like = Some((t.id, !liked));
                 }
                 if r.move_up {
                     action.move_queue_item = Some((i, -1));
