@@ -40,6 +40,7 @@ impl MotlyApp {
             if self.search_tracks_query != trimmed || mode == SearchMode::Tracks {
                 self.search_results.clear();
                 self.search_results.shrink_to_fit();
+                self.search_tracks_offset = 0;
                 self.search_has_more = false;
                 self.search_tracks_query.clear();
             }
@@ -59,7 +60,7 @@ impl MotlyApp {
         let offset = match mode {
             SearchMode::Tracks => {
                 if append {
-                    self.search_results.len()
+                    self.search_tracks_offset
                 } else {
                     0
                 }
@@ -398,6 +399,7 @@ impl MotlyApp {
         self.play_history_busy = true;
         let auth_gen = self.auth_session_gen;
         let boost_gen = self.web_boost_gen;
+        let history_rev = self.recent_history_rev;
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
@@ -410,7 +412,11 @@ impl MotlyApp {
                 });
             }
             let tracks = res.unwrap_or_default();
-            let _ = tx.send(AppEvent::PlayHistorySynced { auth_gen, tracks });
+            let _ = tx.send(AppEvent::PlayHistorySynced {
+                auth_gen,
+                history_rev,
+                tracks,
+            });
             wake();
         });
     }

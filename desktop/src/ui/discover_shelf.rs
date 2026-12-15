@@ -159,7 +159,7 @@ pub fn render_horizontal_shelf<R>(
 
 /// Renders a clean borderless SoundCloud Web-style square artwork card with 2-line title +
 /// subtitle underneath and 2D viewport culling (zero artwork fetches/textures offscreen).
-/// Returns `(open_clicked, play_clicked)`.
+/// Returns `(open_clicked, play_clicked, card_response)`.
 #[allow(clippy::too_many_arguments)]
 pub fn web_shelf_card(
     ui: &mut Ui,
@@ -171,7 +171,7 @@ pub fn web_shelf_card(
     is_active: bool,
     artwork: &mut ArtworkCache,
     accent: Color32,
-) -> (bool, bool) {
+) -> (bool, bool, egui::Response) {
     let art_sz = width;
     let card_h = art_sz + 48.0;
     let (card_r, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
@@ -179,14 +179,14 @@ pub fn web_shelf_card(
     // Strict 2D culling (1 buffered card horizontally + 1 row vertically) so offscreen
     // shelf cards allocate 0 bytes in ArtworkCache.
     if !ui.is_rect_visible(card_r.expand2(vec2(width + SHELF_CARD_GAP, SHELF_VIEWPORT_BUFFER_Y))) {
-        return (false, false);
+        return (false, false, resp);
     }
 
     let art_r = Rect::from_min_size(card_r.min, Vec2::splat(art_sz));
     paint_artwork(ui, artwork, artwork_url, art_r, 8.0);
 
     if !ui.is_rect_visible(card_r) {
-        return (false, false);
+        return (false, false, resp);
     }
 
     let id = ui.id().with(id_salt);
@@ -246,5 +246,5 @@ pub fn web_shelf_card(
 
     let play = play_resp.clicked();
     let open = resp.clicked() && !play;
-    (open, play)
+    (open, play, resp)
 }

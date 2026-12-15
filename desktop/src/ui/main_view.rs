@@ -49,8 +49,9 @@ use crate::ui::theme::{
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
     chip_toggle, empty_state, layout_mode_toggle, paint_liquid_glass_panel, paint_spinner,
-    pill_button, playlist_card, render_playlist_detail, render_tracks_in_layout,
-    render_tracks_virtualized, track_row, TrackListActions, TrackRowAction,
+    pill_button, playlist_card, render_playlist_detail, render_track_context_menu,
+    render_tracks_in_layout, render_tracks_virtualized, track_row, RemoveTrackTarget,
+    TrackListActions, TrackRowAction,
 };
 use crate::updater::{InstallChannel, UpdateInfo};
 use crate::waveform::WaveformCache;
@@ -125,6 +126,7 @@ pub struct MainViewProps<'a> {
     pub active_profile: Option<&'a UserProfile>,
     pub profile_tab: &'a mut ProfileTab,
     pub profile_popular: &'a [Track],
+    pub profile_popular_cleared: bool,
     pub profile_tracks: &'a [Track],
     pub profile_tracks_has_more: bool,
     pub profile_tracks_busy: bool,
@@ -193,6 +195,7 @@ pub struct MainViewAction {
     pub play_shuffled_list: Option<Vec<Track>>,
     pub play_queue_index: Option<usize>,
     pub remove_queue_index: Option<usize>,
+    pub remove_list_track: Option<RemoveTrackTarget>,
     pub shuffle_queue: bool,
     pub clear_queue: bool,
     pub clear_recent_history: bool,
@@ -449,6 +452,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     error: props.profile_error,
                     active_tab: props.profile_tab,
                     popular: props.profile_popular,
+                    popular_cleared: props.profile_popular_cleared,
                     tracks: props.profile_tracks,
                     tracks_has_more: props.profile_tracks_has_more,
                     tracks_busy: props.profile_tracks_busy,
@@ -539,6 +543,9 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                         action.track_layout_changed = true;
                     }
                     action.apply_track_list(fa.track);
+                    if let Some(idx) = fa.remove_item_index {
+                        action.remove_list_track = Some(RemoveTrackTarget::FollowingFeed(idx));
+                    }
                     if fa.open_sign_in {
                         action.open_account_settings = true;
                     }
@@ -1050,6 +1057,10 @@ fn render_search_tab(
                         lang,
                     ) {
                         if let Some(t) = recent_history.get(i) {
+                            if r.remove {
+                                action.remove_list_track =
+                                    Some(RemoveTrackTarget::RecentHistory(i));
+                            }
                             action.apply_track_action(t, current_id, r, || {
                                 (i, recent_history.to_vec())
                             });
@@ -1105,6 +1116,9 @@ fn render_search_tab(
                 lang,
             ) {
                 if let Some(t) = results.get(i) {
+                    if r.remove {
+                        action.remove_list_track = Some(RemoveTrackTarget::Search(i));
+                    }
                     action.apply_track_action(t, current_id, r, || (i, results.to_vec()));
                 }
             }
@@ -1345,10 +1359,13 @@ fn render_likes_tab(
         busy,
     );
     if let Some((display_idx, r)) = hit {
-        if let Some(track) = visible_indices
+        if let Some((orig_idx, track)) = visible_indices
             .get(display_idx)
-            .and_then(|&orig_idx| tracks.get(orig_idx))
+            .and_then(|&orig_idx| tracks.get(orig_idx).map(|track| (orig_idx, track)))
         {
+            if r.remove {
+                action.remove_list_track = Some(RemoveTrackTarget::Likes(orig_idx));
+            }
             action.apply_track_action(track, current_id, r, || {
                 let list: Vec<Track> = visible_indices
                     .iter()
@@ -1385,7 +1402,7 @@ fn render_discover_mix_shelf(
                 {
                     continue;
                 }
-                let (open, play) = web_shelf_card(
+                let (open, play, _) = web_shelf_card(
                     ui,
                     ("mfy_card", shelf_idx, idx),
                     SHELF_CARD_W,
@@ -1464,6 +1481,9 @@ fn render_discover_tab(
         );
         if d.back {
             action.close_discover_playlist = true;
+        }
+        if let Some(idx) = d.remove_track_index {
+            action.remove_list_track = Some(RemoveTrackTarget::DiscoverPlaylist(idx));
         }
         action.apply_playlist_detail(d);
         return;
@@ -1580,7 +1600,7 @@ fn render_discover_tab(
                                 .artwork_url
                                 .as_deref()
                                 .or(track.artist_avatar_url.as_deref());
-                            let (open, play) = web_shelf_card(
+                            let (open, play, card_resp) = web_shelf_card(
                                 ui,
                                 ("disc_rec", idx, track.id),
                                 SHELF_CARD_W,
@@ -1591,8 +1611,19 @@ fn render_discover_tab(
                                 artwork,
                                 accent,
                             );
+                            let mut r = TrackRowAction::default();
+                            render_track_context_menu(&card_resp, track, false, lang, &mut r);
                             if open || play {
-                                action.play_track_in_list = Some((idx, recent_slice.to_vec()));
+                                r.play = true;
+                            }
+                            if r.any_triggered() {
+                                if r.remove {
+                                    action.remove_list_track =
+                                        Some(RemoveTrackTarget::RecentHistory(idx));
+                                }
+                                action.apply_track_action(track, current_id, r, || {
+                                    (idx, recent_slice.to_vec())
+                                });
                             }
                         }
                     },
@@ -1622,7 +1653,7 @@ fn render_discover_tab(
                     accent,
                     |ui| {
                         for (idx, pl) in discover_playlists.iter().enumerate() {
-                            let (open, play) = web_shelf_card(
+                            let (open, play, _) = web_shelf_card(
                                 ui,
                                 ("disc_pl", idx, pl.id),
                                 SHELF_CARD_W,
@@ -1744,6 +1775,9 @@ fn render_discover_tab(
                 lang,
             ) {
                 if let Some(track) = tracks.get(idx) {
+                    if r.remove {
+                        action.remove_list_track = Some(RemoveTrackTarget::DiscoverCharts(idx));
+                    }
                     action.apply_track_action(track, current_id, r, || (idx, tracks.to_vec()));
                 }
             }
@@ -1804,6 +1838,12 @@ fn render_playlists_tab(
         }
         if let Some(pid) = d.delete_playlist {
             action.delete_imported_playlist = Some(pid);
+        }
+        if let Some(idx) = d.remove_track_index {
+            action.remove_list_track = Some(RemoveTrackTarget::Playlist {
+                playlist_id: pl.id,
+                index: idx,
+            });
         }
         action.apply_playlist_detail(d);
         return;
@@ -2120,6 +2160,9 @@ fn render_queue_tab(
                     }
                     if r.enqueue {
                         action.enqueue_track = Some(t.clone());
+                    }
+                    if r.remove {
+                        action.remove_list_track = Some(RemoveTrackTarget::RecentHistory(i));
                     }
                     if r.toggle_like {
                         action.toggle_like = Some((t.id, !t.liked));

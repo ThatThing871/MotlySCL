@@ -58,6 +58,7 @@ pub(super) static STRINGS: Strings = Strings {
     unlike_tip: "Bỏ thích",
     add_to_queue_tip: "Thêm vào hàng đợi",
     remove_from_queue_tip: "Xóa khỏi hàng đợi",
+    remove_from_list_tip: "Xóa khỏi danh sách",
 
     artist_fallback_name: "Nghệ sĩ",
     artist_profile_header: "Hồ sơ Nghệ sĩ",

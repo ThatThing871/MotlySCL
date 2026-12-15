@@ -743,6 +743,23 @@ pub fn quality_pill(
     size.x
 }
 
+/// Identifies which in-memory song list a user requested removing a track from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveTrackTarget {
+    Search(usize),
+    RecentHistory(usize),
+    Likes(usize),
+    DiscoverCharts(usize),
+    DiscoverPlaylist(usize),
+    Playlist { playlist_id: u64, index: usize },
+    FollowingFeed(usize),
+    ProfilePopular(usize),
+    ProfileTracks(usize),
+    ProfileReposts(usize),
+    ProfileLikes(usize),
+    ProfilePlaylist(usize),
+}
+
 #[derive(Default)]
 pub struct TrackRowAction {
     pub play: bool,
@@ -898,9 +915,15 @@ pub(crate) fn render_track_context_menu_items(
             act.remove = true;
             ui.close();
         }
-    } else if ui.button(s.add_to_queue_tip).clicked() {
-        act.enqueue = true;
-        ui.close();
+    } else {
+        if ui.button(s.add_to_queue_tip).clicked() {
+            act.enqueue = true;
+            ui.close();
+        }
+        if ui.button(s.remove_from_list_tip).clicked() {
+            act.remove = true;
+            ui.close();
+        }
     }
     ui.separator();
     let like_lbl = if track.liked {
@@ -1425,6 +1448,7 @@ pub struct PlaylistDetailAction {
     pub toggle_like: Option<(u64, bool)>,
     pub enqueue_track: Option<Track>,
     pub play_next_track: Option<Track>,
+    pub remove_track_index: Option<usize>,
     pub open_artist: Option<u64>,
     pub copy_track_link: Option<String>,
     pub layout_changed: bool,
@@ -2220,6 +2244,9 @@ pub fn render_playlist_detail(
                     }
                     if r.play_next {
                         act.play_next_track = Some(t.clone());
+                    }
+                    if r.remove {
+                        act.remove_track_index = Some(i);
                     }
                     if r.copy_link {
                         act.copy_track_link = t.permalink_url.clone();

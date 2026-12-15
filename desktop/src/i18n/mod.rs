@@ -227,6 +227,7 @@ pub struct Strings {
     pub unlike_tip: &'static str,
     pub add_to_queue_tip: &'static str,
     pub remove_from_queue_tip: &'static str,
+    pub remove_from_list_tip: &'static str,
 
     // Artist Profile View
     pub artist_fallback_name: &'static str,

@@ -177,6 +177,7 @@ pub struct MotlyApp {
     search_tracks_query: String,
     search_users_query: String,
     search_results: Vec<Track>,
+    search_tracks_offset: usize,
     search_has_more: bool,
     search_users: Vec<UserProfile>,
     search_users_has_more: bool,
@@ -187,6 +188,7 @@ pub struct MotlyApp {
     active_profile: Option<UserProfile>,
     profile_tab: ProfileTab,
     profile_popular: Vec<Track>,
+    profile_popular_cleared: bool,
     profile_tracks: Vec<Track>,
     profile_tracks_next: Option<String>,
     profile_reposts: Vec<Track>,
@@ -218,6 +220,7 @@ pub struct MotlyApp {
     imported_playlists: Vec<Playlist>,
     selected_playlist_id: Option<u64>,
     pending_play_playlist_id: Option<u64>,
+    pending_playlist_removed: Option<(u64, Vec<u64>)>,
     playlists_busy: bool,
     playlists_error: Option<String>,
 
@@ -277,6 +280,9 @@ pub struct MotlyApp {
     queue_index: Option<usize>,
     recent_history: Vec<Track>,
     recent_history_rev: u64,
+    /// Session-scoped IDs explicitly removed from Recently Played (capped at 50; 0 B heap when
+    /// unused) so subsequent remote play-history syncs do not re-add them unless replayed.
+    removed_history_ids: Vec<u64>,
     progress: Arc<Mutex<PlaybackProgressStore>>,
     progress_saver: ProgressDiskSaver,
     restored_resume_secs: Option<f64>,
@@ -581,6 +587,7 @@ impl MotlyApp {
             search_tracks_query: String::new(),
             search_users_query: String::new(),
             search_results: Vec::new(),
+            search_tracks_offset: 0,
             search_has_more: false,
             search_users: Vec::new(),
             search_users_has_more: false,
@@ -590,6 +597,7 @@ impl MotlyApp {
             active_profile: None,
             profile_tab: ProfileTab::Popular,
             profile_popular: Vec::new(),
+            profile_popular_cleared: false,
             profile_tracks: Vec::new(),
             profile_tracks_next: None,
             profile_reposts: Vec::new(),
@@ -617,6 +625,7 @@ impl MotlyApp {
             imported_playlists,
             selected_playlist_id: None,
             pending_play_playlist_id: None,
+            pending_playlist_removed: None,
             playlists_busy: false,
             playlists_error: None,
             discover_kind: "trending".to_string(),
@@ -663,6 +672,7 @@ impl MotlyApp {
             queue_index: initial_queue_index,
             recent_history,
             recent_history_rev: 0,
+            removed_history_ids: Vec::new(),
             progress,
             progress_saver,
             restored_resume_secs,
@@ -878,6 +888,7 @@ impl MotlyApp {
         self.search_users_query.shrink_to_fit();
         self.search_results.clear();
         self.search_results.shrink_to_fit();
+        self.search_tracks_offset = 0;
         self.search_users.clear();
         self.search_users.shrink_to_fit();
     }
@@ -899,6 +910,7 @@ impl MotlyApp {
         self.profile_likes_loaded = false;
         self.profile_popular.clear();
         self.profile_popular.shrink_to_fit();
+        self.profile_popular_cleared = false;
         self.profile_tracks.clear();
         self.profile_tracks.shrink_to_fit();
         self.profile_reposts.clear();
@@ -910,7 +922,10 @@ impl MotlyApp {
     }
 
     fn clear_recent_history(&mut self) {
-        self.recent_history.clear();
+        let cleared = std::mem::take(&mut self.recent_history);
+        for t in cleared {
+            self.remember_removed_history_id(t.id);
+        }
         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
         let _ = save_recent_history(&self.cfg_path, &self.recent_history);
         let cfg_path = self.cfg_path.clone();
@@ -930,6 +945,7 @@ impl MotlyApp {
         self.toast = None;
         self.likes_filtered_cache = None;
         self.discover_shelves_cache = None;
+        self.pending_playlist_removed = None;
         self.artwork.release_gpu_textures();
         self.waveform.clear();
         self.backdrop.release_texture();
@@ -2269,6 +2285,7 @@ impl NativeApp for MotlyApp {
                 active_profile: self.active_profile.as_ref(),
                 profile_tab: &mut self.profile_tab,
                 profile_popular: &self.profile_popular,
+                profile_popular_cleared: self.profile_popular_cleared,
                 profile_tracks: &self.profile_tracks,
                 profile_tracks_has_more: self.profile_tracks_next.is_some(),
                 profile_tracks_busy: self.profile_tracks_busy,
@@ -2452,6 +2469,12 @@ impl NativeApp for MotlyApp {
             .or(main_action.now_playing.remove_queue_index)
         {
             self.remove_queue_at(idx);
+        }
+        if let Some(target) = main_action
+            .remove_list_track
+            .or(main_action.profile.remove_track)
+        {
+            self.remove_track_from_list(ctx, target);
         }
         if let Some((idx, delta)) = main_action
             .move_queue_item
@@ -2937,6 +2960,9 @@ impl NativeApp for MotlyApp {
             }
             if let Some(idx) = qd.remove_queue_index {
                 self.remove_queue_at(idx);
+            }
+            if let Some(idx) = qd.remove_recent_index {
+                self.remove_track_from_list(ctx, widgets::RemoveTrackTarget::RecentHistory(idx));
             }
             if let Some((idx, list)) = qd.play_track_in_list {
                 self.queue = list;

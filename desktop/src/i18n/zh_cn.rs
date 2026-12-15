@@ -58,6 +58,7 @@ pub(super) static STRINGS: Strings = Strings {
     unlike_tip: "取消喜欢",
     add_to_queue_tip: "加入播放队列",
     remove_from_queue_tip: "从队列移除",
+    remove_from_list_tip: "从列表移除",
 
     artist_fallback_name: "艺人",
     artist_profile_header: "艺人主页",

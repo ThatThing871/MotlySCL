@@ -444,6 +444,7 @@ pub struct QueueDrawerAction {
     pub close: bool,
     pub play_queue_index: Option<usize>,
     pub remove_queue_index: Option<usize>,
+    pub remove_recent_index: Option<usize>,
     pub play_track_in_list: Option<(usize, Vec<Track>)>,
     pub play_next_track: Option<Track>,
     pub enqueue_track: Option<Track>,
@@ -639,6 +640,9 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                                 }
                                 if r.enqueue {
                                     act.enqueue_track = Some(t.clone());
+                                }
+                                if r.remove {
+                                    act.remove_recent_index = Some(i);
                                 }
                                 if r.toggle_like {
                                     act.toggle_like = Some((t.id, !t.liked));

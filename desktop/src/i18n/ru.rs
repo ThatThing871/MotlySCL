@@ -58,6 +58,7 @@ pub(super) static STRINGS: Strings = Strings {
     unlike_tip: "Убрать из любимых",
     add_to_queue_tip: "Добавить в очередь",
     remove_from_queue_tip: "Убрать из очереди",
+    remove_from_list_tip: "Убрать из списка",
 
     artist_fallback_name: "Исполнитель",
     artist_profile_header: "Профиль исполнителя",

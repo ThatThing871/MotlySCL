@@ -22,6 +22,7 @@ use crate::waveform::WaveformCache;
 #[derive(Default)]
 pub struct FeedViewAction {
     pub track: TrackListActions,
+    pub remove_item_index: Option<usize>,
     pub open_sign_in: bool,
     pub refresh: bool,
     pub load_more: bool,
@@ -178,7 +179,13 @@ pub fn render_following_view(
         busy,
     );
     if let Some((row_idx, r)) = hit {
-        if let Some(item) = visible.get(row_idx).and_then(|&idx| items.get(idx)) {
+        if let Some((orig_idx, item)) = visible
+            .get(row_idx)
+            .and_then(|&orig_idx| items.get(orig_idx).map(|item| (orig_idx, item)))
+        {
+            if r.remove {
+                action.remove_item_index = Some(orig_idx);
+            }
             action.track.apply(&item.track, current_id, r, || {
                 let list = visible.iter().map(|&i| items[i].track.clone()).collect();
                 (row_idx, list)

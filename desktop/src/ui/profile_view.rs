@@ -26,7 +26,7 @@ use crate::ui::theme::{
 use crate::ui::widgets::{
     chip_toggle, empty_state, layout_mode_toggle, paint_artwork, paint_liquid_glass_card,
     paint_spinner, pill_button, playlist_card, render_playlist_detail, render_tracks_in_layout,
-    soft_shadow, text_elided,
+    soft_shadow, text_elided, RemoveTrackTarget,
 };
 use crate::waveform::WaveformCache;
 
@@ -36,6 +36,7 @@ pub struct ProfileViewProps<'a> {
     pub error: Option<&'a str>,
     pub active_tab: &'a mut ProfileTab,
     pub popular: &'a [Track],
+    pub popular_cleared: bool,
     pub tracks: &'a [Track],
     pub tracks_has_more: bool,
     pub tracks_busy: bool,
@@ -82,6 +83,7 @@ pub struct ProfileViewAction {
     pub toggle_like: Option<(u64, bool)>,
     pub enqueue_track: Option<Track>,
     pub play_next_track: Option<Track>,
+    pub remove_track: Option<RemoveTrackTarget>,
     pub layout_changed: bool,
     pub open_artist: Option<u64>,
     pub open_playlist: Option<Playlist>,
@@ -270,6 +272,7 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
         action.toggle_like = d.toggle_like;
         action.enqueue_track = d.enqueue_track;
         action.play_next_track = d.play_next_track;
+        action.remove_track = d.remove_track_index.map(RemoveTrackTarget::ProfilePlaylist);
         action.copy_track_link = d.copy_track_link;
         if let Some(aid) = d.open_artist {
             if props.profile.is_some_and(|p| p.id == aid) {
@@ -531,7 +534,7 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let play_src = if !props.popular.is_empty() {
+                        let play_src = if !props.popular.is_empty() || props.popular_cleared {
                             props.popular
                         } else {
                             props.tracks
@@ -680,7 +683,7 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
         let (scroll_id, list, has_more, busy, empty_title, empty_sub, show_more) = match active_tab
         {
             ProfileTab::Popular => {
-                let list = if !props.popular.is_empty() {
+                let list = if !props.popular.is_empty() || props.popular_cleared {
                     props.popular
                 } else {
                     props.tracks
@@ -724,6 +727,7 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
             ),
             ProfileTab::Playlists => unreachable!(),
         };
+        let use_popular_list = !props.popular.is_empty() || props.popular_cleared;
         if render_profile_track_list(
             ui,
             scroll_id,
@@ -744,6 +748,13 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
             props.lang,
             &mut action,
             show_more,
+            |idx| match active_tab {
+                ProfileTab::Popular if use_popular_list => RemoveTrackTarget::ProfilePopular(idx),
+                ProfileTab::Popular | ProfileTab::Tracks => RemoveTrackTarget::ProfileTracks(idx),
+                ProfileTab::Reposts => RemoveTrackTarget::ProfileReposts(idx),
+                ProfileTab::Likes => RemoveTrackTarget::ProfileLikes(idx),
+                ProfileTab::Playlists => unreachable!(),
+            },
         ) {
             match active_tab {
                 ProfileTab::Tracks => action.load_more_tracks = true,
@@ -778,6 +789,7 @@ fn render_profile_track_list(
     lang: Language,
     action: &mut ProfileViewAction,
     show_more_btn: bool,
+    make_remove_target: impl FnOnce(usize) -> RemoveTrackTarget,
 ) -> bool {
     let s = tr(lang);
     let mut want_more = false;
@@ -833,6 +845,9 @@ fn render_profile_track_list(
                     }
                     if r.play_next {
                         action.play_next_track = Some(t.clone());
+                    }
+                    if r.remove {
+                        action.remove_track = Some(make_remove_target(i));
                     }
                     if r.copy_link {
                         action.copy_track_link = t.permalink_url.clone();

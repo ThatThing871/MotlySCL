@@ -218,9 +218,13 @@ impl MotlyApp {
                     self.search_tracks_query = query;
                     self.search_has_more = has_more;
                     self.scan_tracks_scripts(&tracks);
+                    let fetched_len = tracks.len();
                     if append {
+                        self.search_tracks_offset =
+                            self.search_tracks_offset.saturating_add(fetched_len);
                         self.search_results.extend(tracks);
                     } else {
+                        self.search_tracks_offset = fetched_len;
                         self.search_results = tracks;
                     }
                 }
@@ -288,6 +292,7 @@ impl MotlyApp {
                         self.profile_error = None;
                         self.active_profile = Some(*profile);
                         self.profile_popular = popular;
+                        self.profile_popular_cleared = false;
                         self.profile_tracks = tracks;
                         self.profile_tracks_next = tracks_next;
                         self.profile_playlists = playlists;
@@ -432,15 +437,25 @@ impl MotlyApp {
                     }
                     self.persist_library_cache();
                 }
-                AppEvent::PlayHistorySynced { auth_gen, tracks } => {
+                AppEvent::PlayHistorySynced {
+                    auth_gen,
+                    history_rev,
+                    tracks,
+                } => {
                     if auth_gen != self.auth_session_gen {
                         continue;
                     }
                     self.play_history_busy = false;
-                    if tracks.is_empty() {
+                    if history_rev != self.recent_history_rev || tracks.is_empty() {
                         continue;
                     }
                     let mut synced = tracks;
+                    if !self.removed_history_ids.is_empty() {
+                        synced.retain(|t| !self.removed_history_ids.contains(&t.id));
+                    }
+                    if synced.is_empty() {
+                        continue;
+                    }
                     for t in &mut synced {
                         if self.likes_tracks.iter().any(|l| l.id == t.id) {
                             t.liked = true;
@@ -485,13 +500,20 @@ impl MotlyApp {
                 AppEvent::PlaylistTracksLoaded {
                     auth_gen,
                     playlist_id,
-                    tracks,
+                    mut tracks,
                 } => {
                     if auth_gen != self.auth_session_gen {
                         continue;
                     }
                     self.playlists_busy = false;
                     self.profile_busy = false;
+                    if let Some((_, removed_ids)) = self
+                        .pending_playlist_removed
+                        .take()
+                        .filter(|(pid, _)| *pid == playlist_id)
+                    {
+                        tracks.retain(|t| !removed_ids.contains(&t.id));
+                    }
                     self.scan_tracks_scripts(&tracks);
                     for pl in self
                         .playlists
@@ -523,6 +545,7 @@ impl MotlyApp {
                     }
                     self.playlists_busy = false;
                     self.pending_play_playlist_id = None;
+                    self.pending_playlist_removed = None;
                     self.playlists_error = Some(error.clone());
                     self.show_toast(ctx, ToastKind::Error, error);
                 }

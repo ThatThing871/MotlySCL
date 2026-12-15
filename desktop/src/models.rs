@@ -424,6 +424,7 @@ pub enum AppEvent {
     },
     PlayHistorySynced {
         auth_gen: u64,
+        history_rev: u64,
         tracks: Vec<Track>,
     },
     FeedLoaded {
