@@ -28,14 +28,57 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ShowWindow, GWLP_WNDPROC, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT,
     HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WM_ERASEBKGND, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_NCHITTEST,
-    WNDPROC, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WM_ERASEBKGND, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCHITTEST, WNDPROC, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
-fn orig_procs() -> &'static Mutex<HashMap<isize, isize>> {
-    static MAP: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+struct WindowProcEntry {
+    orig_proc: isize,
+    frameless: bool,
+}
+
+fn window_procs() -> &'static Mutex<HashMap<isize, WindowProcEntry>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, WindowProcEntry>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Ensures our shared `GWLP_WNDPROC` hook is installed on `hwnd` (without enabling frameless
+/// chrome stripping if not already requested), so taskbar thumbnail messages can be routed
+/// without importing `comctl32` `SetWindowSubclass`.
+pub fn ensure_window_proc(hwnd: *mut c_void) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    install_window_proc_inner(hwnd as HWND, false)
+}
+
+fn install_window_proc_inner(hw: HWND, enable_frameless: bool) -> bool {
+    let key = hw as isize;
+    {
+        let mut guard = window_procs().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&key) {
+            if enable_frameless {
+                entry.frameless = true;
+            }
+            return true;
+        }
+    }
+    let proc_addr = frameless_wndproc as *const () as usize as isize;
+    let prev = unsafe { SetWindowLongPtrW(hw, GWLP_WNDPROC, proc_addr) };
+    if prev == 0 || prev == proc_addr {
+        return prev == proc_addr;
+    }
+    let mut guard = window_procs().lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        key,
+        WindowProcEntry {
+            orig_proc: prev,
+            frameless: enable_frameless,
+        },
+    );
+    true
 }
 
 pub fn install_frameless_window(hwnd: *mut c_void) {
@@ -68,19 +111,7 @@ pub fn install_frameless_window(hwnd: *mut c_void) {
             std::mem::size_of::<u32>() as u32,
         );
 
-        let key = hwnd as isize;
-        let should_subclass = {
-            let guard = orig_procs().lock().unwrap_or_else(|e| e.into_inner());
-            !guard.contains_key(&key)
-        };
-        if should_subclass {
-            let proc_addr = frameless_wndproc as *const () as usize as isize;
-            let prev = SetWindowLongPtrW(hw, GWLP_WNDPROC, proc_addr);
-            if prev != 0 && prev != proc_addr {
-                let mut guard = orig_procs().lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(key, prev);
-            }
-        }
+        let _ = install_window_proc_inner(hw, true);
 
         SetWindowPos(
             hw,
@@ -163,19 +194,29 @@ pub fn restore_and_focus(hwnd: *mut c_void) {
     }
     let hw = hwnd as HWND;
     unsafe {
-        ShowWindow(hw, if IsIconic(hw) != 0 { SW_RESTORE } else { SW_SHOW });
+        ShowWindow(
+            hw,
+            if IsIconic(hw) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
         let _ = BringWindowToTop(hw);
         let _ = SetForegroundWindow(hw);
     }
 }
 
-unsafe fn call_orig(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let prev = orig_procs()
+fn lookup_entry(hwnd: HWND) -> Option<WindowProcEntry> {
+    window_procs()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(hwnd as isize))
         .copied()
-        .unwrap_or(0);
+}
+
+unsafe fn call_orig(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let prev = lookup_entry(hwnd).map(|e| e.orig_proc).unwrap_or(0);
     if prev != 0 {
         let proc_fn: WNDPROC = std::mem::transmute::<isize, WNDPROC>(prev);
         CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam)
@@ -190,6 +231,25 @@ unsafe extern "system" fn frameless_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        crate::platform::win_taskbar::on_window_destroy(hwnd);
+        let res = call_orig(hwnd, msg, wparam, lparam);
+        window_procs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(hwnd as isize));
+        return res;
+    }
+
+    if let Some(res) = crate::platform::win_taskbar::handle_window_message(hwnd, msg, wparam) {
+        return res;
+    }
+
+    let is_frameless = lookup_entry(hwnd).is_some_and(|e| e.frameless);
+    if !is_frameless {
+        return call_orig(hwnd, msg, wparam, lparam);
+    }
+
     match msg {
         WM_NCCALCSIZE => {
             if wparam != 0 && lparam != 0 {
@@ -276,14 +336,6 @@ unsafe extern "system" fn frameless_wndproc(
             hit
         }
         WM_ERASEBKGND => 1,
-        WM_NCDESTROY => {
-            let res = call_orig(hwnd, msg, wparam, lparam);
-            orig_procs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(hwnd as isize));
-            res
-        }
         _ => call_orig(hwnd, msg, wparam, lparam),
     }
 }

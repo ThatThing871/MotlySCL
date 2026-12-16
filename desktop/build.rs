@@ -9,6 +9,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/icon.png");
+    println!("cargo:rerun-if-changed=assets/taskbar_prev.ico");
+    println!("cargo:rerun-if-changed=assets/taskbar_play.ico");
+    println!("cargo:rerun-if-changed=assets/taskbar_pause.ico");
+    println!("cargo:rerun-if-changed=assets/taskbar_next.ico");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
@@ -39,7 +43,10 @@ fn main() {
                 println!("cargo:rustc-link-arg-bin=motly-scl=/DEPENDENTLOADFLAG:0x800");
             }
             Ok(s) => {
-                panic!("rc.exe failed with exit code {:?} while embedding app.rc", s.code());
+                panic!(
+                    "rc.exe failed with exit code {:?} while embedding app.rc",
+                    s.code()
+                );
             }
             Err(e) => {
                 panic!("failed to launch 'rc.exe' (Windows SDK) to embed app.rc: {e}");
@@ -79,7 +86,10 @@ fn main() {
             println!("cargo:rustc-link-arg-bin=motly-scl={}", obj_path.display());
         }
         Ok(s) => {
-            panic!("windres failed with exit code {:?} while embedding icon.ico", s.code());
+            panic!(
+                "windres failed with exit code {:?} while embedding icon.ico",
+                s.code()
+            );
         }
         Err(e) => {
             panic!("failed to launch '{windres}' to embed icon.ico: {e}");

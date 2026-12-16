@@ -5,9 +5,10 @@
 //!
 //! Adds Previous, Play/Pause, and Next buttons directly inside the Windows taskbar hover
 //! preview thumbnail via `ITaskbarList3::ThumbBarAddButtons` / `ThumbBarUpdateButtons`,
-//! handles `WM_COMMAND` (`THBN_CLICKED`) and `TaskbarButtonCreated` (including Explorer
-//! restarts) through a `SetWindowSubclass` hook that composes cleanly with both frameless
-//! (`win_frameless`) and native-chrome windows, and swaps Play <-> Pause icons dynamically.
+//! receives `WM_COMMAND` (`THBN_CLICKED`) and `TaskbarButtonCreated` (including Explorer
+//! restarts) through the shared WndProc in `win_frameless` (zero `comctl32` subclassing),
+//! and loads static multi-DPI `.ico` resources embedded via `assets/app.rc` with `LoadImageW`
+//! (zero runtime GDI bitmap/icon generation).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -19,34 +20,34 @@ use std::sync::{Arc, OnceLock};
 
 use crossbeam_channel::Sender;
 use windows_sys::core::{GUID, HRESULT};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HBITMAP,
-};
+use windows_sys::Win32::Foundation::{HMODULE, HWND, LRESULT, WPARAM};
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, THBF_ENABLED, THBN_CLICKED,
-    THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON,
+    THBF_ENABLED, THBN_CLICKED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DestroyIcon, IsWindowVisible, RegisterWindowMessageW, HICON, ICONINFO,
-    WM_COMMAND, WM_NCDESTROY,
+    GetSystemMetrics, IsWindowVisible, LoadImageW, RegisterWindowMessageW, HICON, IMAGE_ICON,
+    LR_SHARED, SM_CXSMICON, SM_CYSMICON, WM_COMMAND,
 };
 
 use crate::audio::headless::BgAction;
 use crate::audio::media_keys::MediaAction;
 use crate::i18n::Language;
 
-const TASKBAR_SUBCLASS_ID: usize = 0x4D54_4C59; // "MTLY"
-const ICON_SIDE: usize = 32;
-
 const BTN_PREV: u32 = 1;
 const BTN_PLAY_PAUSE: u32 = 2;
 const BTN_NEXT: u32 = 3;
+
+// Embedded static `.ico` resource IDs declared in `desktop/assets/app.rc` (> 1 so app icon ID `1`
+// always remains the primary executable icon in Explorer).
+const ICON_RES_PREV: u16 = 101;
+const ICON_RES_PLAY: u16 = 102;
+const ICON_RES_PAUSE: u16 = 103;
+const ICON_RES_NEXT: u16 = 104;
 
 const CLSID_TASKBAR_LIST: GUID = GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
 const IID_ITASKBAR_LIST3: GUID = GUID::from_u128(0xea1afb91_9e28_4b86_90e9_9e9f8a5eefaf);
@@ -144,19 +145,19 @@ struct TaskbarIcons {
 }
 
 impl TaskbarIcons {
-    fn create() -> Option<Self> {
-        let prev = create_hicon_from_bgra(&render_glyph_bgra(TaskbarGlyph::Previous));
-        let play = create_hicon_from_bgra(&render_glyph_bgra(TaskbarGlyph::Play));
-        let pause = create_hicon_from_bgra(&render_glyph_bgra(TaskbarGlyph::Pause));
-        let next = create_hicon_from_bgra(&render_glyph_bgra(TaskbarGlyph::Next));
+    fn load() -> Option<Self> {
+        let hinst: HMODULE = unsafe { GetModuleHandleW(std::ptr::null()) };
+        if hinst.is_null() {
+            return None;
+        }
+        let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+        let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+
+        let prev = load_embedded_icon(hinst, ICON_RES_PREV, cx, cy);
+        let play = load_embedded_icon(hinst, ICON_RES_PLAY, cx, cy);
+        let pause = load_embedded_icon(hinst, ICON_RES_PAUSE, cx, cy);
+        let next = load_embedded_icon(hinst, ICON_RES_NEXT, cx, cy);
         if prev.is_null() || play.is_null() || pause.is_null() || next.is_null() {
-            for icon in [prev, play, pause, next] {
-                if !icon.is_null() {
-                    unsafe {
-                        let _ = DestroyIcon(icon);
-                    }
-                }
-            }
             return None;
         }
         Some(Self {
@@ -166,15 +167,20 @@ impl TaskbarIcons {
             next,
         })
     }
+}
 
-    fn destroy(self) {
-        for icon in [self.prev, self.play, self.pause, self.next] {
-            if !icon.is_null() {
-                unsafe {
-                    let _ = DestroyIcon(icon);
-                }
-            }
-        }
+fn load_embedded_icon(hinst: HMODULE, res_id: u16, cx: i32, cy: i32) -> HICON {
+    // `LR_SHARED` returns a process-owned cached handle from the embedded static `.ico` resource;
+    // Microsoft docs mandate not passing `LR_SHARED` handles to `DestroyIcon`.
+    unsafe {
+        LoadImageW(
+            hinst,
+            std::ptr::without_provenance(usize::from(res_id)),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_SHARED,
+        )
     }
 }
 
@@ -194,9 +200,7 @@ struct HwndTaskbarState {
 
 impl HwndTaskbarState {
     fn release_resources(&mut self) {
-        if let Some(icons) = self.icons.take() {
-            icons.destroy();
-        }
+        self.icons = None;
         if let Some(com) = self.taskbar_com.take() {
             unsafe {
                 com.release();
@@ -230,8 +234,9 @@ pub struct TaskbarControls {
 }
 
 impl TaskbarControls {
-    /// Installs the `SetWindowSubclass` hook on `hwnd` (must be called on the UI thread,
-    /// ideally before the window's initial `set_visible(true)` so `TaskbarButtonCreated` is caught).
+    /// Registers taskbar thumbnail controls on `hwnd` using the shared `win_frameless` WndProc
+    /// (must be called on the UI thread, ideally before the window's initial `set_visible(true)`
+    /// so `TaskbarButtonCreated` is caught).
     pub fn install(
         hwnd: Option<*mut c_void>,
         action_tx: Sender<MediaAction>,
@@ -245,10 +250,7 @@ impl TaskbarControls {
         let hw: HWND = raw_hwnd;
         let _ = taskbar_button_created_msg();
 
-        let ok = unsafe {
-            SetWindowSubclass(hw, Some(taskbar_subclass_proc), TASKBAR_SUBCLASS_ID, 0) != 0
-        };
-        if !ok {
+        if !crate::platform::win_frameless::ensure_window_proc(raw_hwnd) {
             return None;
         }
 
@@ -330,15 +332,36 @@ impl Drop for TaskbarControls {
     fn drop(&mut self) {
         let removed = TASKBAR_STATES.with(|cell| cell.borrow_mut().remove(&self.hwnd_key));
         if let Some(mut st) = removed {
-            unsafe {
-                let _ = RemoveWindowSubclass(
-                    st.hwnd,
-                    Some(taskbar_subclass_proc),
-                    TASKBAR_SUBCLASS_ID,
-                );
-            }
             st.release_resources();
         }
+    }
+}
+
+/// Dispatches taskbar-related messages from the shared WndProc in `win_frameless`.
+/// Returns `Some(0)` when a `THBN_CLICKED` command was handled, or `None` to continue chaining.
+pub(crate) fn handle_window_message(hwnd: HWND, msg: u32, wparam: WPARAM) -> Option<LRESULT> {
+    let created_msg = taskbar_button_created_msg();
+    if created_msg != 0 && msg == created_msg {
+        init_and_add_buttons(hwnd);
+        return None;
+    }
+
+    if msg == WM_COMMAND {
+        if let Some(button_id) = decode_thumb_command_wparam(wparam) {
+            if dispatch_button_click(hwnd as isize, button_id) {
+                return Some(0);
+            }
+        }
+    }
+
+    None
+}
+
+/// Cleans up taskbar COM state when the main window receives `WM_NCDESTROY`.
+pub(crate) fn on_window_destroy(hwnd: HWND) {
+    let removed = TASKBAR_STATES.with(|cell| cell.borrow_mut().remove(&(hwnd as isize)));
+    if let Some(mut st) = removed {
+        st.release_resources();
     }
 }
 
@@ -396,7 +419,7 @@ fn ensure_com_and_icons(key: isize) -> Option<(TaskbarCom, HWND, [THUMBBUTTON; 3
 
     let icons = match existing_icons {
         Some(ic) => ic,
-        None => match TaskbarIcons::create() {
+        None => match TaskbarIcons::load() {
             Some(ic) => ic,
             None => {
                 if existing_com.is_none() {
@@ -413,9 +436,8 @@ fn ensure_com_and_icons(key: isize) -> Option<(TaskbarCom, HWND, [THUMBBUTTON; 3
     };
 
     // Persist newly created resources back into thread-local state, cleaning up any
-    // duplicate allocation if a nested COM message loop re-entered on the UI thread.
+    // duplicate COM allocation if a nested COM message loop re-entered on the UI thread.
     let mut leak_com = false;
-    let mut leak_icons = false;
     let committed = TASKBAR_STATES.with(|cell| {
         let mut map = cell.borrow_mut();
         let st = map.get_mut(&key)?;
@@ -427,17 +449,17 @@ fn ensure_com_and_icons(key: isize) -> Option<(TaskbarCom, HWND, [THUMBBUTTON; 3
         }
         if st.icons.is_none() {
             st.icons = Some(icons);
-        } else if existing_icons.is_none() {
-            leak_icons = true;
         }
-        Some((st.taskbar_com?, st.icons?, st.hwnd, st.is_playing, st.language))
+        Some((
+            st.taskbar_com?,
+            st.icons?,
+            st.hwnd,
+            st.is_playing,
+            st.language,
+        ))
     });
     if committed.is_none() {
         leak_com = existing_com.is_none();
-        leak_icons = existing_icons.is_none();
-    }
-    if leak_icons {
-        icons.destroy();
     }
     if leak_com {
         unsafe {
@@ -523,45 +545,16 @@ fn dispatch_button_click(key: isize, button_id: u32) -> bool {
     true
 }
 
-unsafe extern "system" fn taskbar_subclass_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    uid_subclass: usize,
-    _dw_ref_data: usize,
-) -> LRESULT {
-    if msg == WM_NCDESTROY {
-        let _ = RemoveWindowSubclass(hwnd, Some(taskbar_subclass_proc), uid_subclass);
-        let removed = TASKBAR_STATES.with(|cell| cell.borrow_mut().remove(&(hwnd as isize)));
-        if let Some(mut st) = removed {
-            st.release_resources();
-        }
-        return DefSubclassProc(hwnd, msg, wparam, lparam);
-    }
-
-    let created_msg = taskbar_button_created_msg();
-    if created_msg != 0 && msg == created_msg {
-        init_and_add_buttons(hwnd);
-        return DefSubclassProc(hwnd, msg, wparam, lparam);
-    }
-
-    if msg == WM_COMMAND {
-        if let Some(button_id) = decode_thumb_command_wparam(wparam) {
-            if dispatch_button_click(hwnd as isize, button_id) {
-                return 0;
-            }
-        }
-    }
-
-    DefSubclassProc(hwnd, msg, wparam, lparam)
-}
-
 fn tooltips_for(lang: Language) -> (&'static str, &'static str, &'static str, &'static str) {
     match lang {
         Language::Vietnamese => ("Bài trước", "Phát", "Tạm dừng", "Bài tiếp theo"),
         Language::German => ("Vorheriger Titel", "Abspielen", "Pause", "Nächster Titel"),
-        Language::Russian => ("Предыдущий трек", "Воспроизвести", "Пауза", "Следующий трек"),
+        Language::Russian => (
+            "Предыдущий трек",
+            "Воспроизвести",
+            "Пауза",
+            "Следующий трек",
+        ),
         Language::Spanish => ("Anterior", "Reproducir", "Pausar", "Siguiente"),
         Language::ChineseSimplified => ("上一首", "播放", "暂停", "下一首"),
         Language::English => ("Previous", "Play", "Pause", "Next"),
@@ -616,172 +609,6 @@ fn decode_thumb_button_id(button_id: u32) -> Option<MediaAction> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum TaskbarGlyph {
-    Previous,
-    Play,
-    Pause,
-    Next,
-}
-
-/// Renders a crisp 32x32 4x-supersampled white glyph in premultiplied BGRA byte order.
-fn render_glyph_bgra(glyph: TaskbarGlyph) -> Vec<u8> {
-    let mut pixels = vec![0u8; ICON_SIDE * ICON_SIDE * 4];
-    const SUB: usize = 2;
-    const INV_SUB: f32 = 1.0 / (SUB as f32);
-    const INV_SAMPLES: f32 = 1.0 / ((SUB * SUB) as f32);
-
-    for py in 0..ICON_SIDE {
-        for px in 0..ICON_SIDE {
-            let mut hits = 0u32;
-            for sy in 0..SUB {
-                for sx in 0..SUB {
-                    let x = px as f32 + (sx as f32 + 0.5) * INV_SUB;
-                    let y = py as f32 + (sy as f32 + 0.5) * INV_SUB;
-                    if glyph_contains(glyph, x, y) {
-                        hits += 1;
-                    }
-                }
-            }
-            if hits > 0 {
-                // Premultiplied white (RGB = alpha) for halo-free Windows taskbar compositing.
-                let alpha = (hits as f32 * INV_SAMPLES * 255.0).round() as u8;
-                let off = (py * ICON_SIDE + px) * 4;
-                pixels[off] = alpha;
-                pixels[off + 1] = alpha;
-                pixels[off + 2] = alpha;
-                pixels[off + 3] = alpha;
-            }
-        }
-    }
-    pixels
-}
-
-fn glyph_contains(glyph: TaskbarGlyph, x: f32, y: f32) -> bool {
-    match glyph {
-        TaskbarGlyph::Play => {
-            // Right-pointing triangle centered in 32x32
-            if !(9.5..=24.5).contains(&x) {
-                return false;
-            }
-            let t = (x - 9.5) / 15.0;
-            let half_h = 9.5 * (1.0 - t);
-            (y - 16.0).abs() <= half_h
-        }
-        TaskbarGlyph::Pause => {
-            let in_y = (7.0..=25.0).contains(&y);
-            let left_bar = (9.0..=13.5).contains(&x);
-            let right_bar = (18.5..=23.0).contains(&x);
-            in_y && (left_bar || right_bar)
-        }
-        TaskbarGlyph::Previous => {
-            let bar = (7.0..=10.0).contains(&x) && (7.5..=24.5).contains(&y);
-            let tri = if (11.5..=24.5).contains(&x) {
-                let t = (x - 11.5) / 13.0;
-                (y - 16.0).abs() <= 8.5 * t
-            } else {
-                false
-            };
-            bar || tri
-        }
-        TaskbarGlyph::Next => {
-            let bar = (22.0..=25.0).contains(&x) && (7.5..=24.5).contains(&y);
-            let tri = if (7.5..=20.5).contains(&x) {
-                let t = (x - 7.5) / 13.0;
-                (y - 16.0).abs() <= 8.5 * (1.0 - t)
-            } else {
-                false
-            };
-            bar || tri
-        }
-    }
-}
-
-fn create_hicon_from_bgra(bgra: &[u8]) -> HICON {
-    let expected = ICON_SIDE * ICON_SIDE * 4;
-    if bgra.len() != expected {
-        return std::ptr::null_mut();
-    }
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: ICON_SIDE as i32,
-            // Negative height creates a top-down DIB matching our row-major pixel buffer.
-            biHeight: -(ICON_SIDE as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        },
-        ..Default::default()
-    };
-
-    let mut bits_slot = MaybeUninit::<*mut c_void>::zeroed();
-    let hbm_color: HBITMAP = unsafe {
-        CreateDIBSection(
-            std::ptr::null_mut(),
-            &bmi,
-            DIB_RGB_COLORS,
-            bits_slot.as_mut_ptr(),
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    let bits_ptr = if !hbm_color.is_null() {
-        NonNull::new(unsafe { bits_slot.assume_init() })
-    } else {
-        None
-    };
-    let Some(bits_non_null) = bits_ptr else {
-        if !hbm_color.is_null() {
-            unsafe {
-                let _ = DeleteObject(hbm_color);
-            }
-        }
-        return std::ptr::null_mut();
-    };
-
-    unsafe {
-        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits_non_null.as_ptr().cast::<u8>(), expected);
-    }
-
-    // 1-bit monochrome AND mask (all zeros — alpha channel drives transparency).
-    let mask_bytes = [0u8; (ICON_SIDE * ICON_SIDE) / 8];
-    let hbm_mask: HBITMAP = unsafe {
-        CreateBitmap(
-            ICON_SIDE as i32,
-            ICON_SIDE as i32,
-            1,
-            1,
-            mask_bytes.as_ptr().cast::<c_void>(),
-        )
-    };
-    if hbm_mask.is_null() {
-        unsafe {
-            let _ = DeleteObject(hbm_color);
-        }
-        return std::ptr::null_mut();
-    }
-
-    let info = ICONINFO {
-        fIcon: 1,
-        xHotspot: 0,
-        yHotspot: 0,
-        hbmMask: hbm_mask,
-        hbmColor: hbm_color,
-    };
-    let hicon = unsafe { CreateIconIndirect(&info) };
-    unsafe {
-        let _ = DeleteObject(hbm_color);
-        let _ = DeleteObject(hbm_mask);
-    }
-    hicon
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,7 +643,10 @@ mod tests {
     #[test]
     fn tooltip_encoder_nul_terminates_and_bounds_long_strings() {
         let short = encode_tooltip_utf16("Play");
-        assert_eq!(&short[..5], &[b'P' as u16, b'l' as u16, b'a' as u16, b'y' as u16, 0]);
+        assert_eq!(
+            &short[..5],
+            &[b'P' as u16, b'l' as u16, b'a' as u16, b'y' as u16, 0]
+        );
         let long = "x".repeat(400);
         let encoded = encode_tooltip_utf16(&long);
         assert_eq!(encoded[259], 0);
@@ -824,22 +654,13 @@ mod tests {
     }
 
     #[test]
-    fn procedural_glyphs_render_non_empty_premultiplied_bgra() {
-        for glyph in [
-            TaskbarGlyph::Previous,
-            TaskbarGlyph::Play,
-            TaskbarGlyph::Pause,
-            TaskbarGlyph::Next,
-        ] {
-            let buf = render_glyph_bgra(glyph);
-            assert_eq!(buf.len(), ICON_SIDE * ICON_SIDE * 4);
-            let (pixels, rem) = buf.as_chunks::<4>();
-            assert!(rem.is_empty());
-            let lit = pixels.iter().filter(|px| px[3] > 0).count();
-            assert!(lit > 40, "glyph should have visible pixels");
-            assert!(pixels
-                .iter()
-                .all(|px| px[0] == px[3] && px[1] == px[3] && px[2] == px[3]));
+    fn embedded_icon_resource_ids_are_distinct_and_do_not_shadow_app_icon() {
+        let ids = [ICON_RES_PREV, ICON_RES_PLAY, ICON_RES_PAUSE, ICON_RES_NEXT];
+        assert!(ids.iter().all(|&id| id > 1));
+        for (i, &a) in ids.iter().enumerate() {
+            for &b in &ids[i + 1..] {
+                assert_ne!(a, b);
+            }
         }
     }
 }
