@@ -67,8 +67,8 @@ use crate::history::{
 use crate::i18n::{
     added_to_queue_toast, audio_output_toast, bookmarks_imported_toast, cast_connect_failed_toast,
     cast_connected_toast, cleared_cache_toast, imported_playlist_toast, play_next_toast,
-    playback_failed_toast, signed_in_oauth_toast, signed_in_toast, tr, update_available_label,
-    wrapped_export_failed_toast, wrapped_export_saved_toast,
+    playback_failed_toast, signed_in_oauth_toast, signed_in_toast, skipped_unplayable_track_toast,
+    tr, update_available_label, wrapped_export_failed_toast, wrapped_export_saved_toast,
 };
 use crate::library_cache::{clear_library_cache, load_library_cache, save_library_cache_refs};
 use crate::models::{
@@ -221,6 +221,8 @@ pub struct MotlyApp {
     /// Stores indices rather than cloning `Track` items on every frame.
     likes_filtered_cache: LikesFilterCache,
     likes_next_href: Option<String>,
+    likes_last_append_href: Option<String>,
+    likes_empty_append_pages: u8,
     likes_busy: bool,
     likes_error: Option<String>,
 
@@ -268,11 +270,16 @@ pub struct MotlyApp {
     lyrics_gen: u64,
     lyrics_error: Option<String>,
 
-    // Floating Miniplayer
+    // Floating Miniplayer & window geometry
     miniplayer_mode: bool,
     miniplayer_layout: MiniplayerLayout,
     prev_window_size: [f32; 2],
+    prev_window_pos: Option<[i32; 2]>,
     prev_window_maximized: bool,
+    was_maximized_before_minimize: bool,
+    miniplayer_pos: Option<[i32; 2]>,
+    miniplayer_last_applied_pos: Option<[i32; 2]>,
+    miniplayer_sync_grace_frames: u8,
 
     // 3rd-party Playlist Importer
     import_open: bool,
@@ -319,6 +326,8 @@ pub struct MotlyApp {
     update_status_msg: Option<String>,
     shuffle: bool,
     repeat: RepeatMode,
+    auto_skip_unplayable: bool,
+    consecutive_unplayable_skips: usize,
     current_quality: Option<StreamQuality>,
     active_load_gen: u64,
     is_buffering: bool,
@@ -537,6 +546,11 @@ impl MotlyApp {
         let crash_log_path_str = crash_log_path.display().to_string();
 
         let initial_discord_id = config.discord_client_id.clone().unwrap_or_default();
+        let initial_prev_window_size = config
+            .window_size
+            .and_then(crate::platform::window_geometry::sanitize_window_size)
+            .unwrap_or(crate::platform::window_geometry::DEFAULT_WINDOW_SIZE);
+        let initial_window_maximized = config.window_maximized;
 
         let mut app = Self {
             rt,
@@ -633,6 +647,8 @@ impl MotlyApp {
             likes_filter: String::new(),
             likes_filtered_cache: None,
             likes_next_href: None,
+            likes_last_append_href: None,
+            likes_empty_append_pages: 0,
             likes_busy: false,
             likes_error: None,
             playlists: initial_playlists,
@@ -672,8 +688,13 @@ impl MotlyApp {
             lyrics_error: None,
             miniplayer_mode: false,
             miniplayer_layout: MiniplayerLayout::Card,
-            prev_window_size: [1180.0, 760.0],
-            prev_window_maximized: false,
+            prev_window_size: initial_prev_window_size,
+            prev_window_pos: None,
+            prev_window_maximized: initial_window_maximized,
+            was_maximized_before_minimize: initial_window_maximized,
+            miniplayer_pos: None,
+            miniplayer_last_applied_pos: None,
+            miniplayer_sync_grace_frames: 2,
             import_open: false,
             import_input: String::new(),
             import_name: String::new(),
@@ -715,6 +736,8 @@ impl MotlyApp {
             update_status_msg: None,
             shuffle: false,
             repeat: RepeatMode::Off,
+            auto_skip_unplayable: false,
+            consecutive_unplayable_skips: 0,
             current_quality: None,
             active_load_gen: 0,
             is_buffering: false,
@@ -837,6 +860,9 @@ impl MotlyApp {
             &self.queue,
             self.queue_index,
             self.repeat,
+            self.shuffle,
+            self.auto_skip_unplayable,
+            self.consecutive_unplayable_skips,
             self.config.prefer_hq,
             self.config.audio_cache_limit_mb,
             transitions_enabled,
@@ -1240,7 +1266,12 @@ impl MotlyApp {
         let _ = store.save_sync(&self.cfg_path);
     }
 
-    fn apply_feature_flags(&mut self, ctx: &egui::Context, trim_os_memory: bool) {
+    fn apply_feature_flags(
+        &mut self,
+        ctx: &egui::Context,
+        window: &Window,
+        trim_os_memory: bool,
+    ) {
         set_backdrop_effects_enabled(self.config.enable_backdrop_effects);
         if !self.config.enable_backdrop_effects {
             self.backdrop.release_texture();
@@ -1374,7 +1405,7 @@ impl MotlyApp {
             .set_normalize_volume(self.config.enable_normalization && self.config.normalize_volume);
 
         if !self.config.enable_miniplayer && self.miniplayer_mode {
-            self.toggle_miniplayer(ctx);
+            self.toggle_miniplayer(ctx, window);
         }
 
         if !self.config.enable_playlist_import {
@@ -1625,7 +1656,8 @@ impl NativeApp for MotlyApp {
         self.audio.is_background_playback_active()
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, window: &Window) {
+        self.persist_window_geometry_on_exit(window);
         self.flush_progress_sync_on_exit();
         self.presence.shutdown();
         self.audio.stop();
@@ -1633,10 +1665,11 @@ impl NativeApp for MotlyApp {
         crate::platform::macos_app::set_playback_activity(false);
     }
 
-    fn update(&mut self, ctx: &egui::Context, _window: &Window) {
+    fn update(&mut self, ctx: &egui::Context, window: &Window) {
         if self.window_hidden.load(Ordering::Acquire) {
             return;
         }
+        self.track_window_geometry(window);
 
         // macOS: AppKit throws if the main menu is replaced while it is still
         // inside `applicationDidFinishLaunching`, so the Window menu is added on
@@ -1765,7 +1798,7 @@ impl NativeApp for MotlyApp {
                 && ctx.input(|i| miniplayer_chord(&i.modifiers) && i.key_pressed(egui::Key::M)))
                 || (self.miniplayer_mode && ctx.input(|i| i.key_pressed(egui::Key::Escape)))
             {
-                self.toggle_miniplayer(ctx);
+                self.toggle_miniplayer(ctx, window);
             } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 if self.shortcuts_open {
                     self.shortcuts_open = false;
@@ -1916,10 +1949,10 @@ impl NativeApp for MotlyApp {
                 self.toggle_like(ctx, tid, liked);
             }
             if mini_action.toggle_shade {
-                self.toggle_miniplayer_shade(ctx);
+                self.toggle_miniplayer_shade(ctx, window);
             }
             if mini_action.exit_miniplayer {
-                self.toggle_miniplayer(ctx);
+                self.toggle_miniplayer(ctx, window);
             }
             if snap.is_playing {
                 ctx.request_repaint_after(Duration::from_millis(if window_focused {
@@ -2061,7 +2094,7 @@ impl NativeApp for MotlyApp {
             }
         }
         if bar_action.toggle_miniplayer {
-            self.toggle_miniplayer(ctx);
+            self.toggle_miniplayer(ctx, window);
         }
         if bar_action.toggle_queue_drawer {
             self.queue_drawer_open = !self.queue_drawer_open;
@@ -2463,6 +2496,8 @@ impl NativeApp for MotlyApp {
         if let Some(list) = main_action.play_all_list {
             if !list.is_empty() {
                 self.queue = list;
+                self.consecutive_unplayable_skips = 0;
+                self.auto_skip_unplayable = true;
                 self.play_queue_at_opts(0, false);
             }
         }
@@ -2474,6 +2509,8 @@ impl NativeApp for MotlyApp {
                 self.queue = list;
                 self.queue_index = None;
                 self.shuffle = true;
+                self.consecutive_unplayable_skips = 0;
+                self.auto_skip_unplayable = true;
                 self.shuffle_upcoming_queue();
                 self.play_queue_at_opts(0, false);
             }
@@ -2585,7 +2622,7 @@ impl NativeApp for MotlyApp {
             self.toggle_settings(SettingsTab::Account);
         }
         if main_action.toggle_miniplayer {
-            self.toggle_miniplayer(ctx);
+            self.toggle_miniplayer(ctx, window);
         }
         if main_action.start_browser_oauth && !self.auth_busy {
             self.enter_settings(SettingsTab::Account);
@@ -2800,7 +2837,7 @@ impl NativeApp for MotlyApp {
             self.show_toast(ctx, ToastKind::Error, s.eq_preset_name_taken);
         }
         if st.features_changed {
-            self.apply_feature_flags(ctx, st.trim_ram_now);
+            self.apply_feature_flags(ctx, window, st.trim_ram_now);
         }
         if st.ultra_lite_toast {
             let msg = tr(self.config.language).toast_ultra_lite_on;

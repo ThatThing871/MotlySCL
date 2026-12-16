@@ -996,6 +996,17 @@ pub fn play_next_toast(lang: Language, title: &str) -> String {
     }
 }
 
+pub fn skipped_unplayable_track_toast(lang: Language, title: &str) -> String {
+    match lang {
+        Language::English => format!("Skipped unplayable Go+ track: {title}"),
+        Language::Vietnamese => format!("Đã bỏ qua bài Go+ không phát được: {title}"),
+        Language::German => format!("Nicht abspielbaren Go+-Titel übersprungen: {title}"),
+        Language::Russian => format!("Пропущен недоступный трек Go+: {title}"),
+        Language::Spanish => format!("Se omitió pista Go+ no reproducible: {title}"),
+        Language::ChineseSimplified => format!("已跳过无法播放的 Go+ 曲目：{title}"),
+    }
+}
+
 pub fn sleep_remaining_label(lang: Language, secs: u64) -> String {
     let mins = secs / 60;
     let rem = secs % 60;

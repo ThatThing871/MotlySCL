@@ -252,6 +252,8 @@ impl MotlyApp {
         self.likes_rev = self.likes_rev.wrapping_add(1);
         self.likes_filtered_cache = None;
         self.likes_next_href = None;
+        self.likes_last_append_href = None;
+        self.likes_empty_append_pages = 0;
         self.likes_busy = false;
         self.like_toggle_gens.clear();
         self.like_toggle_gens.shrink_to_fit();

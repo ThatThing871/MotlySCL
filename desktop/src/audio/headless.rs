@@ -84,6 +84,9 @@ struct SharedInner {
     queue: Vec<Track>,
     queue_index: Option<usize>,
     repeat: RepeatMode,
+    shuffle: bool,
+    auto_skip_unplayable: bool,
+    consecutive_unplayable_skips: usize,
     prefer_hq: bool,
     cache_limit_mb: u64,
     transitions_enabled: bool,
@@ -190,6 +193,9 @@ impl HeadlessController {
         queue: &[Track],
         queue_index: Option<usize>,
         repeat: RepeatMode,
+        shuffle: bool,
+        auto_skip_unplayable: bool,
+        consecutive_unplayable_skips: usize,
         prefer_hq: bool,
         cache_limit_mb: u64,
         transitions_enabled: bool,
@@ -208,6 +214,9 @@ impl HeadlessController {
         }
         g.queue_index = queue_index;
         g.repeat = repeat;
+        g.shuffle = shuffle;
+        g.auto_skip_unplayable = auto_skip_unplayable;
+        g.consecutive_unplayable_skips = consecutive_unplayable_skips;
         g.prefer_hq = prefer_hq;
         g.cache_limit_mb = cache_limit_mb;
         g.transitions_enabled = transitions_enabled;
@@ -477,7 +486,8 @@ fn handle_bg_action(
                 false,
             );
             let next_idx = {
-                let g = state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                g.auto_skip_unplayable = true;
                 if g.queue.is_empty() {
                     None
                 } else if g.repeat == RepeatMode::One {
@@ -530,6 +540,7 @@ fn handle_bg_action(
                     g.is_buffering = false;
                     g.quality = Some(quality);
                     g.load_error = None;
+                    g.consecutive_unplayable_skips = 0;
                     g.is_preview = quality.is_preview();
                     g.dirty = true;
                     let track = g.queue_index.and_then(|i| g.queue.get(i)).cloned();
@@ -557,31 +568,67 @@ fn handle_bg_action(
             }
         }
         BgAction::TrackLoadFailed { generation, error } => {
-            let became_failed = {
+            enum FailOutcome {
+                Stale,
+                SkipTo(usize),
+                Failed,
+            }
+            let outcome = {
                 let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-                if generation >= g.active_load_gen {
+                if generation < g.active_load_gen {
+                    FailOutcome::Stale
+                } else {
                     g.active_load_gen = generation;
                     g.is_buffering = false;
-                    g.load_error = Some(error);
-                    g.dirty = true;
-                    true
-                } else {
-                    false
+                    let cur_track = g.queue_index.and_then(|i| g.queue.get(i));
+                    let can_skip = g.auto_skip_unplayable
+                        && crate::audio::skip::is_unplayable_track_error(cur_track, &error);
+                    if can_skip {
+                        if let Some(next_idx) = crate::audio::skip::next_skip_index(
+                            g.queue.len(),
+                            g.queue_index,
+                            g.repeat,
+                            g.shuffle,
+                            g.consecutive_unplayable_skips,
+                        ) {
+                            g.consecutive_unplayable_skips += 1;
+                            g.load_error = None;
+                            g.dirty = true;
+                            FailOutcome::SkipTo(next_idx)
+                        } else {
+                            g.consecutive_unplayable_skips = 0;
+                            g.auto_skip_unplayable = false;
+                            g.load_error = Some(error);
+                            g.dirty = true;
+                            FailOutcome::Failed
+                        }
+                    } else {
+                        g.consecutive_unplayable_skips = 0;
+                        g.load_error = Some(error);
+                        g.dirty = true;
+                        FailOutcome::Failed
+                    }
                 }
             };
-            if became_failed {
-                let snap = audio.snapshot();
-                if !snap.is_playing {
-                    media.set_playback(false, snap.position_secs);
-                    sync_tray(current_tray_meta(state), false);
-                    let (track, is_preview, artwork_off) = current_presence_state(state);
-                    presence.update_playback(
-                        track.as_ref(),
-                        false,
-                        snap.position_secs,
-                        is_preview,
-                        artwork_off,
-                    );
+            match outcome {
+                FailOutcome::Stale => {}
+                FailOutcome::SkipTo(next_idx) => {
+                    play_index_locked(state, next_idx, client, audio, media, presence, sync_tray);
+                }
+                FailOutcome::Failed => {
+                    let snap = audio.snapshot();
+                    if !snap.is_playing {
+                        media.set_playback(false, snap.position_secs);
+                        sync_tray(current_tray_meta(state), false);
+                        let (track, is_preview, artwork_off) = current_presence_state(state);
+                        presence.update_playback(
+                            track.as_ref(),
+                            false,
+                            snap.position_secs,
+                            is_preview,
+                            artwork_off,
+                        );
+                    }
                 }
             }
         }
@@ -608,6 +655,7 @@ fn handle_bg_action(
                     g.is_buffering = false;
                     g.quality = Some(quality);
                     g.load_error = None;
+                    g.consecutive_unplayable_skips = 0;
                     g.is_preview = quality.is_preview();
                     g.dirty = true;
                     let tr_opt = g.queue.get(idx).cloned();

@@ -1861,8 +1861,39 @@ pub fn render_track_grid(
     hit
 }
 
+/// Vertical scroll distance (in logical points) from the bottom edge of a virtualized track
+/// list / grid / wave stream at which infinite scroll triggers loading the next page.
+pub const INFINITE_SCROLL_THRESHOLD_PX: f32 = 360.0;
+
+/// Outcome returned by [`render_tracks_virtualized`] across List, Grid, and Wave layouts.
+#[derive(Default)]
+pub struct VirtualizedTracksResult {
+    pub hit: Option<(usize, TrackRowAction)>,
+    pub load_more_clicked: bool,
+    pub near_bottom: bool,
+}
+
+/// Returns `true` when the user has scrolled down and the remaining content below the visible
+/// viewport is within `threshold_px` logical points.
+pub(crate) fn is_scroll_near_bottom(
+    offset_y: f32,
+    viewport_h: f32,
+    content_h: f32,
+    threshold_px: f32,
+) -> bool {
+    if !offset_y.is_finite()
+        || !viewport_h.is_finite()
+        || !content_h.is_finite()
+        || viewport_h <= 0.0
+        || content_h <= 0.0
+    {
+        return false;
+    }
+    let remaining = content_h - (offset_y + viewport_h);
+    offset_y > 1.0 && remaining <= threshold_px
+}
+
 /// Renders a virtualized, zero-clone multi-column track grid inside its own `ScrollArea::show_rows`.
-/// Returns `(first_triggered_item_action, load_more_clicked)`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_track_grid_virtualized<'a, F>(
     ui: &mut Ui,
@@ -1878,7 +1909,7 @@ pub fn render_track_grid_virtualized<'a, F>(
     lang: Language,
     load_more_label: Option<&str>,
     load_more_busy: bool,
-) -> (Option<(usize, TrackRowAction)>, bool)
+) -> VirtualizedTracksResult
 where
     F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>)>,
 {
@@ -1887,10 +1918,11 @@ where
     let total_rows = grid_rows + usize::from(load_more_label.is_some());
     let mut hit: Option<(usize, TrackRowAction)> = None;
     let mut load_more_clicked = false;
+    let mut near_bottom = false;
 
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = gap;
-        ScrollArea::vertical()
+        let scroll_out = ScrollArea::vertical()
             .id_salt(scroll_id)
             .auto_shrink([false, false])
             .show_rows(ui, card_h, total_rows, |ui, row_range| {
@@ -1937,9 +1969,19 @@ where
                     });
                 }
             });
+        near_bottom = is_scroll_near_bottom(
+            scroll_out.state.offset.y,
+            scroll_out.inner_rect.height(),
+            scroll_out.content_size.y,
+            INFINITE_SCROLL_THRESHOLD_PX,
+        );
     });
 
-    (hit, load_more_clicked)
+    VirtualizedTracksResult {
+        hit,
+        load_more_clicked,
+        near_bottom,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1958,7 +2000,7 @@ fn render_track_list_virtualized<'a, F>(
     lang: Language,
     load_more_label: Option<&str>,
     load_more_busy: bool,
-) -> (Option<(usize, TrackRowAction)>, bool)
+) -> VirtualizedTracksResult
 where
     F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
 {
@@ -1967,7 +2009,7 @@ where
     let mut hit: Option<(usize, TrackRowAction)> = None;
     let mut load_more_clicked = false;
 
-    ScrollArea::vertical()
+    let scroll_out = ScrollArea::vertical()
         .id_salt(scroll_id)
         .auto_shrink([false, false])
         .show_rows(ui, row_h, total_rows, |ui, row_range| {
@@ -2011,8 +2053,18 @@ where
             }
             ui.add_space(16.0);
         });
+    let near_bottom = is_scroll_near_bottom(
+        scroll_out.state.offset.y,
+        scroll_out.inner_rect.height(),
+        scroll_out.content_size.y,
+        INFINITE_SCROLL_THRESHOLD_PX,
+    );
 
-    (hit, load_more_clicked)
+    VirtualizedTracksResult {
+        hit,
+        load_more_clicked,
+        near_bottom,
+    }
 }
 
 /// Unified virtualized List / Grid / Wave dispatcher (`ScrollArea::show_rows`, zero track clones)
@@ -2036,7 +2088,7 @@ pub fn render_tracks_virtualized<'a, F>(
     lang: Language,
     load_more_label: Option<&str>,
     load_more_busy: bool,
-) -> (Option<(usize, TrackRowAction)>, bool)
+) -> VirtualizedTracksResult
 where
     F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
 {
@@ -2461,5 +2513,21 @@ mod tests {
         assert_eq!(effective_track_like(&track), (false, 100));
         assert_eq!(effective_profile_likes_delta(7), 0);
         FRAME_PENDING_LIKES.with(|s| assert_eq!(s.borrow().capacity(), 0));
+    }
+
+    #[test]
+    fn infinite_scroll_near_bottom_requires_scroll_and_threshold() {
+        // Top of list (not yet scrolled) does not auto-fire even on short lists.
+        assert!(!is_scroll_near_bottom(0.0, 600.0, 800.0, 360.0));
+        // Mid-list with plenty of content left below viewport.
+        assert!(!is_scroll_near_bottom(200.0, 600.0, 2000.0, 360.0));
+        // Within 360px of bottom after scrolling down -> triggers!
+        assert!(is_scroll_near_bottom(1050.0, 600.0, 2000.0, 360.0));
+        // Exactly at bottom -> triggers!
+        assert!(is_scroll_near_bottom(1400.0, 600.0, 2000.0, 360.0));
+        // Invalid / non-finite / empty dimensions never trigger.
+        assert!(!is_scroll_near_bottom(f32::NAN, 600.0, 2000.0, 360.0));
+        assert!(!is_scroll_near_bottom(100.0, 0.0, 2000.0, 360.0));
+        assert!(!is_scroll_near_bottom(100.0, 600.0, 0.0, 360.0));
     }
 }

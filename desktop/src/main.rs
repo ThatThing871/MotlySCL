@@ -296,10 +296,20 @@ fn main() -> Result<(), String> {
     let frameless_win = (cfg!(target_os = "windows") && cfg.frameless_titlebar)
         || (cfg!(feature = "demo-capture") && std::env::var_os("MOTLY_DEMO_VIEW").is_some());
 
+    let initial_window_size = if demo_capture_active {
+        platform::window_geometry::DEFAULT_WINDOW_SIZE
+    } else {
+        cfg.window_size
+            .and_then(platform::window_geometry::sanitize_window_size)
+            .unwrap_or(platform::window_geometry::DEFAULT_WINDOW_SIZE)
+    };
+    let initial_window_maximized = !demo_capture_active && cfg.window_maximized;
+
     let win_cfg = platform::NativeWindowConfig {
         title: "MotlySCL".to_string(),
-        inner_size: [1180.0, 760.0],
-        min_inner_size: [620.0, 400.0],
+        inner_size: initial_window_size,
+        min_inner_size: platform::window_geometry::MIN_WINDOW_SIZE,
+        maximized: initial_window_maximized,
         decorations: !frameless_win,
         icon_rgba: load_window_icon(),
     };

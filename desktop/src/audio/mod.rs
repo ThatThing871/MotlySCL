@@ -10,6 +10,7 @@ pub mod loudness;
 pub mod media_keys;
 pub mod output;
 pub mod pitch;
+pub mod skip;
 pub mod transition;
 
 pub use engine::{

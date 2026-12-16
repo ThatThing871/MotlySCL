@@ -1336,7 +1336,7 @@ fn render_likes_tab(
     }
 
     let load_more_label = has_more.then_some(if busy { s.loading } else { s.load_more_likes });
-    let (hit, load_more_clicked) = render_tracks_virtualized(
+    let virt = render_tracks_virtualized(
         ui,
         *track_layout,
         "motly_likes_virt_scroll",
@@ -1360,7 +1360,7 @@ fn render_likes_tab(
         load_more_label,
         busy,
     );
-    if let Some((display_idx, r)) = hit {
+    if let Some((display_idx, r)) = virt.hit {
         if let Some((orig_idx, track)) = visible_indices
             .get(display_idx)
             .and_then(|&orig_idx| tracks.get(orig_idx).map(|track| (orig_idx, track)))
@@ -1377,7 +1377,9 @@ fn render_likes_tab(
             });
         }
     }
-    if load_more_clicked {
+    let auto_load_more =
+        virt.near_bottom && has_more && !busy && error.is_none() && filter.trim().is_empty();
+    if virt.load_more_clicked || auto_load_more {
         action.load_more_likes = true;
     }
 }

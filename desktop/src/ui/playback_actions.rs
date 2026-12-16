@@ -50,6 +50,8 @@ impl MotlyApp {
         list: Vec<Track>,
         explicit_start_secs: Option<f64>,
     ) {
+        self.consecutive_unplayable_skips = 0;
+        self.auto_skip_unplayable = self.shuffle;
         // When picking a single song from Search results, queue only that song and
         // auto-populate SoundCloud Related Tracks ("Track Radio") instead of 25 search duplicates.
         if !self.profile_view_open
@@ -69,7 +71,14 @@ impl MotlyApp {
     }
 
     pub(super) fn play_queue_at(&mut self, index: usize) {
+        self.consecutive_unplayable_skips = 0;
+        self.auto_skip_unplayable = self.shuffle;
         self.play_queue_at_opts(index, true);
+    }
+
+    pub(super) fn play_queue_at_auto_skip(&mut self, index: usize) {
+        self.auto_skip_unplayable = true;
+        self.play_queue_at_opts(index, false);
     }
 
     pub(super) fn play_queue_at_opts(&mut self, index: usize, allow_resume: bool) {
@@ -304,6 +313,8 @@ impl MotlyApp {
         self.queue.clear();
         self.queue.shrink_to_fit();
         self.queue_index = None;
+        self.auto_skip_unplayable = false;
+        self.consecutive_unplayable_skips = 0;
         self.active_track_meta = None;
         self.restored_resume_secs = None;
         self.current_quality = None;
@@ -343,28 +354,158 @@ impl MotlyApp {
         self.sync_headless();
     }
 
-    pub(super) fn toggle_miniplayer(&mut self, ctx: &egui::Context) {
+    pub(super) fn track_window_geometry(&mut self, window: &Window) {
+        if self.miniplayer_sync_grace_frames > 0 {
+            self.miniplayer_sync_grace_frames -= 1;
+            return;
+        }
+        if window.is_minimized() == Some(true) {
+            return;
+        }
+        if self.miniplayer_mode {
+            if let Ok(pos) = window.outer_position() {
+                let cur = [pos.x, pos.y];
+                if self.miniplayer_last_applied_pos != Some(cur) {
+                    self.miniplayer_pos = Some(cur);
+                    self.miniplayer_last_applied_pos = Some(cur);
+                }
+            }
+        } else {
+            let is_max = crate::platform::window_geometry::is_window_actually_maximized(window);
+            self.was_maximized_before_minimize = is_max;
+            if !is_max {
+                let scale = window.scale_factor().max(1.0) as f32;
+                let inner = window.inner_size();
+                if let Some(sz) = crate::platform::window_geometry::sanitize_window_size([
+                    inner.width as f32 / scale,
+                    inner.height as f32 / scale,
+                ]) {
+                    self.prev_window_size = sz;
+                }
+                if let Ok(pos) = window.outer_position() {
+                    self.prev_window_pos = Some([pos.x, pos.y]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn persist_window_geometry_on_exit(&mut self, window: &Window) {
+        let (final_size, final_max) = if self.miniplayer_mode {
+            (self.prev_window_size, self.prev_window_maximized)
+        } else {
+            let is_max = crate::platform::window_geometry::should_persist_maximized(
+                window,
+                self.was_maximized_before_minimize,
+            );
+            let mut size = self.prev_window_size;
+            if !is_max && window.is_minimized() != Some(true) {
+                let scale = window.scale_factor().max(1.0) as f32;
+                let inner = window.inner_size();
+                if let Some(sz) = crate::platform::window_geometry::sanitize_window_size([
+                    inner.width as f32 / scale,
+                    inner.height as f32 / scale,
+                ]) {
+                    size = sz;
+                }
+            }
+            (size, is_max)
+        };
+        if self.config.window_size != Some(final_size) || self.config.window_maximized != final_max
+        {
+            self.config.window_size = Some(final_size);
+            self.config.window_maximized = final_max;
+            self.save_config();
+        }
+    }
+
+    pub(super) fn toggle_miniplayer(&mut self, ctx: &egui::Context, window: &Window) {
+        use crate::platform::window_geometry;
+
         if !self.miniplayer_mode && !self.config.enable_miniplayer {
             return;
         }
+        let scale = window.scale_factor().max(1.0) as f32;
+        let zoom = ctx.zoom_factor().max(0.25);
+        let ppp = scale * zoom;
+
         self.miniplayer_mode = !self.miniplayer_mode;
         if self.miniplayer_mode {
-            self.prev_window_maximized = crate::ui::titlebar::is_window_maximized();
-            let cur = ctx.content_rect().size();
-            if cur.x >= 600.0 && cur.y >= 400.0 {
-                self.prev_window_size = [cur.x, cur.y];
+            let is_max = window_geometry::is_window_actually_maximized(window);
+            self.prev_window_maximized = is_max;
+            if !is_max && window.is_minimized() != Some(true) {
+                let inner = window.inner_size();
+                if let Some(sz) = window_geometry::sanitize_window_size([
+                    inner.width as f32 / scale,
+                    inner.height as f32 / scale,
+                ]) {
+                    self.prev_window_size = sz;
+                }
+                if let Ok(pos) = window.outer_position() {
+                    self.prev_window_pos = Some([pos.x, pos.y]);
+                }
+            } else {
+                #[cfg(target_os = "windows")]
+                if self.prev_window_pos.is_none() {
+                    self.prev_window_pos = window_geometry::windows_normal_outer_pos_px(window);
+                }
             }
+
             let (min_sz, def_sz) = self.miniplayer_layout.window_sizes();
+            let mini_px = [
+                (def_sz.x * scale).round() as i32,
+                (def_sz.y * scale).round() as i32,
+            ];
+            let target_pos_px = match (self.miniplayer_pos, window_geometry::current_work_area_px(window)) {
+                (Some(saved), Some(work)) => {
+                    Some(window_geometry::clamp_pos_to_work_area(saved, mini_px, work))
+                }
+                (Some(saved), None) => Some(saved),
+                (None, Some(work)) => {
+                    let margin_px =
+                        (window_geometry::MINIPLAYER_WORK_AREA_MARGIN_PT * scale).round() as i32;
+                    Some(window_geometry::compute_miniplayer_corner_pos(
+                        work, mini_px, margin_px,
+                    ))
+                }
+                (None, None) => None,
+            };
+
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
             if !self.frameless {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_sz));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(def_sz));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                min_sz.x / zoom,
+                min_sz.y / zoom,
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                def_sz.x / zoom,
+                def_sz.y / zoom,
+            )));
+            if let Some([tx, ty]) = target_pos_px {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                    tx as f32 / ppp,
+                    ty as f32 / ppp,
+                )));
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::AlwaysOnTop,
             ));
+            self.miniplayer_last_applied_pos = target_pos_px;
+            self.miniplayer_sync_grace_frames = 3;
         } else {
+            if self.miniplayer_sync_grace_frames == 0 && window.is_minimized() != Some(true) {
+                if let Ok(pos) = window.outer_position() {
+                    let cur = [pos.x, pos.y];
+                    if self.miniplayer_last_applied_pos != Some(cur) {
+                        self.miniplayer_pos = Some(cur);
+                    }
+                }
+            }
+            let restore_max = self.prev_window_maximized;
+            self.prev_window_maximized = false;
+            self.was_maximized_before_minimize = restore_max;
+
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::Normal,
             ));
@@ -372,29 +513,64 @@ impl MotlyApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
-                MiniplayerLayout::FULL_MIN_SIZE[0],
-                MiniplayerLayout::FULL_MIN_SIZE[1],
+                MiniplayerLayout::FULL_MIN_SIZE[0] / zoom,
+                MiniplayerLayout::FULL_MIN_SIZE[1] / zoom,
             )));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                self.prev_window_size[0],
-                self.prev_window_size[1],
+                self.prev_window_size[0] / zoom,
+                self.prev_window_size[1] / zoom,
             )));
-            if self.prev_window_maximized {
-                self.prev_window_maximized = false;
+            if let Some([px, py]) = self.prev_window_pos {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                    px as f32 / ppp,
+                    py as f32 / ppp,
+                )));
+            }
+            if restore_max {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
+            self.miniplayer_sync_grace_frames = 3;
         }
         ctx.clear_animations();
     }
 
-    pub(super) fn toggle_miniplayer_shade(&mut self, ctx: &egui::Context) {
+    pub(super) fn toggle_miniplayer_shade(&mut self, ctx: &egui::Context, window: &Window) {
+        use crate::platform::window_geometry;
+
         if !self.miniplayer_mode {
             return;
         }
+        let scale = window.scale_factor().max(1.0) as f32;
+        let zoom = ctx.zoom_factor().max(0.25);
+        let ppp = scale * zoom;
         self.miniplayer_layout = self.miniplayer_layout.toggled();
         let (min_sz, def_sz) = self.miniplayer_layout.window_sizes();
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_sz));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(def_sz));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+            min_sz.x / zoom,
+            min_sz.y / zoom,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            def_sz.x / zoom,
+            def_sz.y / zoom,
+        )));
+        if let (Ok(pos), Some(work)) = (
+            window.outer_position(),
+            window_geometry::current_work_area_px(window),
+        ) {
+            let new_px = [
+                (def_sz.x * scale).round() as i32,
+                (def_sz.y * scale).round() as i32,
+            ];
+            let clamped = window_geometry::clamp_pos_to_work_area([pos.x, pos.y], new_px, work);
+            if clamped != [pos.x, pos.y] {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                    clamped[0] as f32 / ppp,
+                    clamped[1] as f32 / ppp,
+                )));
+                self.miniplayer_last_applied_pos = Some(clamped);
+                self.miniplayer_sync_grace_frames = 2;
+            }
+        }
         ctx.clear_animations();
     }
 
@@ -403,6 +579,7 @@ impl MotlyApp {
             return;
         }
         if from_ended {
+            self.auto_skip_unplayable = true;
             let snap = self.audio.snapshot();
             self.persist_current_progress(
                 snap.duration_secs,
@@ -417,6 +594,8 @@ impl MotlyApp {
                     return;
                 }
             }
+        } else if self.shuffle {
+            self.auto_skip_unplayable = true;
         }
         let next_idx = match self.queue_index {
             Some(i) if i + 1 < self.queue.len() => Some(i + 1),
@@ -434,6 +613,7 @@ impl MotlyApp {
         if self.queue.is_empty() {
             return;
         }
+        self.consecutive_unplayable_skips = 0;
         let snap = self.audio.snapshot();
         if snap.position_secs > 3.0 {
             self.seek_to(0.0, snap.is_playing);

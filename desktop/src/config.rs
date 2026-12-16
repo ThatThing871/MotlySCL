@@ -430,6 +430,10 @@ pub struct AppConfig {
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
     pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub window_size: Option<[f32; 2]>,
+    #[serde(default)]
+    pub window_maximized: bool,
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
     #[serde(default)]
@@ -599,6 +603,8 @@ impl Default for AppConfig {
             frameless_titlebar: default_frameless(),
             close_to_tray: default_close_to_tray(),
             sidebar_collapsed: false,
+            window_size: None,
+            window_maximized: false,
             check_updates_on_startup: true,
             dismissed_update_tag: None,
             enable_backdrop_effects: true,
@@ -1864,6 +1870,21 @@ mod tests {
         assert!(!cfg.enable_miniplayer);
         assert!(!cfg.enable_playlist_import);
         assert!(cfg.enable_lyrics);
+        assert_eq!(cfg.window_size, None);
+        assert!(!cfg.window_maximized);
+    }
+
+    #[test]
+    fn window_geometry_persists_across_config_roundtrip() {
+        let cfg = AppConfig {
+            window_size: Some([1440.0, 900.0]),
+            window_maximized: true,
+            ..AppConfig::default()
+        };
+        let raw = serde_json::to_string(&cfg).expect("serialize config");
+        let parsed = AppConfig::parse_from_str(&raw).expect("parse config");
+        assert_eq!(parsed.window_size, Some([1440.0, 900.0]));
+        assert!(parsed.window_maximized);
     }
 
     #[test]

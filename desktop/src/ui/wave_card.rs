@@ -646,17 +646,18 @@ pub fn render_track_wave_virtualized<'a, F>(
     lang: Language,
     load_more_label: Option<&str>,
     load_more_busy: bool,
-) -> (Option<(usize, TrackRowAction)>, bool)
+) -> crate::ui::widgets::VirtualizedTracksResult
 where
     F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
 {
     let total_rows = count + usize::from(load_more_label.is_some());
     let mut hit = None;
     let mut load_more_clicked = false;
+    let mut near_bottom = false;
 
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = WAVE_ROW_GAP;
-        ScrollArea::vertical()
+        let scroll_out = ScrollArea::vertical()
             .id_salt(scroll_id)
             .auto_shrink([false, false])
             .show_rows(ui, WAVE_ROW_H, total_rows, |ui, row_range| {
@@ -682,7 +683,17 @@ where
                     }
                 }
             });
+        near_bottom = crate::ui::widgets::is_scroll_near_bottom(
+            scroll_out.state.offset.y,
+            scroll_out.inner_rect.height(),
+            scroll_out.content_size.y,
+            crate::ui::widgets::INFINITE_SCROLL_THRESHOLD_PX,
+        );
     });
 
-    (hit, load_more_clicked)
+    crate::ui::widgets::VirtualizedTracksResult {
+        hit,
+        load_more_clicked,
+        near_bottom,
+    }
 }

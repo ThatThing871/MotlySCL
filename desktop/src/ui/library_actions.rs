@@ -397,6 +397,12 @@ impl MotlyApp {
         if append && next.is_none() {
             return;
         }
+        if append {
+            self.likes_last_append_href = next.clone();
+        } else {
+            self.likes_last_append_href = None;
+            self.likes_empty_append_pages = 0;
+        }
         self.likes_busy = true;
         self.likes_error = None;
         let auth_gen = self.auth_session_gen;

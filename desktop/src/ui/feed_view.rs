@@ -148,7 +148,7 @@ pub fn render_following_view(
     }
 
     let load_more_label = has_more.then_some(if busy { s.loading } else { s.feed_load_more });
-    let (hit, load_more_clicked) = render_tracks_virtualized(
+    let virt = render_tracks_virtualized(
         ui,
         *track_layout,
         "motly_following_feed_virt_scroll",
@@ -178,7 +178,7 @@ pub fn render_following_view(
         load_more_label,
         busy,
     );
-    if let Some((row_idx, r)) = hit {
+    if let Some((row_idx, r)) = virt.hit {
         if let Some((orig_idx, item)) = visible
             .get(row_idx)
             .and_then(|&orig_idx| items.get(orig_idx).map(|item| (orig_idx, item)))
@@ -192,7 +192,7 @@ pub fn render_following_view(
             });
         }
     }
-    if load_more_clicked {
+    if virt.load_more_clicked {
         action.load_more = true;
     }
 

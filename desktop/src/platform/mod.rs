@@ -6,6 +6,7 @@ pub mod runner;
 pub mod secrets;
 pub mod single_instance;
 pub mod tray;
+pub mod window_geometry;
 #[cfg(target_os = "macos")]
 pub mod macos_app;
 #[cfg(target_os = "windows")]

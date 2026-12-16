@@ -494,8 +494,9 @@ impl MotlyApp {
                     }
                     if !append {
                         self.likes_native_paging_shifted = false;
+                        self.likes_empty_append_pages = 0;
                     }
-                    self.likes_next_href = next_href;
+                    let prev_len = self.likes_tracks.len();
                     self.scan_tracks_scripts(&tracks);
                     playback_actions::merge_confirmed_likes_page(
                         &mut self.likes_tracks,
@@ -503,6 +504,23 @@ impl MotlyApp {
                         append,
                         None,
                     );
+                    let echoed_cursor = append
+                        && next_href.is_some()
+                        && next_href == self.likes_last_append_href;
+                    if append {
+                        if self.likes_tracks.len() == prev_len && next_href.is_some() {
+                            self.likes_empty_append_pages =
+                                self.likes_empty_append_pages.saturating_add(1);
+                        } else {
+                            self.likes_empty_append_pages = 0;
+                        }
+                    }
+                    self.likes_next_href =
+                        if echoed_cursor || self.likes_empty_append_pages >= 2 {
+                            None
+                        } else {
+                            next_href
+                        };
                     self.stamp_confirmed_likes_across_lists();
                     self.likes_rev = self.likes_rev.wrapping_add(1);
                     self.likes_filtered_cache = None;
@@ -646,6 +664,7 @@ impl MotlyApp {
                         let entered_preview = quality.is_preview()
                             && self.current_quality != Some(StreamQuality::Preview);
                         self.is_buffering = false;
+                        self.consecutive_unplayable_skips = 0;
                         self.current_quality = Some(quality);
                         let (b, c) = self.audio.cache_stats();
                         self.cache_bytes = b;
@@ -681,6 +700,34 @@ impl MotlyApp {
                 AppEvent::TrackLoadFailed { generation, error } => {
                     if generation == self.active_load_gen {
                         self.is_buffering = false;
+                        let cur_track = self.current_track();
+                        let should_skip = self.auto_skip_unplayable
+                            && crate::audio::skip::is_unplayable_track_error(cur_track, &error);
+                        if should_skip {
+                            if let Some(next_idx) = crate::audio::skip::next_skip_index(
+                                self.queue.len(),
+                                self.queue_index,
+                                self.repeat,
+                                self.shuffle,
+                                self.consecutive_unplayable_skips,
+                            ) {
+                                let skipped_title = cur_track
+                                    .map(|t| t.title.clone())
+                                    .unwrap_or_else(|| "Track".to_string());
+                                self.consecutive_unplayable_skips += 1;
+                                let msg = skipped_unplayable_track_toast(
+                                    self.config.language,
+                                    &skipped_title,
+                                );
+                                self.show_toast(ctx, ToastKind::Info, msg);
+                                self.play_queue_at_auto_skip(next_idx);
+                                continue;
+                            }
+                            self.consecutive_unplayable_skips = 0;
+                            self.auto_skip_unplayable = false;
+                        } else {
+                            self.consecutive_unplayable_skips = 0;
+                        }
                         if !self.audio.snapshot().has_track {
                             self.sync_presence_explicit(None, false, 0.0, false);
                         }
@@ -736,7 +783,9 @@ impl MotlyApp {
                     if autoplay {
                         if !playlist.tracks.is_empty() {
                             self.queue = playlist.tracks;
-                            self.play_queue_at(0);
+                            self.consecutive_unplayable_skips = 0;
+                            self.auto_skip_unplayable = true;
+                            self.play_queue_at_opts(0, false);
                         }
                     } else {
                         self.selected_discover_playlist = Some(playlist);
@@ -948,6 +997,7 @@ impl MotlyApp {
                         self.last_checkpoint_pos_secs = 0.0;
                         self.active_load_gen = generation;
                         self.is_buffering = false;
+                        self.consecutive_unplayable_skips = 0;
                         self.current_quality = Some(quality);
                         self.drag_seek_secs = None;
                         self.last_media_playing = Some(true);
@@ -1219,6 +1269,8 @@ impl MotlyApp {
             self.likes_rev = self.likes_rev.wrapping_add(1);
             self.likes_filtered_cache = None;
             self.likes_next_href = None;
+            self.likes_last_append_href = None;
+            self.likes_empty_append_pages = 0;
             self.likes_busy = false;
             self.clear_feed_state();
             self.playlists_busy = false;

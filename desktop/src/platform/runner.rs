@@ -62,6 +62,7 @@ pub struct NativeWindowConfig {
     pub title: String,
     pub inner_size: [f32; 2],
     pub min_inner_size: [f32; 2],
+    pub maximized: bool,
     pub decorations: bool,
     pub icon_rgba: Option<(Vec<u8>, u32, u32)>,
 }
@@ -79,7 +80,7 @@ pub trait NativeApp {
     fn is_background_playback_active(&self) -> bool {
         false
     }
-    fn on_exit(&mut self);
+    fn on_exit(&mut self, window: &Window);
 }
 
 pub type TraySyncFn = Arc<dyn Fn(Option<(String, String)>, bool) + Send + Sync>;
@@ -111,6 +112,11 @@ impl GlState {
                 f64::from(cfg.min_inner_size[1]),
             ))
             .with_visible(false);
+
+        #[cfg(not(target_os = "windows"))]
+        if cfg.maximized {
+            attrs = attrs.with_maximized(true);
+        }
 
         #[cfg(target_os = "linux")]
         {
@@ -303,7 +309,7 @@ impl MotlyRunner {
             return;
         }
         st.shutdown_done = true;
-        st.app.on_exit();
+        st.app.on_exit(&st.gl_state.window);
         st.painter.destroy();
     }
 
@@ -521,12 +527,25 @@ impl MotlyRunner {
                     _ => {}
                 }
             }
-            let mut filtered = Vec::with_capacity(commands.len());
+            // Flush pending standard commands BEFORE each Minimized/Maximized transition so
+            // command sequences stay strictly FIFO (e.g., Miniplayer enter runs Maximized(false)
+            // before InnerSize/OuterPosition, while Miniplayer exit runs InnerSize/OuterPosition
+            // on the original monitor BEFORE Maximized(true)).
+            let mut pending = Vec::with_capacity(commands.len());
             for cmd in commands {
                 match cmd {
                     ViewportCommand::Close => close_cmd = true,
                     ViewportCommand::CancelClose => cancel_close = true,
                     ViewportCommand::Minimized(true) => {
+                        if !pending.is_empty() {
+                            egui_winit::process_viewport_commands(
+                                &st.egui_ctx,
+                                &mut st.viewport_info,
+                                std::mem::take(&mut pending),
+                                win,
+                                &mut actions_requested,
+                            );
+                        }
                         #[cfg(target_os = "windows")]
                         {
                             if let Ok(wh) = win.window_handle() {
@@ -539,6 +558,15 @@ impl MotlyRunner {
                         win.set_minimized(true);
                     }
                     ViewportCommand::Maximized(want_max) => {
+                        if !pending.is_empty() {
+                            egui_winit::process_viewport_commands(
+                                &st.egui_ctx,
+                                &mut st.viewport_info,
+                                std::mem::take(&mut pending),
+                                win,
+                                &mut actions_requested,
+                            );
+                        }
                         #[cfg(target_os = "windows")]
                         if let Ok(wh) = win.window_handle() {
                             if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
@@ -557,16 +585,19 @@ impl MotlyRunner {
                             crate::ui::titlebar::set_window_maximized(want_max);
                         }
                     }
-                    other => filtered.push(other),
+                    other => pending.push(other),
                 }
             }
-            egui_winit::process_viewport_commands(
-                &st.egui_ctx,
-                &mut st.viewport_info,
-                filtered,
-                win,
-                &mut actions_requested,
-            );
+            if !pending.is_empty() {
+                egui_winit::process_viewport_commands(
+                    &st.egui_ctx,
+                    &mut st.viewport_info,
+                    pending,
+                    win,
+                    &mut actions_requested,
+                );
+            }
+            st.viewport_info.maximized = Some(st.is_maximized);
         }
         st.viewport_info.events.clear();
 
@@ -769,6 +800,24 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             gl_state.swap_buffers();
         }
         gl_state.window.set_visible(true);
+        let mut initial_maximized = false;
+        #[cfg(target_os = "windows")]
+        if self.cfg.maximized {
+            if let Ok(wh) = gl_state.window.window_handle() {
+                if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
+                    let hwnd = h.hwnd.get() as *mut std::ffi::c_void;
+                    win_frameless::set_maximized(hwnd, true);
+                    initial_maximized = win_frameless::is_maximized(hwnd);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        if self.cfg.maximized || gl_state.window.is_maximized() {
+            initial_maximized = true;
+        }
+        if initial_maximized {
+            crate::ui::titlebar::set_window_maximized(true);
+        }
         gl_state.window.request_redraw();
 
         self.state = Some(ActiveRunner {
@@ -783,7 +832,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             idle_settle_trim_at: None,
             redraw_queued: true,
             first_frame_shown: false,
-            is_maximized: false,
+            is_maximized: initial_maximized,
             minimized_sleep: false,
             occluded: false,
             shutdown_done: false,
