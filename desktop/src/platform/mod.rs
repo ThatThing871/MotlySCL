@@ -11,6 +11,8 @@ pub mod window_geometry;
 pub mod macos_app;
 #[cfg(target_os = "windows")]
 pub mod win_frameless;
+#[cfg(target_os = "windows")]
+pub mod win_taskbar;
 
 pub use runner::{run_native_app, NativeApp, NativeWindowConfig, TraySyncFn};
 pub use single_instance::{acquire_or_activate, ActivateSlot, InstanceOutcome};

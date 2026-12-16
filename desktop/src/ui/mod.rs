@@ -138,6 +138,8 @@ pub struct MotlyApp {
     waveform: WaveformCache,
     media: MediaController,
     tray: Option<TrayController>,
+    #[cfg(target_os = "windows")]
+    taskbar: Option<crate::platform::win_taskbar::TaskbarControls>,
     backdrop: DynamicBackdrop,
     window_hidden: Arc<AtomicBool>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
@@ -340,6 +342,8 @@ pub struct MotlyApp {
     muted_restore: Option<f32>,
     last_media_playing: Option<bool>,
     last_tray_state: Option<(Option<u64>, bool)>,
+    #[cfg(target_os = "windows")]
+    last_taskbar_playing: Option<bool>,
 
     // Backdrop & accent animation state
     accent_color: egui::Color32,
@@ -462,6 +466,17 @@ impl MotlyApp {
             client.no_redirect_http_slot(),
             window_hidden.clone(),
         );
+        #[cfg(target_os = "windows")]
+        let taskbar = crate::platform::win_taskbar::TaskbarControls::install(
+            hwnd_ptr,
+            media_tx.clone(),
+            window_hidden.clone(),
+            wake_ui.clone(),
+        );
+        #[cfg(target_os = "windows")]
+        if let Some(ref tb) = taskbar {
+            tb.set_language(config.language);
+        }
         let media =
             MediaController::start(hwnd_ptr, media_tx, window_hidden.clone(), wake_ui.clone());
         media.set_allow_cover_url(config.artwork_mode != ArtworkMode::Off);
@@ -491,6 +506,15 @@ impl MotlyApp {
                 }
                 _ => (Vec::new(), None, None),
             };
+        if let Some(restored_track) = initial_queue.first() {
+            media.set_metadata(
+                &restored_track.title,
+                &restored_track.artist,
+                restored_track.duration_ms as f64 / 1000.0,
+                restored_track.artwork_url.as_deref(),
+            );
+            media.set_playback(false, restored_resume_secs.unwrap_or(0.0));
+        }
         let progress = Arc::new(Mutex::new(initial_progress));
         let progress_saver = ProgressDiskSaver::default();
 
@@ -512,6 +536,10 @@ impl MotlyApp {
         media.attach_headless_tx(headless.tx.clone());
         if let Some(ref t) = tray {
             t.attach_headless_tx(headless.tx.clone());
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(ref tb) = taskbar {
+            tb.attach_headless_tx(headless.tx.clone());
         }
 
         let output_devices = list_output_devices();
@@ -568,6 +596,8 @@ impl MotlyApp {
             waveform,
             media,
             tray,
+            #[cfg(target_os = "windows")]
+            taskbar,
             backdrop: DynamicBackdrop::new(),
             window_hidden,
             wake_ui,
@@ -750,6 +780,8 @@ impl MotlyApp {
             muted_restore: None,
             last_media_playing: None,
             last_tray_state: None,
+            #[cfg(target_os = "windows")]
+            last_taskbar_playing: None,
             accent_color: initial_accent,
             dominant_tint: initial_accent,
             bg_time: 0.0,
@@ -1650,6 +1682,11 @@ impl NativeApp for MotlyApp {
         if let Some(ref tray) = self.tray {
             tray.update_now_playing(track, playing);
         }
+        #[cfg(target_os = "windows")]
+        if let Some(ref tb) = self.taskbar {
+            self.last_taskbar_playing = Some(playing);
+            tb.set_playing(playing);
+        }
     }
 
     fn is_background_playback_active(&self) -> bool {
@@ -1750,6 +1787,13 @@ impl NativeApp for MotlyApp {
                     .as_ref()
                     .map(|t| (t.title.as_str(), t.artist.as_str()));
                 tray.update_now_playing(meta, snap.is_playing);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(ref tb) = self.taskbar {
+            if self.last_taskbar_playing != Some(snap.is_playing) {
+                self.last_taskbar_playing = Some(snap.is_playing);
+                tb.set_playing(snap.is_playing);
             }
         }
 
@@ -2821,6 +2865,10 @@ impl NativeApp for MotlyApp {
         if st.language_changed {
             if let Some(ref tray) = self.tray {
                 tray.set_language(self.config.language);
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(ref tb) = self.taskbar {
+                tb.set_language(self.config.language);
             }
             self.sync_language_fonts(ctx);
         }

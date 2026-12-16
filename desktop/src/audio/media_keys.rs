@@ -51,6 +51,21 @@ fn safe_secs(secs: f64) -> f64 {
     }
 }
 
+fn sanitize_cover_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("file://")
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 impl MediaController {
     #[cfg(target_os = "windows")]
     pub fn start(
@@ -109,7 +124,9 @@ impl MediaController {
                         let _ = controls.attach(move |event: MediaControlEvent| {
                             let mapped = match event {
                                 MediaControlEvent::Play => Some(MediaAction::Play),
-                                MediaControlEvent::Pause => Some(MediaAction::Pause),
+                                MediaControlEvent::Pause | MediaControlEvent::Stop => {
+                                    Some(MediaAction::Pause)
+                                }
                                 MediaControlEvent::Toggle => Some(MediaAction::Toggle),
                                 MediaControlEvent::Next => Some(MediaAction::Next),
                                 MediaControlEvent::Previous => Some(MediaAction::Previous),
@@ -147,14 +164,24 @@ impl MediaController {
                                     cover_url,
                                 } => {
                                     let dur = safe_secs(duration_secs);
-                                    let _ = controls.set_metadata(MediaMetadata {
+                                    let dur_opt = (dur > 0.0).then(|| Duration::from_secs_f64(dur));
+                                    let res = controls.set_metadata(MediaMetadata {
                                         title: Some(&title),
                                         artist: Some(&artist),
-                                        duration: (dur > 0.0).then(|| Duration::from_secs_f64(dur)),
-                                        // SMTC thumbnail on Windows, `mpris:artUrl` on Linux.
+                                        duration: dur_opt,
+                                        // SMTC thumbnail on Windows.
                                         cover_url: cover_url.as_deref(),
                                         ..Default::default()
                                     });
+                                    if res.is_err() && cover_url.is_some() {
+                                        let _ = controls.set_metadata(MediaMetadata {
+                                            title: Some(&title),
+                                            artist: Some(&artist),
+                                            duration: dur_opt,
+                                            cover_url: None,
+                                            ..Default::default()
+                                        });
+                                    }
                                 }
                                 MediaCmd::SetPlaying {
                                     playing,
@@ -226,7 +253,9 @@ impl MediaController {
                         let _ = controls.attach(move |event| {
                             let action = match event {
                                 MediaControlEvent::Play => Some(MediaAction::Play),
-                                MediaControlEvent::Pause => Some(MediaAction::Pause),
+                                MediaControlEvent::Pause | MediaControlEvent::Stop => {
+                                    Some(MediaAction::Pause)
+                                }
                                 MediaControlEvent::Toggle => Some(MediaAction::Toggle),
                                 MediaControlEvent::Next => Some(MediaAction::Next),
                                 MediaControlEvent::Previous => Some(MediaAction::Previous),
@@ -263,14 +292,24 @@ impl MediaController {
                                     cover_url,
                                 } => {
                                     let dur = safe_secs(duration_secs);
-                                    let _ = controls.set_metadata(MediaMetadata {
+                                    let dur_opt = (dur > 0.0).then(|| Duration::from_secs_f64(dur));
+                                    let res = controls.set_metadata(MediaMetadata {
                                         title: Some(&title),
                                         artist: Some(&artist),
-                                        duration: (dur > 0.0).then(|| Duration::from_secs_f64(dur)),
-                                        // SMTC thumbnail on Windows, `mpris:artUrl` on Linux.
+                                        duration: dur_opt,
+                                        // SMTC thumbnail on Windows.
                                         cover_url: cover_url.as_deref(),
                                         ..Default::default()
                                     });
+                                    if res.is_err() && cover_url.is_some() {
+                                        let _ = controls.set_metadata(MediaMetadata {
+                                            title: Some(&title),
+                                            artist: Some(&artist),
+                                            duration: dur_opt,
+                                            cover_url: None,
+                                            ..Default::default()
+                                        });
+                                    }
                                 }
                                 MediaCmd::SetPlaying {
                                     playing,
@@ -336,7 +375,9 @@ impl MediaController {
                             objc2::rc::autoreleasepool(|_pool| {
                                 let action = match event {
                                     MediaControlEvent::Play => Some(MediaAction::Play),
-                                    MediaControlEvent::Pause => Some(MediaAction::Pause),
+                                    MediaControlEvent::Pause | MediaControlEvent::Stop => {
+                                        Some(MediaAction::Pause)
+                                    }
                                     MediaControlEvent::Toggle => Some(MediaAction::Toggle),
                                     MediaControlEvent::Next => Some(MediaAction::Next),
                                     MediaControlEvent::Previous => Some(MediaAction::Previous),
@@ -451,7 +492,7 @@ impl MediaController {
     ) {
         if let Some(ref tx) = self.tx {
             let gated_cover = if self.allow_cover_url.load(Ordering::Relaxed) {
-                cover_url.map(str::to_string)
+                sanitize_cover_url(cover_url)
             } else {
                 None
             };
@@ -471,5 +512,22 @@ impl MediaController {
                 position_secs,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_cover_url;
+
+    #[test]
+    fn sanitize_cover_url_filters_empty_and_unsupported_schemes() {
+        assert_eq!(sanitize_cover_url(None), None);
+        assert_eq!(sanitize_cover_url(Some("")), None);
+        assert_eq!(sanitize_cover_url(Some("   ")), None);
+        assert_eq!(sanitize_cover_url(Some("javascript:alert(1)")), None);
+        assert_eq!(
+            sanitize_cover_url(Some("  https://i1.sndcdn.com/artworks-001.jpg  ")),
+            Some("https://i1.sndcdn.com/artworks-001.jpg".to_string())
+        );
     }
 }
