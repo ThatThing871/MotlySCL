@@ -4,6 +4,22 @@ All notable changes to **MotlySCL** are summarized below. Detailed bilingual rel
 
 ## [Unreleased]
 
+## [v1.9.0-rc.2] — 2026-12-16
+
+Full bilingual notes & checksums: [`docs/releases/v1.9.0-rc.2.md`](docs/releases/v1.9.0-rc.2.md) · [GitHub Release](https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.0-rc.2)
+
+- **Better Liked Tracks & Seamless Go+ Playback (`#38`, PR `#41`):**
+  - Added automatic **Infinite Scroll** for Liked Tracks across all three layouts (**List**, **Grid**, and **Wave**), prefetching the next page ~360px before the bottom with single-flight request deduplication while keeping the fallback **Load More Likes** button.
+  - Added automatic **Go+ / unplayable track skipping** during Shuffle and Auto-advance (both open-window and headless/tray playback), bounded by a per-queue skip counter (`audio/skip.rs`) so queues consisting solely of unplayable tracks stop cleanly instead of looping infinitely.
+- **Miniplayer Positioning & Main-Window Geometry Restore (`#39`, PR `#41`):**
+  - Saves full main-window position, size, and `Maximized` state before entering Miniplayer and restores them accurately across Windows, Linux, and macOS on exit (plus persisted window size across restarts).
+  - First-time Miniplayer activation snaps neatly to the bottom-right of the monitor's usable work area with a 20px margin clear of the Taskbar/Dock, while remembering any custom drag position chosen by the user.
+- **Windows Taskbar Thumbnail Media Buttons & SMTC Hardening (`#40`, PR `#42`):**
+  - Added native **Previous / Play-Pause / Next** media buttons directly inside the Windows Taskbar hover preview (`ITaskbarList3::ThumbBarAddButtons` / `ThumbBarUpdateButtons`, `THBN_CLICKED` & `TaskbarButtonCreated` handling) with live Play ↔ Pause icon updates.
+  - Hardened Windows SMTC media-key initialization and seeded startup metadata cleanly for responsive hardware/taskbar media controls.
+- **System Tray Window Restore Reliability (PR `#43`):**
+  - Fixed an issue where hiding MotlySCL to the System Tray could prevent restoring the main window UI reliably: eliminated post-restore double-click bounce, used native Win32 hide/show without clobbering frameless window styles, prevented stale hide flags from hiding freshly restored windows, and guarded repaint wakeups with a bounded 120ms expiry.
+
 ## [v1.9.0-rc.1] — 2026-12-15 *(Pre-release)*
 
 Full bilingual notes & checksums: [`docs/releases/v1.9.0-rc.1.md`](docs/releases/v1.9.0-rc.1.md) · [GitHub Pre-release](https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.0-rc.1)

@@ -9,6 +9,11 @@ on:
         description: "Release tag (e.g. v1.8.0)"
         required: true
         type: string
+      prerelease:
+        description: "Mark GitHub Release as a pre-release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -425,15 +430,21 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           GH_REPO: ${{ github.repository }}
+          IS_PRERELEASE: ${{ inputs.prerelease || false }}
         run: |
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
             echo "ERROR: invalid release tag: $RELEASE_TAG" >&2
             exit 1
           fi
           NOTES_FILE="release-notes-repo/docs/releases/${RELEASE_TAG}.md"
-          PRERELEASE_ARGS=()
-          if [[ "$RELEASE_TAG" == *-* ]]; then
-            PRERELEASE_ARGS+=(--prerelease)
+          CREATE_RELEASE_ARGS=()
+          EDIT_RELEASE_ARGS=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            CREATE_RELEASE_ARGS+=(--prerelease)
+            EDIT_RELEASE_ARGS+=(--prerelease)
+          else
+            CREATE_RELEASE_ARGS+=(--latest)
+            EDIT_RELEASE_ARGS+=(--prerelease=false --latest)
           fi
           if gh release view "$RELEASE_TAG" -R "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" -R "$GH_REPO" \
@@ -449,7 +460,9 @@ jobs:
               release-dist/LICENSE \
               --clobber
             if [ -f "$NOTES_FILE" ]; then
-              gh release edit "$RELEASE_TAG" -R "$GH_REPO" --title "MotlySCL $RELEASE_TAG" --notes-file "$NOTES_FILE" "${PRERELEASE_ARGS[@]}"
+              gh release edit "$RELEASE_TAG" -R "$GH_REPO" --title "MotlySCL $RELEASE_TAG" --notes-file "$NOTES_FILE" "${EDIT_RELEASE_ARGS[@]}"
+            else
+              gh release edit "$RELEASE_TAG" -R "$GH_REPO" --title "MotlySCL $RELEASE_TAG" "${EDIT_RELEASE_ARGS[@]}"
             fi
           else
             if [ -f "$NOTES_FILE" ]; then
@@ -466,7 +479,7 @@ jobs:
                 release-dist/LICENSE \
                 --title "MotlySCL $RELEASE_TAG" \
                 --notes-file "$NOTES_FILE" \
-                "${PRERELEASE_ARGS[@]}"
+                "${CREATE_RELEASE_ARGS[@]}"
             else
               gh release create "$RELEASE_TAG" -R "$GH_REPO" \
                 release-dist/motly-scl.exe \
@@ -481,7 +494,7 @@ jobs:
                 release-dist/LICENSE \
                 --title "MotlySCL $RELEASE_TAG" \
                 --generate-notes \
-                "${PRERELEASE_ARGS[@]}"
+                "${CREATE_RELEASE_ARGS[@]}"
             fi
           fi
 
