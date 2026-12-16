@@ -1244,6 +1244,7 @@ impl MotlyApp {
                     }
                 }
                 TrayAction::ShowRequested => {
+                    self.hide_requested = false;
                     if let Some(ref tray) = self.tray {
                         tray.mark_shown();
                     }

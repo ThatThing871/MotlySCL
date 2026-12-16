@@ -2,14 +2,62 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 #[cfg(target_os = "windows")]
 use std::sync::Mutex;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use std::time::Instant;
 
 use crossbeam_channel::Sender;
 
 use crate::audio::headless::BgAction;
 use crate::i18n::Language;
+
+/// Minimum cooldown (in milliseconds) after restoring the window from the system tray before
+/// a subsequent left-click on the tray icon is allowed to hide it again. Prevents a standard
+/// Windows/Linux double-click on the tray icon from showing on click #1 and immediately hiding
+/// on click #2.
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+const RESTORE_TO_HIDE_DEBOUNCE_MS: u64 = 600;
+
+/// Thread-safe monotonic click debouncer shared between tray icon click & menu callbacks.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[derive(Clone)]
+struct RestoreDebounce {
+    epoch: Instant,
+    last_restore_ms: Arc<AtomicU64>,
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+impl RestoreDebounce {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            last_restore_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        // +1 so a recorded timestamp is always non-zero (0 = never restored yet).
+        self.epoch.elapsed().as_millis().min(u64::MAX as u128 - 1) as u64 + 1
+    }
+
+    fn mark_restored(&self) {
+        self.last_restore_ms.store(self.now_ms(), Ordering::Release);
+    }
+
+    fn can_hide_on_click(&self) -> bool {
+        let last = self.last_restore_ms.load(Ordering::Acquire);
+        should_allow_hide_after_restore(last, self.now_ms())
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+fn should_allow_hide_after_restore(last_restore_ms: u64, now_ms: u64) -> bool {
+    last_restore_ms == 0 || now_ms.saturating_sub(last_restore_ms) >= RESTORE_TO_HIDE_DEBOUNCE_MS
+}
 
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,10 +79,7 @@ mod win {
         Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     };
     use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
-        WM_CLOSE,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, ShowWindow, SW_HIDE, WM_CLOSE};
 
     const ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
 
@@ -105,29 +150,43 @@ mod win {
             let minimized = Arc::new(AtomicBool::new(false));
             let quit_flag = Arc::new(AtomicBool::new(false));
             let bg_tx: Arc<Mutex<Option<Sender<BgAction>>>> = Arc::new(Mutex::new(None));
+            let debounce = RestoreDebounce::new();
 
-            // Left click on tray icon: restores window cleanly if hidden via `wake_tray()`,
-            // or requests hide-to-tray when visible.
+            // Left click / double-click on tray icon:
+            // - Double-click ALWAYS restores/focuses (never hides).
+            // - Single left-click restores if hidden/minimized, or hides when visible once outside
+            //   the post-restore debounce window so double-clicking never bounces back to tray.
+            // - Never call `ShowWindow(SW_SHOW)` directly before `runner.rs` clears `window_hidden`,
+            //   or Windows dispatches `WM_PAINT` while `runner.rs` is still ignoring events.
             let hid_click = hidden.clone();
             let min_click = minimized.clone();
             let tx_click = action_tx.clone();
             let wake_click = wake_tray.clone();
-            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-                if let TrayIconEvent::Click {
+            let deb_click = debounce.clone();
+            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    deb_click.mark_restored();
+                    let _ = tx_click.send(TrayAction::ShowRequested);
+                    wake_click();
+                }
+                TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
                     ..
-                } = event
-                {
+                } => {
                     if hid_click.load(Ordering::Acquire) || min_click.load(Ordering::Acquire) {
-                        show_hwnd(hwnd);
+                        deb_click.mark_restored();
                         let _ = tx_click.send(TrayAction::ShowRequested);
                         wake_click();
-                    } else {
+                    } else if deb_click.can_hide_on_click() {
                         let _ = tx_click.send(TrayAction::HideRequested);
                         wake_click();
                     }
                 }
+                _ => {}
             }));
 
             let hid_menu = hidden.clone();
@@ -135,10 +194,11 @@ mod win {
             let quit_menu = quit_flag.clone();
             let bg_menu = bg_tx.clone();
             let wake_menu = wake_tray;
+            let deb_menu = debounce;
             let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 if event.id == id_toggle {
                     if hid_menu.load(Ordering::Acquire) || min_menu.load(Ordering::Acquire) {
-                        show_hwnd(hwnd);
+                        deb_menu.mark_restored();
                         let _ = action_tx.send(TrayAction::ShowRequested);
                         wake_menu();
                     } else {
@@ -272,14 +332,6 @@ mod win {
         }
     }
 
-    fn show_hwnd(hwnd: isize) {
-        let hw = hwnd as HWND;
-        unsafe {
-            ShowWindow(hw, if IsIconic(hw) != 0 { SW_RESTORE } else { SW_SHOW });
-            SetForegroundWindow(hw);
-        }
-    }
-
     fn truncate_win_tooltip(s: &str) -> String {
         // Windows NOTIFYICONDATAW.szTip ceiling is 127 UTF-16 code units.
         let mut out = String::new();
@@ -379,6 +431,8 @@ mod unix_tray {
             let bg_tx: Arc<Mutex<Option<Sender<BgAction>>>> = Arc::new(Mutex::new(None));
             let minimized = Arc::new(AtomicBool::new(false));
             let quit_flag = Arc::new(AtomicBool::new(false));
+            #[cfg(target_os = "linux")]
+            let debounce = RestoreDebounce::new();
 
             #[cfg(target_os = "linux")]
             {
@@ -386,23 +440,33 @@ mod unix_tray {
                 let min_click = minimized.clone();
                 let tx_click = action_tx.clone();
                 let wake_click = wake.clone();
-                TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-                    if let TrayIconEvent::Click {
+                let deb_click = debounce.clone();
+                TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
+                    TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        deb_click.mark_restored();
+                        let _ = tx_click.send(TrayAction::ShowRequested);
+                        wake_click();
+                    }
+                    TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         ..
-                    } = event
-                    {
-                        let action = if hidden_click.load(Ordering::Acquire)
+                    } => {
+                        if hidden_click.load(Ordering::Acquire)
                             || min_click.load(Ordering::Acquire)
                         {
-                            TrayAction::ShowRequested
-                        } else {
-                            TrayAction::HideRequested
-                        };
-                        let _ = tx_click.send(action);
-                        wake_click();
+                            deb_click.mark_restored();
+                            let _ = tx_click.send(TrayAction::ShowRequested);
+                            wake_click();
+                        } else if deb_click.can_hide_on_click() {
+                            let _ = tx_click.send(TrayAction::HideRequested);
+                            wake_click();
+                        }
                     }
+                    _ => {}
                 }));
             }
 
@@ -411,10 +475,14 @@ mod unix_tray {
             let menu_bg = bg_tx.clone();
             let menu_quit = quit_flag.clone();
             let menu_wake = wake;
+            #[cfg(target_os = "linux")]
+            let deb_menu = debounce;
             let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 let action = if event.id == id_toggle {
                     Some(
                         if menu_hidden.load(Ordering::Acquire) || menu_min.load(Ordering::Acquire) {
+                            #[cfg(target_os = "linux")]
+                            deb_menu.mark_restored();
                             TrayAction::ShowRequested
                         } else {
                             TrayAction::HideRequested
@@ -607,3 +675,25 @@ pub use unix_tray::TrayController;
 pub use stub::TrayController;
 #[cfg(target_os = "windows")]
 pub use win::TrayController;
+
+#[cfg(test)]
+mod tests {
+    use super::{should_allow_hide_after_restore, RESTORE_TO_HIDE_DEBOUNCE_MS};
+
+    #[test]
+    fn restore_debounce_blocks_double_click_bounce_back_to_tray() {
+        // Never restored yet -> clicking tray icon while visible may hide immediately.
+        assert!(should_allow_hide_after_restore(0, 100));
+        // Second click of a double-click arriving 120ms after restore -> must NOT re-hide!
+        assert!(!should_allow_hide_after_restore(1_000, 1_120));
+        assert!(!should_allow_hide_after_restore(
+            1_000,
+            1_000 + RESTORE_TO_HIDE_DEBOUNCE_MS - 1
+        ));
+        // Intentional click after the debounce window -> allowed to hide again.
+        assert!(should_allow_hide_after_restore(
+            1_000,
+            1_000 + RESTORE_TO_HIDE_DEBOUNCE_MS
+        ));
+    }
+}

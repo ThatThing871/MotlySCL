@@ -27,8 +27,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsIconic, IsZoomed, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, GWLP_WNDPROC, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT,
     HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_ERASEBKGND, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WM_ERASEBKGND, WM_NCCALCSIZE,
+    WM_NCDESTROY, WM_NCHITTEST,
     WNDPROC, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
@@ -121,6 +122,39 @@ pub fn is_maximized(hwnd: *mut c_void) -> bool {
         return false;
     }
     unsafe { IsZoomed(hwnd as HWND) != 0 }
+}
+
+pub fn hide_to_tray(hwnd: *mut c_void) {
+    if hwnd.is_null() {
+        return;
+    }
+    // Hide directly via Win32 `ShowWindow(SW_HIDE)` instead of `winit::Window::set_visible(false)`
+    // so winit does not overwrite our frameless DWM `GWL_STYLE` back to `WS_POPUP`.
+    unsafe {
+        ShowWindow(hwnd as HWND, SW_HIDE);
+    }
+}
+
+pub fn show_from_tray(hwnd: *mut c_void, want_maximized: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    let hw = hwnd as HWND;
+    unsafe {
+        if IsIconic(hw) != 0 {
+            ShowWindow(hw, SW_RESTORE);
+        }
+        ShowWindow(
+            hw,
+            if want_maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOW
+            },
+        );
+        let _ = BringWindowToTop(hw);
+        let _ = SetForegroundWindow(hw);
+    }
 }
 
 pub fn restore_and_focus(hwnd: *mut c_void) {

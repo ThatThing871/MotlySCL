@@ -1625,6 +1625,7 @@ impl NativeApp for MotlyApp {
     }
 
     fn on_restore_from_tray(&mut self) {
+        self.hide_requested = false;
         if let Some(ref tray) = self.tray {
             tray.mark_shown();
         }
@@ -1655,6 +1656,7 @@ impl NativeApp for MotlyApp {
     }
 
     fn on_restore_from_minimize(&mut self) {
+        self.hide_requested = false;
         if let Some(ref tray) = self.tray {
             tray.mark_shown();
         }
