@@ -53,7 +53,7 @@ MotlySCL là trình phát SoundCloud độc lập cho máy tính — không nhú
 
 | Hệ điều hành | Tải trực tiếp | Dung lượng | Ghi chú |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/motly-scl.exe) | `5.50 MiB` · `11.86 MiB` | Bộ cài per-user (không cần Admin/UAC) hoặc bản Portable chạy trực tiếp |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/motly-scl.exe) | `5.64 MiB` · `11.86 MiB` | Bộ cài per-user (không cần Admin/UAC) hoặc bản Portable chạy trực tiếp |
 | **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-macos.zip) | `12.12 MiB` · `11.26 MiB` | Hỗ trợ cả Apple Silicon (`arm64`) và Intel (`x86_64`) |
 | **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.rpm) | `9.07 MiB` · `5.09 MiB` · `5.17 MiB` | AppImage di động, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
 
@@ -86,7 +86,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | :--- | :--- | :--- | :--- |
 | **Đang phát nhạc (Thu gọn xuống Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
 | **Đang phát nhạc (Mở cửa sổ) — Private Working Set** | **34.9 MB** (`0%` CPU · dưới `50 MB`) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
-| **Dung lượng tải về / gói cài** | **5.50 MiB** (Installer) · **11.86 MiB** (`.exe`) · **5.09 MiB** (`.deb`) · **5.17 MiB** (`.rpm`) · **9.07 MiB** (AppImage) · **12.12 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** bộ cài | Cần cả trình duyệt |
+| **Dung lượng tải về / gói cài** | **5.64 MiB** (Installer) · **11.86 MiB** (`.exe`) · **5.09 MiB** (`.deb`) · **5.17 MiB** (`.rpm`) · **9.07 MiB** (AppImage) · **12.12 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** bộ cài | Cần cả trình duyệt |
 | **Chạy nhân trình duyệt bên trong** | **Không** | Có (WebView2 / Chromium) | Có |
 
 | Trạng thái | Windows 11 Task Manager (`v1.8.2` · cột Memory / Private Working Set) |

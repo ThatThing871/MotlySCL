@@ -53,7 +53,7 @@ MotlySCL is a standalone desktop SoundCloud player with no Electron, Chromium, o
 
 | Platform | Direct Download | Size | Notes |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/motly-scl.exe) | `5.50 MiB` · `11.86 MiB` | Per-user installer (no Admin/UAC) or standalone portable executable |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/motly-scl.exe) | `5.64 MiB` · `11.86 MiB` | Per-user installer (no Admin/UAC) or standalone portable executable |
 | **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-macos.zip) | `12.12 MiB` · `11.26 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
 | **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.rpm) | `9.07 MiB` · `5.09 MiB` · `5.17 MiB` | Portable AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
 
@@ -86,7 +86,7 @@ irm https://motlysuana.org/install.ps1 | iex
 | :--- | :--- | :--- | :--- |
 | **Playing (Minimized to Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(WebView2 renderer only)* | **286 MB** |
 | **Playing (Window Open) — Private Working Set** | **34.9 MB** (`0%` CPU · under `50 MB`) | **246+ MB** *(WebView2 renderer only)* | **286 MB** |
-| **Download / Package Size** | **5.50 MiB** (Installer) · **11.86 MiB** (`.exe`) · **5.09 MiB** (`.deb`) · **5.17 MiB** (`.rpm`) · **9.07 MiB** (AppImage) · **12.12 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** installer | Full browser |
+| **Download / Package Size** | **5.64 MiB** (Installer) · **11.86 MiB** (`.exe`) · **5.09 MiB** (`.deb`) · **5.17 MiB** (`.rpm`) · **9.07 MiB** (AppImage) · **12.12 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** installer | Full browser |
 | **Embedded Browser Engine** | **No** | Yes (WebView2 / Chromium) | Yes |
 
 | State | Windows 11 Task Manager (`v1.8.2` · Memory / Private Working Set) |
