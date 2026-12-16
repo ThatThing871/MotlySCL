@@ -49,15 +49,15 @@ MotlySCL là trình phát SoundCloud độc lập cho máy tính — không nhú
 
 ---
 
-## Tải xuống (`v1.8.3`)
+## Tải xuống (`v1.9.0-rc.2`)
 
 | Hệ điều hành | Tải trực tiếp | Dung lượng | Ghi chú |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.36 MiB` · `11.10 MiB` | Bộ cài per-user (không cần Admin/UAC) hoặc bản Portable chạy trực tiếp |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.73 MiB` · `10.91 MiB` | Hỗ trợ cả Apple Silicon (`arm64`) và Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.22 MiB` · `5.22 MiB` · `5.30 MiB` | AppImage di động, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/motly-scl.exe) | `5.50 MiB` · `11.86 MiB` | Bộ cài per-user (không cần Admin/UAC) hoặc bản Portable chạy trực tiếp |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-macos.zip) | `12.12 MiB` · `11.26 MiB` | Hỗ trợ cả Apple Silicon (`arm64`) và Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.rpm) | `9.07 MiB` · `5.09 MiB` · `5.17 MiB` | AppImage di động, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
 
-Mọi bản phát hành đều đính kèm [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) tại [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). Xem **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)) để biết quy trình xác thực và ký số bản Windows.
+Mọi bản phát hành đều đính kèm [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/SHA256SUMS.txt) tại [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). Xem **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)) để biết quy trình xác thực và ký số bản Windows.
 
 <details>
 <summary>Muốn cài nhanh qua dòng lệnh? (tải từ GitHub Releases và tự kiểm tra SHA256SUMS.txt)</summary>
@@ -82,11 +82,11 @@ irm https://motlysuana.org/install.ps1 | iex
   <img src="docs/ram-comparison.png" alt="MotlySCL dùng ít hơn 73 lần RAM so với tab trình duyệt — 3.9 MB ở khay / 34.9 MB mở cửa sổ so với 246+ MB WebView2 và 286 MB tab trình duyệt" width="100%" />
 </p>
 
-| Chỉ số | **MotlySCL (`v1.8.3`)** | Ứng dụng SoundCloud WebView2 | SoundCloud Web (Tab trình duyệt) |
+| Chỉ số | **MotlySCL (`v1.9.0-rc.2`)** | Ứng dụng SoundCloud WebView2 | SoundCloud Web (Tab trình duyệt) |
 | :--- | :--- | :--- | :--- |
 | **Đang phát nhạc (Thu gọn xuống Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
 | **Đang phát nhạc (Mở cửa sổ) — Private Working Set** | **34.9 MB** (`0%` CPU · dưới `50 MB`) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
-| **Dung lượng tải về / gói cài** | **5.36 MiB** (Installer) · **11.10 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.22 MiB** (AppImage) · **11.73 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** bộ cài | Cần cả trình duyệt |
+| **Dung lượng tải về / gói cài** | **5.50 MiB** (Installer) · **11.86 MiB** (`.exe`) · **5.09 MiB** (`.deb`) · **5.17 MiB** (`.rpm`) · **9.07 MiB** (AppImage) · **12.12 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** bộ cài | Cần cả trình duyệt |
 | **Chạy nhân trình duyệt bên trong** | **Không** | Có (WebView2 / Chromium) | Có |
 
 | Trạng thái | Windows 11 Task Manager (`v1.8.2` · cột Memory / Private Working Set) |
@@ -100,12 +100,12 @@ irm https://motlysuana.org/install.ps1 | iex
 
 ## Tính năng chính
 
-- **Phát nhạc & Chất lượng:** Phát trực tiếp luồng MP3, Ogg Opus, AAC và HLS từ máy chủ SoundCloud. Hỗ trợ Go+ HQ không DRM (`256kbps` / `160kbps`) nếu tài khoản có Go+. Các bài bị SoundCloud khóa DRM trình duyệt (Widevine/PlayReady) sẽ phát bản nghe thử 30 giây chính thức của SoundCloud kèm nhãn `PREVIEW 30S`.
+- **Phát nhạc & Chất lượng:** Phát trực tiếp luồng MP3, Ogg Opus, AAC và HLS từ máy chủ SoundCloud. Hỗ trợ Go+ HQ không DRM (`256kbps` / `160kbps`) nếu tài khoản có Go+. Các bài bị SoundCloud khóa DRM trình duyệt (Widevine/PlayReady) sẽ phát bản nghe thử 30 giây chính thức của SoundCloud kèm nhãn `PREVIEW 30S`, và khi Shuffle hoặc Auto-advance gặp bài Go+ không phát được, ứng dụng tự động bỏ qua sang bài hợp lệ kế tiếp (có chặn lặp vô hạn).
 - **Điều khiển âm thanh & Đánh dấu mốc nhạc:** Equalizer 10 dải tần kèm preset tùy chỉnh, đổi tốc độ (`0.5x–2.0x`) và cao độ (`-12` đến `+12` bán cung), chuyển bài mượt (Crossfade & AutoMix), cân bằng âm lượng, lặp đoạn A–B, **Đánh dấu mốc & Khoảng nhạc bằng chuột phải** (chuột phải hoặc kéo chuột phải trên thanh sóng âm, phím tắt nhanh `B`/`Ctrl+B`, dán tracklist từ clipboard và bật lặp A–B 1 chạm lưu cục bộ trong `bookmarks.json`), hẹn giờ tắt nhạc, chọn thiết bị âm thanh đầu ra và bộ nhớ đệm đĩa tùy chỉnh (`50 MB–5 GB`).
-- **Khám phá, Thư viện & Lời bài hát:** Tìm kiếm bài hát/nghệ sĩ, xem trang nghệ sĩ, duyệt bảng tin **Đang theo dõi** (bài mới & repost), bảng xếp hạng Discover, mix cá nhân hóa **Dành cho bạn** (**Daily**, **Weekly** và **Hợp gu bạn**), Radio bài liên quan, nút chuyển **Danh sách / Lưới thẻ lớn** toàn ứng dụng (tự xả ảnh bìa ngoài khung nhìn để giữ RAM cực thấp), dán thẳng link SoundCloud (`Ctrl+V`), xem lời bài hát đồng bộ từ `LRCLib`, lưu cục bộ 50 bài vừa nghe (tự gộp lịch sử nghe từ web với chế độ token trực tiếp, kèm tín hiệu đồng bộ siêu nhẹ ~300 byte / 0 byte âm thanh sau 30 giây khi phát từ cache để lượt nghe lặp vẫn ghi nhận vào SoundCloud Listening History & Playback), bật sẵn **Nhớ mốc nghe tiếp** trong **Cài đặt → Hiệu năng**, và nhập playlist công khai từ YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso hoặc CSV.
+- **Khám phá, Thư viện & Lời bài hát:** Tìm kiếm bài hát/nghệ sĩ, xem trang nghệ sĩ (kèm tab **Reposts** tải theo nhu cầu), duyệt bảng tin **Đang theo dõi** (bài mới & repost), **Cuộn vô hạn (Infinite Scroll)** trong Đã thích, Khám phá đa kệ chuẩn SoundCloud Web & mix cá nhân hóa **Dành cho bạn** (**Daily**, **Weekly** và **Hợp gu bạn**), Radio bài liên quan, nút chuyển toàn cục **Danh sách / Lưới không viền / Sóng nhạc (Wave)** với sóng nhạc thật tải lười (LRU 32 bài ≈ ~3 KB RAM, tự xả ảnh bìa ngoài khung nhìn), xóa bài khỏi mọi danh sách, đồng bộ số lượt thích trực tiếp, dán thẳng link SoundCloud (`Ctrl+V`), xem lời bài hát đồng bộ từ `LRCLib`, lưu cục bộ 50 bài vừa nghe (đồng bộ lịch sử nghe SoundCloud và ghi nhận lượt nghe cache) với **Nhớ mốc nghe tiếp** bật mặc định, và nhập playlist công khai từ YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso hoặc CSV.
 - **Loa Wi-Fi & Discord:** Truyền nhạc trực tiếp từ thanh phát tới loa Google Cast hoặc DLNA/UPnP trong mạng LAN, và tùy chọn hiển thị bài đang nghe qua Discord Rich Presence.
-- **Giao diện, Ngôn ngữ & Tối ưu hiệu năng:** 6 giao diện dựng sẵn (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 ngôn ngữ (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) hỗ trợ đầy đủ chữ Ả Rập RTL & CJK, trình phát thu gọn nổi (`Ctrl+M`, kèm chế độ thanh mảnh gọn nhẹ), xuất thẻ **Motly Wrapped** PNG cục bộ, và **Chế độ Siêu nhẹ (Ultra-Lite)** với 17 công tắc bật/tắt riêng từng tính năng.
-- **Tích hợp hệ điều hành:** Khay hệ thống / thanh menu macOS phát nhạc nền, phím media bàn phím (Windows SMTC, Linux MPRIS, macOS Now Playing), tự đưa cửa sổ cũ lên khi mở lại app, và tùy chọn kiểm tra cập nhật 1 lần (chỉ gửi 1 yêu cầu `HEAD`, không bao giờ tự tải file thực thi).
+- **Giao diện, Ngôn ngữ & Tối ưu hiệu năng:** 6 giao diện dựng sẵn (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 ngôn ngữ (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) hỗ trợ đầy đủ chữ Ả Rập RTL & CJK, trình phát thu gọn nổi (`Ctrl+M`, tự đặt gọn góc dưới bên phải vùng làm việc, ghi nhớ vị trí kéo tùy chỉnh và khôi phục trọn vẹn vị trí/kích thước/maximized cửa sổ chính khi thoát), xuất thẻ **Motly Wrapped** PNG cục bộ, và **Chế độ Siêu nhẹ (Ultra-Lite)** với 17 công tắc bật/tắt riêng từng tính năng.
+- **Tích hợp hệ điều hành:** Khay hệ thống / thanh menu macOS phát nhạc nền và bật lại cửa sổ ổn định, **nút điều khiển nhạc trên khung xem trước Taskbar Windows** (Trước / Phát-Tạm dừng / Kế tiếp bằng `ITaskbarList3`), phím media bàn phím (Windows SMTC, Linux MPRIS, macOS Now Playing), tự đưa cửa sổ cũ lên khi mở lại app, và tùy chọn kiểm tra cập nhật 1 lần (chỉ gửi 1 yêu cầu `HEAD`, không bao giờ tự tải file thực thi).
 
 ---
 
@@ -139,14 +139,15 @@ Bạn có thể tìm kiếm và nghe nhạc công khai ngay mà không cần tà
 
 ### Cách A — Kết nối trực tiếp (Không qua bất kỳ máy chủ trung gian nào)
 Ứng dụng chỉ kết nối thẳng từ máy bạn tới SoundCloud — không bao giờ liên hệ `motlysuana.org` và không bao giờ đọc tệp cookie hay dữ liệu trình duyệt:
-- **Dán token thủ công (`F12`):** Dán `oauth_token` (hoặc Cookie header / cURL) lấy từ [soundcloud.com](https://soundcloud.com).
+- **Dán token thủ công (`F12`):** Dán `oauth_token` (hỗ trợ cả token JWT SoundCloud Web hiện đại `eyJ...` lẫn token cũ, hoặc Cookie header / cURL) lấy từ [soundcloud.com](https://soundcloud.com).
 
-### Cách B — Đăng nhập 1 chạm trên trình duyệt (`motlysuana.org` hoặc tự host)
+### Cách B — Đăng nhập 1 chạm trên trình duyệt (`motlysuana.org` hoặc tự host) & Chế độ kết hợp Web Boost
 Do quy trình OAuth 2.1 + PKCE của SoundCloud yêu cầu `client_secret` phía máy chủ, đăng nhập 1 chạm sử dụng cổng Go mã nguồn mở [`motly-auth-api`](https://github.com/motly-suana/motly-auth-api) (AGPL-3.0):
 1. **Mật khẩu nằm hoàn toàn ở SoundCloud:** Trình duyệt mở thẳng trang đăng nhập và cấp quyền chính thức của SoundCloud.
 2. **Trao đổi & mã hóa phiên:** Sau khi bạn bấm **Allow**, `motlysuana.org` đổi mã OAuth và lưu phiên đã mã hóa bằng AES-256-GCM sau một `session_id` ngẫu nhiên.
 3. **Âm thanh không đi qua cổng trung gian:** Mọi yêu cầu phát nhạc trả về chuyển hướng HTTP `302` thẳng tới CDN của SoundCloud.
-4. **Xóa tức thì & không có máy chủ dự phòng bên thứ ba:** Bấm **Đăng xuất** sẽ xóa phiên trên máy chủ ngay lập tức. MotlySCL **không cài sẵn bất kỳ máy chủ OAuth dự phòng bên thứ ba nào** — chỉ kết nối `https://motlysuana.org` hoặc máy chủ HTTPS tự host do bạn khai báo (`"custom_oauth_api_host": "https://your-gateway.example"` trong `config.json` hoặc biến môi trường `MOTLY_AUTH_API_HOST`).
+4. **Tùy chọn Web Boost (Dual-Auth):** Cho phép ghép thêm một token Web chỉ đọc (`web_discover_token`, mã hóa tách biệt) phục vụ riêng cho các mix Discover cá nhân hóa & lịch sử nghe đa thiết bị, trong khi vẫn giữ OAuth chính thức cho Like, Theo dõi và phát nhạc ổn định.
+5. **Xóa tức thì & không có máy chủ dự phòng bên thứ ba:** Bấm **Đăng xuất** sẽ xóa phiên trên máy chủ ngay lập tức. MotlySCL **không cài sẵn bất kỳ máy chủ OAuth dự phòng bên thứ ba nào** — chỉ kết nối `https://motlysuana.org` hoặc máy chủ HTTPS tự host do bạn khai báo (`"custom_oauth_api_host": "https://your-gateway.example"` trong `config.json` hoặc biến môi trường `MOTLY_AUTH_API_HOST`).
 
 ### Cam kết quyền riêng tư & bảo mật chuỗi cung ứng
 Chi tiết đầy đủ: [Chính sách Quyền riêng tư](PRIVACY.md) · [Điều khoản sử dụng](TERMS.md) · [Chính sách Bảo mật](SECURITY.md) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Quy tắc ứng xử](CODE_OF_CONDUCT.md)
@@ -162,7 +163,7 @@ Chi tiết đầy đủ: [Chính sách Quyền riêng tư](PRIVACY.md) · [Đi�
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
-> **Trạng thái:** Hồ sơ đăng ký đang chờ SignPath Foundation phê duyệt. Các bản Windows tới `v1.8.3` hiện xác thực qua [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`); sau khi được duyệt, các bản phát hành Windows từ GitHub Actions (`MotlySCL-Setup-x64.exe` và `motly-scl.exe`) sẽ được ký Authenticode với chứng chỉ cấp cho **SignPath Foundation**.
+> **Trạng thái:** Hồ sơ đăng ký đang chờ SignPath Foundation phê duyệt. Các bản Windows tới `v1.9.0-rc.2` hiện xác thực qua [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`); sau khi được duyệt, các bản phát hành Windows từ GitHub Actions (`MotlySCL-Setup-x64.exe` và `motly-scl.exe`) sẽ được ký Authenticode với chứng chỉ cấp cho **SignPath Foundation**.
 
 - **Chính sách đầy đủ:** [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md) · [`motlysuana.org/code-signing`](https://motlysuana.org/code-signing)
 - **Phân quyền thành viên (dự án cá nhân duy trì độc lập, bật MFA/2FA trên GitHub & SignPath):**
@@ -200,6 +201,7 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 
 - [x] **v1.7:** Mã hóa Windows DPAPI & Linux Secret Service, Linux AppImage (`MPRIS`, tray), Discover, Radio, lời bài hát đồng bộ, nhập playlist, 6 giao diện, Miniplayer, kiểm tra cập nhật.
 - [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, loa Google Cast & DLNA, 16 công tắc Hiệu năng (gồm nhớ mốc nghe tiếp), xuất thẻ Motly Wrapped PNG cục bộ, đóng gói Windows Inno Setup per-user + Scoop/Winget & Linux `.deb`/`.rpm`, tối ưu đỉnh RAM khởi động & nạp đủ bài trong Album, bảng tin Đang theo dõi theo nhu cầu, 6 ngôn ngữ + chữ Ả Rập RTL, nhập playlist YouTube, lịch sử & bộ đệm thư viện cục bộ, nạp font hệ thống bằng `mmap`, GitHub Build Attestations, tự động quét VirusTotal và CI bảo mật CodeQL/RustSec/Gitleaks.
+- [x] **v1.9 (`v1.9.0-rc.2`):** Khám phá đa kệ chuẩn SoundCloud Web & mix Made For You, Dual-Auth Web Boost & hỗ trợ JWT Web mới, 3 chế độ List / Grid / Wave với sóng nhạc thật tải lười, tab Reposts trang Nghệ sĩ, đánh dấu mốc thời gian & kéo chuột phải lặp A–B, xóa bài khỏi mọi danh sách, đồng bộ số lượt thích chuẩn xác, cuộn vô hạn cho Đã thích, tự bỏ qua bài Go+ không phát được, đặt vị trí Miniplayer thông minh & khôi phục trọn vẹn cửa sổ chính, nút điều khiển nhạc trên Taskbar Thumbnail Windows (`ITaskbarList3`), sửa triệt để khôi phục từ System Tray, ảo hóa danh sách/lưới và bỏ hoàn toàn quét cookie trình duyệt.
 - [ ] **Tiếp theo:** Phím tắt toàn cục tùy chỉnh, kéo thả sắp xếp & ghim playlist, phát file nhạc cục bộ + đánh dấu cue cho mixset, và phân phối qua Homebrew Cask / AUR.
 
 ---

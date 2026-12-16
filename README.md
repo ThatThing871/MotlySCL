@@ -49,15 +49,15 @@ MotlySCL is a standalone desktop SoundCloud player with no Electron, Chromium, o
 
 ---
 
-## Download (`v1.8.3`)
+## Download (`v1.9.0-rc.2`)
 
 | Platform | Direct Download | Size | Notes |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/motly-scl.exe) | `5.36 MiB` · `11.10 MiB` | Per-user installer (no Admin/UAC) or standalone portable executable |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-macos.zip) | `11.73 MiB` · `10.91 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/MotlySCL-x86_64.rpm) | `9.22 MiB` · `5.22 MiB` · `5.30 MiB` | Portable AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.30`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/motly-scl.exe) | `5.50 MiB` · `11.86 MiB` | Per-user installer (no Admin/UAC) or standalone portable executable |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-macos.zip) | `12.12 MiB` · `11.26 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.rpm) | `9.07 MiB` · `5.09 MiB` · `5.17 MiB` | Portable AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
 
-All release files are published with [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.8.3/SHA256SUMS.txt) on [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). See our **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)) for build integrity, verification, and Windows signing details.
+All release files are published with [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/SHA256SUMS.txt) on [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). See our **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)) for build integrity, verification, and Windows signing details.
 
 <details>
 <summary>Prefer CLI install? (downloads from GitHub Releases and verifies SHA256SUMS.txt)</summary>
@@ -82,11 +82,11 @@ irm https://motlysuana.org/install.ps1 | iex
   <img src="docs/ram-comparison.png" alt="MotlySCL uses 73x less RAM than a browser tab — 3.9 MB tray / 34.9 MB open vs 246+ MB WebView2 and 286 MB browser tab" width="100%" />
 </p>
 
-| Metric | **MotlySCL (`v1.8.3`)** | WebView2 SoundCloud Client | SoundCloud Web (Browser Tab) |
+| Metric | **MotlySCL (`v1.9.0-rc.2`)** | WebView2 SoundCloud Client | SoundCloud Web (Browser Tab) |
 | :--- | :--- | :--- | :--- |
 | **Playing (Minimized to Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(WebView2 renderer only)* | **286 MB** |
 | **Playing (Window Open) — Private Working Set** | **34.9 MB** (`0%` CPU · under `50 MB`) | **246+ MB** *(WebView2 renderer only)* | **286 MB** |
-| **Download / Package Size** | **5.36 MiB** (Installer) · **11.10 MiB** (`.exe`) · **5.22 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.22 MiB** (AppImage) · **11.73 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** installer | Full browser |
+| **Download / Package Size** | **5.50 MiB** (Installer) · **11.86 MiB** (`.exe`) · **5.09 MiB** (`.deb`) · **5.17 MiB** (`.rpm`) · **9.07 MiB** (AppImage) · **12.12 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** installer | Full browser |
 | **Embedded Browser Engine** | **No** | Yes (WebView2 / Chromium) | Yes |
 
 | State | Windows 11 Task Manager (`v1.8.2` · Memory / Private Working Set) |
@@ -100,12 +100,12 @@ irm https://motlysuana.org/install.ps1 | iex
 
 ## Features
 
-- **Streaming & Playback:** Plays SoundCloud MP3, Ogg Opus, AAC, and HLS streams directly from SoundCloud's servers. Supports non-DRM Go+ HQ (`256kbps` / `160kbps`) when your account has Go+. Tracks locked with SoundCloud's browser DRM (Widevine/PlayReady) fall back cleanly to SoundCloud's official 30-second preview with a `PREVIEW 30S` badge.
+- **Streaming & Playback:** Plays SoundCloud MP3, Ogg Opus, AAC, and HLS streams directly from SoundCloud's servers. Supports non-DRM Go+ HQ (`256kbps` / `160kbps`) when your account has Go+. Tracks locked with SoundCloud's browser DRM (Widevine/PlayReady) fall back cleanly to SoundCloud's official 30-second preview with a `PREVIEW 30S` badge, and unplayable Go+ tracks encountered during Shuffle or Auto-advance are skipped automatically with loop protection.
 - **Audio Controls & Bookmarks:** 10-band equalizer with custom presets, speed (`0.5x–2.0x`) and pitch (`-12` to `+12` semitones) adjustment, crossfade & AutoMix, volume normalization, A–B section loop, **Track Bookmarks & Right-Drag Ranges** (right-click or right-drag on the seekbar, quick `B`/`Ctrl+B` shortcut, tracklist clipboard import, and 1-click A–B loop per range stored locally in `bookmarks.json`), sleep timer, output device switching, and a configurable local audio cache (`50 MB–5 GB`).
-- **Discovery, Library & Lyrics:** Search tracks and artists, open artist profiles, browse your **Following Feed** (recent uploads and reposts), explore Discover charts, **Made For You** personalized mixes (**Daily**, **Weekly**, and **Matches Your Taste**), and Related Tracks radio, switch globally between compact **List** and web-style **Grid** views (with buffered viewport artwork eviction), paste SoundCloud links directly (`Ctrl+V`), follow synced lyrics via `LRCLib`, keep a local history of your last 50 played tracks (merged with your SoundCloud web play history in direct-token mode, plus a ~300-byte zero-audio cached-play sync ping after 30s so repeated cached listens still count toward SoundCloud Listening History & Playback) with **Playback Progress Resume** enabled by default, and import public playlists from YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso, or CSV.
+- **Discovery, Library & Lyrics:** Search tracks and artists, open artist profiles (with lazy-loaded **Reposts** tab), browse your **Following Feed** (recent uploads and reposts), enjoy **Infinite Scroll** on Liked Tracks, explore multi-shelf Discover charts, **Made For You** personalized mixes (**Daily**, **Weekly**, and **Matches Your Taste**), and Related Tracks radio, switch globally between **List**, borderless square **Grid**, and lazy-loaded real-waveform **Wave** views (with buffered viewport artwork eviction & 32-entry waveform LRU), remove any track from any list, see live synced Like counts, paste SoundCloud links directly (`Ctrl+V`), follow synced lyrics via `LRCLib`, keep a local history of your last 50 played tracks (merged with your SoundCloud web play history, plus cached-play sync pings so repeated cached listens still count toward SoundCloud Listening History & Playback) with **Playback Progress Resume** enabled by default, and import public playlists from YouTube, YouTube Music, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso, or CSV.
 - **Wi-Fi Speakers & Discord:** Cast directly from the player bar to local Google Cast or DLNA/UPnP speakers on your LAN, and optionally display your active track in Discord Rich Presence.
-- **Themes, Languages & Performance Controls:** 6 built-in themes (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 UI languages (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) with Arabic RTL and CJK text support, a floating miniplayer (`Ctrl+M`, including compact shade mode), local **Motly Wrapped** PNG receipt export, and **Ultra-Lite Mode** with 17 individual toggles in **Settings → Performance**.
-- **Desktop Integration:** System tray / macOS menu bar with background playback, hardware media keys (Windows SMTC, Linux MPRIS, macOS Now Playing), single-instance window focus, and an optional one-shot update check (`HEAD` request only, never downloads binaries automatically).
+- **Themes, Languages & Performance Controls:** 6 built-in themes (Liquid Glass, OLED Pitch Black, Midnight Navy, Nord Arctic, Rosé Pine, Flat Minimal), 6 UI languages (English, Tiếng Việt, Deutsch, Русский, Español, 简体中文) with Arabic RTL and CJK text support, a floating miniplayer (`Ctrl+M`, smart bottom-right work-area snapping, remembers custom drag position, and restores full main-window geometry & maximized state on exit), local **Motly Wrapped** PNG receipt export, and **Ultra-Lite Mode** with 17 individual toggles in **Settings → Performance**.
+- **Desktop Integration:** Reliable System Tray / macOS menu bar background playback, **Windows Taskbar Thumbnail media controls** (Previous / Play-Pause / Next right inside the taskbar hover preview), hardware media keys (Windows SMTC, Linux MPRIS, macOS Now Playing), single-instance window focus, and an optional one-shot update check (`HEAD` request only, never downloads binaries automatically).
 
 ---
 
@@ -139,14 +139,15 @@ You can search and play public SoundCloud tracks right away with no account. Whe
 
 ### Option A — Direct Mode (No Gateway Server)
 Talks **only** to SoundCloud directly from your PC — `motlysuana.org` is never contacted and browser profile/cookie files are never read:
-- **Manual Token (`F12`):** Paste your SoundCloud `oauth_token` (or a Cookie header / cURL snippet) from [soundcloud.com](https://soundcloud.com).
+- **Manual Token (`F12`):** Paste your SoundCloud `oauth_token` (supports both modern SoundCloud Web JWTs `eyJ...` and legacy tokens, or a Cookie header / cURL snippet) from [soundcloud.com](https://soundcloud.com).
 
-### Option B — 1-Click Browser Sign-In (`motlysuana.org` or Self-Hosted)
+### Option B — 1-Click Browser Sign-In (`motlysuana.org` or Self-Hosted) & Optional Dual-Auth Web Boost
 Because SoundCloud's OAuth 2.1 + PKCE flow requires a server-side `client_secret`, one-click sign-in uses the open-source Go gateway [`motly-auth-api`](https://github.com/motly-suana/motly-auth-api) (AGPL-3.0):
 1. **Your password stays with SoundCloud:** Your browser opens SoundCloud's official login and permission page directly.
 2. **Encrypted session exchange:** After you click **Allow**, `motlysuana.org` completes the OAuth code exchange and stores your session encrypted with AES-256-GCM behind an opaque `session_id`.
 3. **Audio never transits the gateway:** Playback requests return an HTTP `302` redirect straight to SoundCloud's CDN.
-4. **Immediate revocation & no third-party fallbacks:** Clicking **Sign Out** deletes the server session immediately. MotlySCL ships **zero third-party fallback OAuth hosts** — it only connects to `https://motlysuana.org` or your own self-hosted HTTPS instance (set `"custom_oauth_api_host": "https://your-gateway.example"` in `config.json` or `MOTLY_AUTH_API_HOST`).
+4. **Optional Web Boost (Dual-Auth):** You can optionally pair a secondary read-only SoundCloud Web token (`web_discover_token`, stored encrypted separately) strictly for personalized Discover mixes & cross-device play history while keeping Official OAuth for reliable Likes, Follows, and playback.
+5. **Immediate revocation & no third-party fallbacks:** Clicking **Sign Out** deletes the server session immediately. MotlySCL ships **zero third-party fallback OAuth hosts** — it only connects to `https://motlysuana.org` or your own self-hosted HTTPS instance (set `"custom_oauth_api_host": "https://your-gateway.example"` in `config.json` or `MOTLY_AUTH_API_HOST`).
 
 ### Privacy & Supply-Chain Guarantees
 Full policy: [Privacy Policy](PRIVACY.md) · [Terms of Use](TERMS.md) · [Security Policy](SECURITY.md) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
@@ -162,7 +163,7 @@ Full policy: [Privacy Policy](PRIVACY.md) · [Terms of Use](TERMS.md) · [Securi
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
-> **Status:** Application pending SignPath Foundation approval. Official Windows builds up to `v1.8.3` are currently verified via [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`); once approved, official Windows CI releases (`MotlySCL-Setup-x64.exe` and `motly-scl.exe`) will be Authenticode-signed with a certificate issued to **SignPath Foundation**.
+> **Status:** Application pending SignPath Foundation approval. Official Windows builds up to `v1.9.0-rc.2` are currently verified via [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`); once approved, official Windows CI releases (`MotlySCL-Setup-x64.exe` and `motly-scl.exe`) will be Authenticode-signed with a certificate issued to **SignPath Foundation**.
 
 - **Full policy:** [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md) · [`motlysuana.org/code-signing`](https://motlysuana.org/code-signing)
 - **Team roles (solo-maintained, MFA enforced on GitHub & SignPath):**
@@ -200,6 +201,7 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 
 - [x] **v1.7:** Windows DPAPI & Linux Secret Service credential storage, Linux AppImage (`MPRIS`, tray), Discover charts, Radio, synced lyrics, playlist importer, 6 themes, Floating Miniplayer, update checker.
 - [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast & DLNA speakers, 16 Performance toggles (including Playback Progress Resume), local Motly Wrapped PNG receipt export, Windows per-user Inno Setup + Scoop/Winget & Linux `.deb`/`.rpm` packaging, lower startup & open-window RAM footprint, full album hydration, on-demand Following Feed, 6 UI languages + Arabic RTL shaping, YouTube playlist import, local history & library cache, `mmap` system fonts, GitHub Build Attestations, automated VirusTotal & CodeQL/RustSec/Gitleaks CI.
+- [x] **v1.9 (`v1.9.0-rc.2`):** Multi-shelf SoundCloud Web Discover & Made For You mixes, Dual-Auth Web Boost & modern Web JWT support, Global List / Grid / Wave layouts with lazy SoundCloud waveforms, Artist Profile Reposts tab, local track bookmarks & right-drag A–B loop, remove-from-any-list, synced live Like counters, Liked Tracks Infinite Scroll, Go+ auto-skip with loop protection, Miniplayer smart work-area positioning & full window restore, Windows Taskbar Thumbnail media buttons (`ITaskbarList3`), reliable System Tray restore, virtualized list/grid rendering, and zero browser cookie scanning.
 - [ ] **Next:** Remappable global hotkeys, drag-and-drop playlist ordering & pinned playlists, local audio files + mixset cue points, and Homebrew Cask / AUR distribution.
 
 ---
