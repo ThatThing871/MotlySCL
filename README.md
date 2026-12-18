@@ -49,15 +49,15 @@ MotlySCL is a standalone desktop SoundCloud player with no Electron, Chromium, o
 
 ---
 
-## Download (`v1.9.0-rc.2`)
+## Download (`v1.9.0-rc.3`)
 
 | Platform | Direct Download | Size | Notes |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/motly-scl.exe) | `5.64 MiB` · `11.86 MiB` | Per-user installer (no Admin/UAC) or standalone portable executable |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-macos.zip) | `12.12 MiB` · `11.26 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.rpm) | `9.07 MiB` · `5.09 MiB` · `5.17 MiB` | Portable AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/motly-scl.exe) | `5.76 MiB` · `12.27 MiB` | Per-user installer (no Admin/UAC) or standalone portable executable |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/MotlySCL-macos.zip) | `12.45 MiB` · `11.57 MiB` | Apple Silicon (`arm64`) + Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/MotlySCL-x86_64.rpm) | `9.21 MiB` · `5.21 MiB` · `5.30 MiB` | Portable AppImage, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
 
-All release files are published with [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/SHA256SUMS.txt) on [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). See our **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)) for build integrity, verification, and Windows signing details.
+All release files are published with [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/SHA256SUMS.txt) on [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). See our **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)) for build integrity, verification, and Windows signing details.
 
 <details>
 <summary>Prefer CLI install? (downloads from GitHub Releases and verifies SHA256SUMS.txt)</summary>
@@ -82,11 +82,11 @@ irm https://motlysuana.org/install.ps1 | iex
   <img src="docs/ram-comparison.png" alt="MotlySCL uses 73x less RAM than a browser tab — 3.9 MB tray / 34.9 MB open vs 246+ MB WebView2 and 286 MB browser tab" width="100%" />
 </p>
 
-| Metric | **MotlySCL (`v1.9.0-rc.2`)** | WebView2 SoundCloud Client | SoundCloud Web (Browser Tab) |
+| Metric | **MotlySCL (`v1.9.0-rc.3`)** | WebView2 SoundCloud Client | SoundCloud Web (Browser Tab) |
 | :--- | :--- | :--- | :--- |
 | **Playing (Minimized to Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(WebView2 renderer only)* | **286 MB** |
 | **Playing (Window Open) — Private Working Set** | **34.9 MB** (`0%` CPU · under `50 MB`) | **246+ MB** *(WebView2 renderer only)* | **286 MB** |
-| **Download / Package Size** | **5.64 MiB** (Installer) · **11.86 MiB** (`.exe`) · **5.09 MiB** (`.deb`) · **5.17 MiB** (`.rpm`) · **9.07 MiB** (AppImage) · **12.12 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** installer | Full browser |
+| **Download / Package Size** | **5.76 MiB** (Installer) · **12.27 MiB** (`.exe`) · **5.21 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.21 MiB** (AppImage) · **12.45 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** installer | Full browser |
 | **Embedded Browser Engine** | **No** | Yes (WebView2 / Chromium) | Yes |
 
 | State | Windows 11 Task Manager (`v1.8.2` · Memory / Private Working Set) |
@@ -165,7 +165,7 @@ Full policy: [Privacy Policy](PRIVACY.md) · [Terms of Use](TERMS.md) · [Securi
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
-> **Status:** Application pending SignPath Foundation approval. Official Windows builds up to `v1.9.0-rc.2` are currently verified via [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`); once approved, official Windows CI releases (`MotlySCL-Setup-x64.exe` and `motly-scl.exe`) will be Authenticode-signed with a certificate issued to **SignPath Foundation**.
+> **Status:** Application pending SignPath Foundation approval. Official Windows builds up to `v1.9.0-rc.3` are currently verified via [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`); once approved, official Windows CI releases (`MotlySCL-Setup-x64.exe` and `motly-scl.exe`) will be Authenticode-signed with a certificate issued to **SignPath Foundation**.
 
 - **Full policy:** [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md) · [`motlysuana.org/code-signing`](https://motlysuana.org/code-signing)
 - **Team roles (solo-maintained, MFA enforced on GitHub & SignPath):**
@@ -204,7 +204,7 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 - [x] **v1.7:** Windows DPAPI & Linux Secret Service credential storage, Linux AppImage (`MPRIS`, tray), Discover charts, Radio, synced lyrics, playlist importer, 6 themes, Floating Miniplayer, update checker.
 - [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, Google Cast & DLNA speakers, 16 Performance toggles (including Playback Progress Resume), local Motly Wrapped PNG receipt export, Windows per-user Inno Setup + Scoop/Winget & Linux `.deb`/`.rpm` packaging, lower startup & open-window RAM footprint, full album hydration, on-demand Following Feed, 6 UI languages + Arabic RTL shaping, YouTube playlist import, local history & library cache, `mmap` system fonts, GitHub Build Attestations, automated VirusTotal & CodeQL/RustSec/Gitleaks CI.
 - [x] **v1.9 (`v1.9.0-rc.2`):** Multi-shelf SoundCloud Web Discover & Made For You mixes, Dual-Auth Web Boost & modern Web JWT support, Global List / Grid / Wave layouts with lazy SoundCloud waveforms, Artist Profile Reposts tab, local track bookmarks & right-drag A–B loop, remove-from-any-list, synced live Like counters, Liked Tracks Infinite Scroll, Go+ auto-skip with loop protection, Miniplayer smart work-area positioning & full window restore, Windows Taskbar Thumbnail media buttons (`ITaskbarList3`), reliable System Tray restore, virtualized list/grid rendering, and zero browser cookie scanning.
-- [x] **Liquid Glass Overhaul (`main` / upcoming release):** Real OpenGL Liquid Glass GLSL shader on floating chrome with automatic 2D fallback, Apple Music `32×32` Living Light in Now Playing (`4 KB` VRAM), Giant Word-by-Word Karaoke Synced Lyrics across 4 public sources + per-track sync offset, 9 built-in themes (Apple Pearl Light, Apple Music Velvet, Deezer Dark), spring-physics Sidebar/overlays & shared-element Player Bar cover zoom, full GPU/VRAM & idle cache release, and zero-RAM in-app What's New & Old-vs-New Version Comparison.
+- [x] **v1.9 (`v1.9.0-rc.3`) — Liquid Glass Overhaul:** Real OpenGL Liquid Glass GLSL shader on floating chrome with automatic 2D fallback, Apple Music `32×32` Living Light in Now Playing (`4 KB` VRAM), Giant Word-by-Word Karaoke Synced Lyrics across 4 public sources (`12s` bounded lookup timeout + instant cancellation + per-track sync offset), 9 built-in themes (Apple Pearl Light, Apple Music Velvet, Deezer Dark), spring-physics Sidebar/overlays & shared-element Player Bar cover zoom, Standard Material 2D cards, lower Tray & minimized background playback memory (`#48`), safer OpenGL context restore guards, and zero-RAM in-app What's New & Old-vs-New Version Comparison.
 - [ ] **Next:** Remappable global hotkeys, drag-and-drop playlist ordering & pinned playlists, local audio files + mixset cue points, and Homebrew Cask / AUR distribution.
 
 ---

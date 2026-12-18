@@ -49,15 +49,15 @@ MotlySCL là trình phát SoundCloud độc lập cho máy tính — không nhú
 
 ---
 
-## Tải xuống (`v1.9.0-rc.2`)
+## Tải xuống (`v1.9.0-rc.3`)
 
 | Hệ điều hành | Tải trực tiếp | Dung lượng | Ghi chú |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/motly-scl.exe) | `5.64 MiB` · `11.86 MiB` | Bộ cài per-user (không cần Admin/UAC) hoặc bản Portable chạy trực tiếp |
-| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-macos.zip) | `12.12 MiB` · `11.26 MiB` | Hỗ trợ cả Apple Silicon (`arm64`) và Intel (`x86_64`) |
-| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/MotlySCL-x86_64.rpm) | `9.07 MiB` · `5.09 MiB` · `5.17 MiB` | AppImage di động, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
+| **Windows (x64)** | [`MotlySCL-Setup-x64.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/MotlySCL-Setup-x64.exe) · [`motly-scl.exe`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/motly-scl.exe) | `5.76 MiB` · `12.27 MiB` | Bộ cài per-user (không cần Admin/UAC) hoặc bản Portable chạy trực tiếp |
+| **macOS (11+ Universal)** | [`MotlySCL-macos.dmg`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/MotlySCL-macos.dmg) · [`.zip`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/MotlySCL-macos.zip) | `12.45 MiB` · `11.57 MiB` | Hỗ trợ cả Apple Silicon (`arm64`) và Intel (`x86_64`) |
+| **Linux (`x86_64`)** | [`AppImage`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/MotlySCL-x86_64.AppImage) · [`.deb`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/MotlySCL-x86_64.deb) · [`.rpm`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/MotlySCL-x86_64.rpm) | `9.21 MiB` · `5.21 MiB` · `5.30 MiB` | AppImage di động, Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm` (`GLIBC >= 2.31`) |
 
-Mọi bản phát hành đều đính kèm [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.2/SHA256SUMS.txt) tại [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). Xem **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)) để biết quy trình xác thực và ký số bản Windows.
+Mọi bản phát hành đều đính kèm [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/download/v1.9.0-rc.3/SHA256SUMS.txt) tại [GitHub Releases](https://github.com/motly-suana/MotlySCL/releases/latest). Xem **[Code signing policy](#code-signing-policy)** ([`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)) để biết quy trình xác thực và ký số bản Windows.
 
 <details>
 <summary>Muốn cài nhanh qua dòng lệnh? (tải từ GitHub Releases và tự kiểm tra SHA256SUMS.txt)</summary>
@@ -82,11 +82,11 @@ irm https://motlysuana.org/install.ps1 | iex
   <img src="docs/ram-comparison.png" alt="MotlySCL dùng ít hơn 73 lần RAM so với tab trình duyệt — 3.9 MB ở khay / 34.9 MB mở cửa sổ so với 246+ MB WebView2 và 286 MB tab trình duyệt" width="100%" />
 </p>
 
-| Chỉ số | **MotlySCL (`v1.9.0-rc.2`)** | Ứng dụng SoundCloud WebView2 | SoundCloud Web (Tab trình duyệt) |
+| Chỉ số | **MotlySCL (`v1.9.0-rc.3`)** | Ứng dụng SoundCloud WebView2 | SoundCloud Web (Tab trình duyệt) |
 | :--- | :--- | :--- | :--- |
 | **Đang phát nhạc (Thu gọn xuống Tray) — Private Working Set** | **3.9 MB** (`0%` CPU) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
 | **Đang phát nhạc (Mở cửa sổ) — Private Working Set** | **34.9 MB** (`0%` CPU · dưới `50 MB`) | **246+ MB** *(riêng tiến trình WebView2)* | **286 MB** |
-| **Dung lượng tải về / gói cài** | **5.64 MiB** (Installer) · **11.86 MiB** (`.exe`) · **5.09 MiB** (`.deb`) · **5.17 MiB** (`.rpm`) · **9.07 MiB** (AppImage) · **12.12 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** bộ cài | Cần cả trình duyệt |
+| **Dung lượng tải về / gói cài** | **5.76 MiB** (Installer) · **12.27 MiB** (`.exe`) · **5.21 MiB** (`.deb`) · **5.30 MiB** (`.rpm`) · **9.21 MiB** (AppImage) · **12.45 MiB** (`.dmg`) | **~43 MB** portable · **~220 MB** bộ cài | Cần cả trình duyệt |
 | **Chạy nhân trình duyệt bên trong** | **Không** | Có (WebView2 / Chromium) | Có |
 
 | Trạng thái | Windows 11 Task Manager (`v1.8.2` · cột Memory / Private Working Set) |
@@ -165,7 +165,7 @@ Chi tiết đầy đủ: [Chính sách Quyền riêng tư](PRIVACY.md) · [Đi�
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
-> **Trạng thái:** Hồ sơ đăng ký đang chờ SignPath Foundation phê duyệt. Các bản Windows tới `v1.9.0-rc.2` hiện xác thực qua [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`); sau khi được duyệt, các bản phát hành Windows từ GitHub Actions (`MotlySCL-Setup-x64.exe` và `motly-scl.exe`) sẽ được ký Authenticode với chứng chỉ cấp cho **SignPath Foundation**.
+> **Trạng thái:** Hồ sơ đăng ký đang chờ SignPath Foundation phê duyệt. Các bản Windows tới `v1.9.0-rc.3` hiện xác thực qua [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) (`motly-scl --verify-sha256`); sau khi được duyệt, các bản phát hành Windows từ GitHub Actions (`MotlySCL-Setup-x64.exe` và `motly-scl.exe`) sẽ được ký Authenticode với chứng chỉ cấp cho **SignPath Foundation**.
 
 - **Chính sách đầy đủ:** [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md) · [`motlysuana.org/code-signing`](https://motlysuana.org/code-signing)
 - **Phân quyền thành viên (dự án cá nhân duy trì độc lập, bật MFA/2FA trên GitHub & SignPath):**
@@ -204,7 +204,7 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 - [x] **v1.7:** Mã hóa Windows DPAPI & Linux Secret Service, Linux AppImage (`MPRIS`, tray), Discover, Radio, lời bài hát đồng bộ, nhập playlist, 6 giao diện, Miniplayer, kiểm tra cập nhật.
 - [x] **v1.8:** macOS Universal `.dmg`/`.zip` (Apple Silicon + Intel), Discord Rich Presence, loa Google Cast & DLNA, 16 công tắc Hiệu năng (gồm nhớ mốc nghe tiếp), xuất thẻ Motly Wrapped PNG cục bộ, đóng gói Windows Inno Setup per-user + Scoop/Winget & Linux `.deb`/`.rpm`, tối ưu đỉnh RAM khởi động & nạp đủ bài trong Album, bảng tin Đang theo dõi theo nhu cầu, 6 ngôn ngữ + chữ Ả Rập RTL, nhập playlist YouTube, lịch sử & bộ đệm thư viện cục bộ, nạp font hệ thống bằng `mmap`, GitHub Build Attestations, tự động quét VirusTotal và CI bảo mật CodeQL/RustSec/Gitleaks.
 - [x] **v1.9 (`v1.9.0-rc.2`):** Khám phá đa kệ chuẩn SoundCloud Web & mix Made For You, Dual-Auth Web Boost & hỗ trợ JWT Web mới, 3 chế độ List / Grid / Wave với sóng nhạc thật tải lười, tab Reposts trang Nghệ sĩ, đánh dấu mốc thời gian & kéo chuột phải lặp A–B, xóa bài khỏi mọi danh sách, đồng bộ số lượt thích chuẩn xác, cuộn vô hạn cho Đã thích, tự bỏ qua bài Go+ không phát được, đặt vị trí Miniplayer thông minh & khôi phục trọn vẹn cửa sổ chính, nút điều khiển nhạc trên Taskbar Thumbnail Windows (`ITaskbarList3`), sửa triệt để khôi phục từ System Tray, ảo hóa danh sách/lưới và bỏ hoàn toàn quét cookie trình duyệt.
-- [x] **Đại tu Liquid Glass (`main` / bản phát hành sắp tới):** Shader kính lỏng OpenGL thật trên thanh nổi kèm dự phòng 2D, nền ánh sáng động Apple Music `32×32` trong Now Playing (`4 KB` VRAM), lời bài hát phóng lớn & Karaoke chạy từng chữ từ 4 nguồn công khai + chỉnh lệch giây theo bài, 9 chủ đề (thêm Apple Pearl Sáng, Apple Music Nhung tối, Deezer Đậm sắc nét), chuyển động lò xo mượt cho Sidebar/overlay & thu phóng ảnh bìa khớp avatar Player Bar, xả sạch GPU/VRAM & cache nhàn rỗi, cùng hộp thoại Có gì mới & So sánh Bản cũ vs Bản mới không tốn RAM.
+- [x] **v1.9 (`v1.9.0-rc.3`) — Đại tu Liquid Glass:** Shader kính lỏng OpenGL thật trên thanh nổi kèm dự phòng 2D, nền ánh sáng động Apple Music `32×32` trong Now Playing (`4 KB` VRAM), lời bài hát phóng lớn & Karaoke chạy từng chữ từ 4 nguồn công khai (giới hạn timeout 12 giây, hủy tìm tức thì & chỉnh lệch giây theo bài), 9 chủ đề (thêm Apple Pearl Sáng, Apple Music Nhung tối, Deezer Đậm sắc nét), chuyển động lò xo mượt cho Sidebar/overlay & thu phóng ảnh bìa khớp avatar Player Bar, thẻ Standard Material 2D, giảm RAM phát nhạc nền ở Tray & khi thu nhỏ (`#48`), bảo vệ khôi phục ngữ cảnh OpenGL, cùng hộp thoại Có gì mới & So sánh Bản cũ vs Bản mới không tốn RAM.
 - [ ] **Tiếp theo:** Phím tắt toàn cục tùy chỉnh, kéo thả sắp xếp & ghim playlist, phát file nhạc cục bộ + đánh dấu cue cho mixset, và phân phối qua Homebrew Cask / AUR.
 
 ---

@@ -4,7 +4,7 @@
 
 **Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).**
 
-> **Current Status:** Application submitted / pending [SignPath Foundation](https://signpath.org/) approval. Windows binaries up to `v1.9.0-rc.2` are currently unsigned and verified via [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) and `motly-scl --verify-sha256`. Once approved, official Windows release builds published through GitHub Actions will be Authenticode-signed via SignPath.io with a certificate issued to **SignPath Foundation**.
+> **Current Status:** Application submitted / pending [SignPath Foundation](https://signpath.org/) approval. Windows binaries up to `v1.9.0-rc.3` are currently unsigned and verified via [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) and `motly-scl --verify-sha256`. Once approved, official Windows release builds published through GitHub Actions will be Authenticode-signed via SignPath.io with a certificate issued to **SignPath Foundation**.
 
 ---
 
@@ -101,7 +101,7 @@ motly-scl --verify-sha256 MotlySCL-Setup-x64.exe SHA256SUMS.txt
 
 **Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).**
 
-- **Trạng thái hiện tại:** Dự án đang gửi hồ sơ đăng ký chữ ký số mã nguồn mở miễn phí từ **SignPath Foundation**. Các bản Windows tới `v1.9.0-rc.2` hiện xác thực qua [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) và `motly-scl --verify-sha256`; ngay khi được phê duyệt, các bản phát hành Windows chính thức từ GitHub Actions (`MotlySCL-Setup-x64.exe` và `motly-scl.exe`) sẽ được ký Authenticode với tên nhà phát hành **SignPath Foundation**.
+- **Trạng thái hiện tại:** Dự án đang gửi hồ sơ đăng ký chữ ký số mã nguồn mở miễn phí từ **SignPath Foundation**. Các bản Windows tới `v1.9.0-rc.3` hiện xác thực qua [`SHA256SUMS.txt`](https://github.com/motly-suana/MotlySCL/releases/latest) và `motly-scl --verify-sha256`; ngay khi được phê duyệt, các bản phát hành Windows chính thức từ GitHub Actions (`MotlySCL-Setup-x64.exe` và `motly-scl.exe`) sẽ được ký Authenticode với tên nhà phát hành **SignPath Foundation**.
 - **Phân quyền dự án:** Do là dự án mã nguồn mở cá nhân duy trì độc lập, [`@motly-suana`](https://github.com/motly-suana) đảm nhận cả 3 vai trò **Committers / Authors**, **Reviewers** và **Approvers** (bắt buộc bật bảo mật 2 lớp MFA/2FA trên GitHub & SignPath, duyệt thủ công từng yêu cầu ký).
 - **Quy trình build sạch:** Chỉ ký tệp biên dịch trên GitHub Actions (`.github/workflows/release.yml`, khóa chặt `Cargo.lock` với `--locked`) từ thẻ tag phát hành chính thức; tuyệt đối không ký file build trên máy cá nhân hay pull request chưa duyệt.
 - **Quyền riêng tư & Giấy phép:** 100% mã nguồn mở **GPL-3.0**, hoàn toàn miễn phí, không telemetry/quảng cáo (xem chi tiết tại [`PRIVACY.md`](PRIVACY.md) và [`SECURITY.md`](SECURITY.md)).
