@@ -291,20 +291,32 @@ pub fn should_poll_default_output_route() -> bool {
     }
 }
 
-/// Returns unique `(device_id, display_name)` signature of the OS default output device.
-pub fn default_output_signature() -> Option<(String, String)> {
-    let dev = cpal::default_host().default_output_device()?;
-    let name = dev
-        .description()
-        .ok()
-        .map(|d| device_display_name(&d))
-        .unwrap_or_default();
-    let id = dev.id().map(|id| id.1).unwrap_or_default();
-    if name.is_empty() && id.is_empty() {
+fn select_output_signature(id: String, name_fallback: impl FnOnce() -> String) -> Option<(String, String)> {
+    if !id.is_empty() {
+        return Some((id, String::new()));
+    }
+    let name = name_fallback();
+    if name.is_empty() {
         None
     } else {
-        Some((id, name))
+        Some((String::new(), name))
     }
+}
+
+/// Returns a lightweight unique signature for the OS default output device.
+///
+/// Prefers `Device::id()` (on Windows WASAPI, `IMMDevice::GetId` returns the unique endpoint
+/// GUID without opening `IPropertyStore` / `PROPSYS.dll` COM property buffers) and falls back
+/// to `Device::description()` only if the backend provides no device ID.
+pub fn default_output_signature() -> Option<(String, String)> {
+    let dev = cpal::default_host().default_output_device()?;
+    let id = dev.id().map(|id| id.1).unwrap_or_default();
+    select_output_signature(id, || {
+        dev.description()
+            .ok()
+            .map(|d| device_display_name(&d))
+            .unwrap_or_default()
+    })
 }
 
 fn is_excluded_sink_device(desc: &DeviceDescription) -> bool {
@@ -700,5 +712,21 @@ mod tests {
         assert_eq!(reconnect_backoff_ms(2), 2400);
         assert_eq!(reconnect_backoff_ms(3), 4000);
         assert_eq!(reconnect_backoff_ms(10), 4000);
+    }
+
+    #[test]
+    fn select_output_signature_skips_property_store_when_device_id_present() {
+        let mut fallback_called = false;
+        let sig = select_output_signature("{0.0.0.00000000}.{abc}".to_string(), || {
+            fallback_called = true;
+            "Speakers".to_string()
+        });
+        assert!(!fallback_called);
+        assert_eq!(sig, Some(("{0.0.0.00000000}.{abc}".to_string(), String::new())));
+
+        let fallback_sig = select_output_signature(String::new(), || "Headphones".to_string());
+        assert_eq!(fallback_sig, Some((String::new(), "Headphones".to_string())));
+
+        assert_eq!(select_output_signature(String::new(), String::new), None);
     }
 }

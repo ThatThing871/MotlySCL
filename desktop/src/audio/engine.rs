@@ -38,6 +38,7 @@ use crate::audio::transition::{
 use crate::cast::{CastConnectionState, CastDevice, CastManager};
 use crate::config::TransitionMode;
 use crate::models::{AppEvent, StreamQuality};
+use crate::platform::HiddenTrimFn;
 
 const STREAM_START_BYTES: u64 = 128 * 1024;
 const STREAM_SEEK_START_BYTES: u64 = 72 * 1024;
@@ -47,8 +48,21 @@ const DEVICE_INIT_WAIT_MS: u64 = 2_200;
 const WATCHER_INTERVAL_MS: u64 = 450;
 const WATCHER_IDLE_INTERVAL_MS: u64 = 1_000;
 const AUDIO_IDLE_SUSPEND_SECS: u64 = 20;
+const DEFAULT_ROUTE_POLL_VISIBLE_SECS: u64 = 3;
+const DEFAULT_ROUTE_POLL_HIDDEN_SECS: u64 = 30;
+const HIDDEN_POST_HTTP_TRIM_SECS: u64 = 22;
+const HIDDEN_POST_PREFETCH_TRIM_SECS: u64 = 6;
+const HIDDEN_POST_CROSSFADE_TRIM_SECS: u64 = 5;
 const MACOS_APP_NAP_GRACE_SECS: u64 = 5;
 const STALL_THRESHOLD_MS: u64 = 3_200;
+
+fn default_output_poll_interval(window_hidden: bool) -> Duration {
+    if window_hidden {
+        Duration::from_secs(DEFAULT_ROUTE_POLL_HIDDEN_SECS)
+    } else {
+        Duration::from_secs(DEFAULT_ROUTE_POLL_VISIBLE_SECS)
+    }
+}
 
 #[inline]
 fn set_platform_playback_activity(active: bool) {
@@ -292,6 +306,7 @@ pub struct AudioEngine {
     fading_out: Arc<Mutex<Option<FadingOutPlayer>>>,
     audio_tx: Sender<AudioThreadCmd>,
     bg_tx: Arc<Mutex<Option<CbSender<BgAction>>>>,
+    hidden_trim_notify: Arc<Mutex<Option<HiddenTrimFn>>>,
     window_hidden: Arc<AtomicBool>,
     event_tx: CbSender<AppEvent>,
     repaint_notify: Arc<dyn Fn() + Send + Sync>,
@@ -586,6 +601,7 @@ impl AudioEngine {
             fading_out: Arc::new(Mutex::new(None)),
             audio_tx: cmd_tx,
             bg_tx,
+            hidden_trim_notify: Arc::new(Mutex::new(None)),
             window_hidden,
             event_tx,
             repaint_notify,
@@ -599,6 +615,20 @@ impl AudioEngine {
 
     pub fn attach_headless_tx(&self, tx: CbSender<BgAction>) {
         *lock_unpoisoned(&self.bg_tx) = Some(tx);
+    }
+
+    pub fn attach_hidden_trim(&self, cb: HiddenTrimFn) {
+        *lock_unpoisoned(&self.hidden_trim_notify) = Some(cb);
+    }
+
+    fn notify_hidden_trim(&self, delay: Duration) {
+        if !self.window_hidden.load(Ordering::Acquire) {
+            return;
+        }
+        let cb = lock_unpoisoned(&self.hidden_trim_notify).clone();
+        if let Some(notify) = cb {
+            notify(delay);
+        }
     }
 
     pub fn is_casting(&self) -> bool {
@@ -811,12 +841,14 @@ impl AudioEngine {
                         }
                     }
 
-                    // Poll default route only while actively playing (3s interval) so paused/tray
-                    // states avoid repeated COM/WASAPI IMMDeviceEnumerator queries, and skip on Linux
-                    // when PipeWire/PulseAudio manages sink routing without ALSA reopen.
+                    // Poll default route only while actively playing (3s visible, 30s hidden in
+                    // Tray/Taskbar since physical unplugs already reconnect immediately via
+                    // WASAPI stream invalidation) and skip on Linux PipeWire/PulseAudio.
+                    let route_poll_interval =
+                        default_output_poll_interval(engine.window_hidden.load(Ordering::Acquire));
                     if active_playing
                         && poll_default_route
-                        && default_output_check.elapsed() >= Duration::from_secs(3)
+                        && default_output_check.elapsed() >= route_poll_interval
                     {
                         default_output_check = Instant::now();
                         let using_system_default = lock_unpoisoned(&engine.selected_device)
@@ -1889,6 +1921,7 @@ impl AudioEngine {
                         cache.enforce_limit(cache_limit_mb, Some(track_id));
                     });
                 }
+                self.notify_hidden_trim(Duration::from_secs(HIDDEN_POST_HTTP_TRIM_SECS));
             }
             Ok(Err(err)) => {
                 self.clear_loading_if(generation);
@@ -2675,6 +2708,8 @@ impl AudioEngine {
                 quality: in_quality,
                 plan,
             }));
+            drop(pf);
+            engine.notify_hidden_trim(Duration::from_secs(HIDDEN_POST_PREFETCH_TRIM_SECS));
         });
     }
 
@@ -2721,6 +2756,7 @@ impl AudioEngine {
                 } else {
                     client.report_cached_play(track_id).await;
                 }
+                engine.notify_hidden_trim(Duration::from_secs(HIDDEN_POST_HTTP_TRIM_SECS));
             }
         });
     }
@@ -3058,6 +3094,7 @@ impl AudioEngine {
                     p.set_volume(base_vol);
                 }
                 engine.cleanup_fading_out();
+                engine.notify_hidden_trim(Duration::from_secs(HIDDEN_POST_CROSSFADE_TRIM_SECS));
             }
         });
     }
@@ -3239,5 +3276,11 @@ mod tests {
         assert!(!should_keep_audio_awake(false, true));
         assert!(!should_keep_audio_awake(true, false));
         assert!(should_keep_audio_awake(true, true));
+    }
+
+    #[test]
+    fn default_output_poll_interval_slows_down_while_window_is_hidden() {
+        assert_eq!(default_output_poll_interval(false), Duration::from_secs(3));
+        assert_eq!(default_output_poll_interval(true), Duration::from_secs(30));
     }
 }

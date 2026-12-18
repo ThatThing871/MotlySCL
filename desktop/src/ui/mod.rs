@@ -1852,6 +1852,10 @@ impl NativeApp for MotlyApp {
         std::mem::replace(&mut self.post_paint_trim_requested, false)
     }
 
+    fn attach_hidden_trim(&mut self, notify: crate::platform::HiddenTrimFn) {
+        self.audio.attach_hidden_trim(notify);
+    }
+
     fn on_exit(&mut self, window: &Window) {
         self.persist_window_geometry_on_exit(window);
         self.flush_progress_sync_on_exit();

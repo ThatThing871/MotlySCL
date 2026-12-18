@@ -56,6 +56,7 @@ pub enum RunnerEvent {
         track: Option<(String, String)>,
         playing: bool,
     },
+    ScheduleHiddenTrim(Duration),
 }
 
 pub struct NativeWindowConfig {
@@ -98,10 +99,14 @@ pub trait NativeApp {
     fn take_post_paint_trim_request(&mut self) -> bool {
         false
     }
+    /// Registers a coalesced callback allowing background audio/network workers to schedule
+    /// a debounced hidden memory settle once a stream download, play report, or prefetch ends.
+    fn attach_hidden_trim(&mut self, _notify: HiddenTrimFn) {}
     fn on_exit(&mut self, window: &Window);
 }
 
 pub type TraySyncFn = Arc<dyn Fn(Option<(String, String)>, bool) + Send + Sync>;
+pub type HiddenTrimFn = Arc<dyn Fn(Duration) + Send + Sync>;
 
 pub type AppFactory = Box<
     dyn FnOnce(&egui::Context, &Window, Arc<dyn Fn() + Send + Sync>, TraySyncFn) -> Box<dyn NativeApp>,
@@ -112,6 +117,7 @@ struct GlState {
     gl_context: Option<PossiblyCurrentContext>,
     gl_surface: Surface<WindowSurface>,
     surface_size: (u32, u32),
+    context_current: bool,
     gl: Arc<glow::Context>,
     window: Window,
 }
@@ -238,15 +244,27 @@ impl GlState {
             gl_context: Some(gl_context),
             gl_surface,
             surface_size: (w_px.max(1), h_px.max(1)),
+            context_current: true,
             gl,
             window,
         })
+    }
+
+    fn ensure_current(&mut self) {
+        if !self.context_current {
+            if let Some(ref ctx) = self.gl_context {
+                if ctx.make_current(&self.gl_surface).is_ok() {
+                    self.context_current = true;
+                }
+            }
+        }
     }
 
     fn resize(&mut self, physical_size: winit::dpi::PhysicalSize<u32>) {
         if physical_size.width == 0 || physical_size.height == 0 {
             return;
         }
+        self.ensure_current();
         if let Some(ref ctx) = self.gl_context {
             let w = NonZeroU32::new(physical_size.width).unwrap();
             let h = NonZeroU32::new(physical_size.height).unwrap();
@@ -256,6 +274,7 @@ impl GlState {
     }
 
     fn ensure_surface_size(&mut self, physical_size: winit::dpi::PhysicalSize<u32>) {
+        self.ensure_current();
         if physical_size.width == 0 || physical_size.height == 0 {
             return;
         }
@@ -264,10 +283,14 @@ impl GlState {
         }
     }
 
-    /// Shrinks the OpenGL swapchain backbuffer to 1×1, unbinds all GPU state, and waits for
-    /// `gl.finish()` so WDDM / Intel / NVIDIA / AMD / Mesa drivers immediately release
-    /// full-screen backbuffers & deleted texture/FBO/shader allocations when hidden in Tray.
-    fn shrink_surface_for_sleep(&mut self) {
+    /// Shrinks the OpenGL swapchain backbuffer to 1×1, unbinds all GPU state, runs a single
+    /// consolidated `gl.finish()`, and detaches the context from the UI thread so WDDM /
+    /// Intel / NVIDIA / AMD / Mesa drivers release full-screen backbuffers and stay completely
+    /// idle while hidden in System Tray or minimized to Taskbar.
+    fn suspend_for_sleep(&mut self) {
+        if !self.context_current {
+            return;
+        }
         if let Some(ref ctx) = self.gl_context {
             if self.surface_size != (1, 1) {
                 let one = NonZeroU32::MIN;
@@ -287,10 +310,14 @@ impl GlState {
                 self.gl.use_program(None);
                 self.gl.finish();
             }
+            if ctx.make_not_current_in_place().is_ok() {
+                self.context_current = false;
+            }
         }
     }
 
-    fn swap_buffers(&self) {
+    fn swap_buffers(&mut self) {
+        self.ensure_current();
         if let Some(ref ctx) = self.gl_context {
             let _ = self.gl_surface.swap_buffers(ctx);
         }
@@ -298,7 +325,10 @@ impl GlState {
 
     fn release_context(&mut self) {
         if let Some(ctx) = self.gl_context.take() {
-            let _ = ctx.make_not_current();
+            if self.context_current {
+                let _ = ctx.make_not_current();
+                self.context_current = false;
+            }
         }
     }
 }
@@ -321,6 +351,96 @@ const STARTUP_TRIM_DELAY: Duration = Duration::from_secs(4);
 /// `20s` idle audio output suspend) to reclaim pages faulted in by finishing background tasks
 /// while hidden/minimized and not playing audio, before parking in `ControlFlow::Wait` at 0 Hz.
 const IDLE_SETTLE_TRIM_DELAY: Duration = Duration::from_secs(22);
+/// Fast Stage-1 settle delay while background audio playback is active (`5s`) to reclaim
+/// immediate post-hide progress saves, cancelled artwork/lyrics futures, and driver teardown.
+const PLAYBACK_FAST_SETTLE_DELAY: Duration = Duration::from_secs(5);
+/// Fast post-track-transition settle delay (`6s`) after a headless track switch / resume.
+const PLAYBACK_TRACK_CHANGE_SETTLE_DELAY: Duration = Duration::from_secs(6);
+/// Stage-2 settle delay (`35s`) capturing post-hide stream completion, `20s` HTTP idle pool
+/// expiry, and `30s` play-history reporting before parking at 0 Hz.
+const PLAYBACK_POST_BURST_SETTLE_DELAY: Duration = Duration::from_secs(35);
+/// Minimum cooldown between consecutive hidden memory reclaims to prevent page-fault thrash.
+const HIDDEN_TRIM_MIN_COOLDOWN: Duration = Duration::from_secs(12);
+
+/// Coalesced, strictly debounced hidden-window memory settle scheduler.
+///
+/// Parks completely at `0 Hz` (`ControlFlow::Wait`) during steady background playback and only
+/// schedules bounded wakeups after entering Tray/Minimize sleep, headless track transitions,
+/// or completed network/decoder bursts — with zero OpenGL calls while hidden.
+#[derive(Default)]
+struct HiddenTrimSchedule {
+    next_at: Option<Instant>,
+    followup_at: Option<Instant>,
+    last_trimmed_at: Option<Instant>,
+}
+
+impl HiddenTrimSchedule {
+    fn on_enter_sleep(&mut self, now: Instant, playback_active: bool) {
+        self.last_trimmed_at = Some(now);
+        if playback_active {
+            self.next_at = Some(now + PLAYBACK_FAST_SETTLE_DELAY);
+            self.followup_at = Some(now + PLAYBACK_POST_BURST_SETTLE_DELAY);
+        } else {
+            self.next_at = Some(now + IDLE_SETTLE_TRIM_DELAY);
+            self.followup_at = None;
+        }
+    }
+
+    fn on_tray_sync(&mut self, now: Instant, playing: bool) {
+        if playing {
+            self.schedule_after_burst(now, PLAYBACK_TRACK_CHANGE_SETTLE_DELAY);
+            self.schedule_after_burst(now, PLAYBACK_POST_BURST_SETTLE_DELAY);
+        } else {
+            self.followup_at = None;
+            let earliest = self
+                .last_trimmed_at
+                .map_or(now, |last| last + HIDDEN_TRIM_MIN_COOLDOWN);
+            self.next_at = Some((now + IDLE_SETTLE_TRIM_DELAY).max(earliest));
+        }
+    }
+
+    fn schedule_after_burst(&mut self, now: Instant, delay: Duration) {
+        let earliest = self
+            .last_trimmed_at
+            .map_or(now, |last| last + HIDDEN_TRIM_MIN_COOLDOWN);
+        let target = (now + delay).max(earliest);
+        match self.next_at {
+            None => self.next_at = Some(target),
+            Some(cur) => {
+                if target + HIDDEN_TRIM_MIN_COOLDOWN <= cur {
+                    self.followup_at = Some(self.followup_at.map_or(cur, |f| f.max(cur)));
+                    self.next_at = Some(target);
+                } else if target <= cur + HIDDEN_TRIM_MIN_COOLDOWN {
+                    self.next_at = Some(cur.max(target));
+                } else {
+                    self.followup_at = Some(self.followup_at.map_or(target, |f| f.max(target)));
+                }
+            }
+        }
+    }
+
+    fn poll_due(&mut self, now: Instant) -> bool {
+        if self.next_at.is_some_and(|t| now >= t) {
+            self.last_trimmed_at = Some(now);
+            self.next_at = self
+                .followup_at
+                .take()
+                .map(|f| f.max(now + HIDDEN_TRIM_MIN_COOLDOWN));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.next_at
+    }
+
+    fn clear(&mut self) {
+        self.next_at = None;
+        self.followup_at = None;
+    }
+}
 /// Maximum time a queued `request_redraw()` can suppress subsequent redraw requests before
 /// expiring. Prevents a dropped/coalesced redraw during tray-restore, Task Manager close,
 /// or window-map transitions from ever permanently stalling UI repaints.
@@ -360,7 +480,7 @@ struct ActiveRunner {
     /// one-shot OpenGL shader compiler, TLS cert setup, and startup JSON pages from the OS
     /// working set without releasing visible textures or causing flicker.
     startup_trim_at: Option<Instant>,
-    idle_settle_trim_at: Option<Instant>,
+    hidden_trim: HiddenTrimSchedule,
     redraw_queued_at: Option<Instant>,
     first_frame_shown: bool,
     is_maximized: bool,
@@ -431,6 +551,7 @@ impl MotlyRunner {
         }
         st.shutdown_done = true;
         st.app.on_exit(&st.gl_state.window);
+        st.gl_state.ensure_current();
         crate::ui::glass_gl::destroy_all(&st.gl_state.gl);
         crate::ui::ambient_gl::destroy_all(&st.gl_state.gl);
         st.painter.destroy();
@@ -459,27 +580,37 @@ impl MotlyRunner {
         st.suppress_repaint_cb.store(true, Ordering::Release);
         let flush_out = st.egui_ctx.run(flush_input, |_| {});
         st.suppress_repaint_cb.store(false, Ordering::Release);
-        for (id, image_delta) in &flush_out.textures_delta.set {
-            st.painter.set_texture(*id, image_delta);
-        }
-        for id in flush_out.textures_delta.free {
-            st.painter.free_texture(id);
-        }
 
         let delta = {
             let tex_mgr = st.egui_ctx.tex_manager();
             let mut tm = tex_mgr.write();
             tm.take_delta()
         };
-        for (id, image_delta) in &delta.set {
-            st.painter.set_texture(*id, image_delta);
+        let has_tex_work = !flush_out.textures_delta.set.is_empty()
+            || !flush_out.textures_delta.free.is_empty()
+            || !delta.set.is_empty()
+            || !delta.free.is_empty();
+
+        // Only touch OpenGL if the context is currently active or pending texture frees exist
+        // (avoids waking the GPU driver when transitioning Minimized -> Tray).
+        if st.gl_state.context_current || has_tex_work {
+            st.gl_state.ensure_current();
+            for (id, image_delta) in &flush_out.textures_delta.set {
+                st.painter.set_texture(*id, image_delta);
+            }
+            for id in flush_out.textures_delta.free {
+                st.painter.free_texture(id);
+            }
+            for (id, image_delta) in &delta.set {
+                st.painter.set_texture(*id, image_delta);
+            }
+            for id in delta.free {
+                st.painter.free_texture(id);
+            }
+            let _ = crate::ui::glass_gl::release_gpu_resources(&st.gl_state.gl);
+            let _ = crate::ui::ambient_gl::release_gpu_resources(&st.gl_state.gl);
+            st.gl_state.suspend_for_sleep();
         }
-        for id in delta.free {
-            st.painter.free_texture(id);
-        }
-        let _ = crate::ui::glass_gl::release_gpu_resources(&st.gl_state.gl);
-        let _ = crate::ui::ambient_gl::release_gpu_resources(&st.gl_state.gl);
-        st.gl_state.shrink_surface_for_sleep();
         crate::platform::trim_process_memory();
     }
 
@@ -512,14 +643,14 @@ impl MotlyRunner {
         st.gl_state.window.set_visible(false);
         st.app.on_hide_to_tray(&st.egui_ctx, &st.gl_state.window);
         Self::flush_and_trim_working_set(st);
-        let settle_delay = if st.app.is_background_playback_active() {
-            Duration::from_secs(5)
+        let now = Instant::now();
+        st.hidden_trim
+            .on_enter_sleep(now, st.app.is_background_playback_active());
+        if let Some(deadline) = st.hidden_trim.next_deadline() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
-            IDLE_SETTLE_TRIM_DELAY
-        };
-        let settle_at = Instant::now() + settle_delay;
-        st.idle_settle_trim_at = Some(settle_at);
-        event_loop.set_control_flow(ControlFlow::WaitUntil(settle_at));
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
     }
 
     fn enter_minimized_sleep(
@@ -543,14 +674,14 @@ impl MotlyRunner {
         // the Taskbar button intact and routing track changes via HeadlessController.
         st.app.on_minimize_to_taskbar(&st.egui_ctx);
         Self::flush_and_trim_working_set(st);
-        let settle_delay = if st.app.is_background_playback_active() {
-            Duration::from_secs(5)
+        let now = Instant::now();
+        st.hidden_trim
+            .on_enter_sleep(now, st.app.is_background_playback_active());
+        if let Some(deadline) = st.hidden_trim.next_deadline() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
-            IDLE_SETTLE_TRIM_DELAY
-        };
-        let settle_at = Instant::now() + settle_delay;
-        st.idle_settle_trim_at = Some(settle_at);
-        event_loop.set_control_flow(ControlFlow::WaitUntil(settle_at));
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
     }
 
     fn raise_window_to_front(window: &Window) {
@@ -576,8 +707,9 @@ impl MotlyRunner {
         st.minimized_sleep = false;
         st.occluded = false;
         st.covered_by_foreground = false;
-        st.idle_settle_trim_at = None;
+        st.hidden_trim.clear();
         hidden.store(false, Ordering::Release);
+        st.gl_state.ensure_current();
         st.app.on_restore_from_minimize();
         st.gl_state.ensure_surface_size(st.gl_state.window.inner_size());
         Self::raise_window_to_front(&st.gl_state.window);
@@ -591,11 +723,12 @@ impl MotlyRunner {
         st.minimized_sleep = false;
         st.occluded = false;
         st.covered_by_foreground = false;
-        st.idle_settle_trim_at = None;
+        st.hidden_trim.clear();
         st.redraw_queued_at = None;
-        // Clear `hidden` BEFORE showing the native window so Win32/X11/AppKit paint & focus
-        // events delivered during show are never discarded.
+        // Clear `hidden` and re-attach GL context BEFORE showing the native window so
+        // Win32/X11/AppKit paint & focus events delivered during show never discard or miss GL.
         hidden.store(false, Ordering::Release);
+        st.gl_state.ensure_current();
         #[cfg(target_os = "windows")]
         {
             if let Ok(wh) = st.gl_state.window.window_handle() {
@@ -667,6 +800,7 @@ impl MotlyRunner {
             event_loop.exit();
             return;
         }
+        st.gl_state.ensure_current();
 
         let win = &st.gl_state.window;
         #[cfg(target_os = "windows")]
@@ -968,7 +1102,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         if self.state.is_some() {
             return;
         }
-        let gl_state = match GlState::create(event_loop, &mut self.cfg) {
+        let mut gl_state = match GlState::create(event_loop, &mut self.cfg) {
             Ok(s) => s,
             Err(err) => {
                 self.startup_error = Some(err);
@@ -1031,9 +1165,17 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         let sync_tray: TraySyncFn = Arc::new(move |track, playing| {
             let _ = sync_proxy.send_event(RunnerEvent::SyncTray { track, playing });
         });
+        let trim_proxy = self.proxy.clone();
+        let trim_hidden = self.window_hidden.clone();
+        let schedule_hidden_trim: HiddenTrimFn = Arc::new(move |delay| {
+            if trim_hidden.load(Ordering::Acquire) {
+                let _ = trim_proxy.send_event(RunnerEvent::ScheduleHiddenTrim(delay));
+            }
+        });
 
         let factory = self.factory.take().expect("AppFactory called once");
-        let app = factory(&egui_ctx, &gl_state.window, wake_tray, sync_tray);
+        let mut app = factory(&egui_ctx, &gl_state.window, wake_tray, sync_tray);
+        app.attach_hidden_trim(schedule_hidden_trim);
 
         // Clear framebuffer to dark obsidian and swap once BEFORE showing to eliminate white flash.
         let init_dims: [u32; 2] = gl_state.window.inner_size().into();
@@ -1071,7 +1213,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             app,
             next_repaint: Some(Instant::now()),
             startup_trim_at: None,
-            idle_settle_trim_at: None,
+            hidden_trim: HiddenTrimSchedule::default(),
             redraw_queued_at: Some(Instant::now()),
             first_frame_shown: false,
             is_maximized: initial_maximized,
@@ -1160,6 +1302,14 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             RunnerEvent::SyncTray { track, playing } => {
                 let meta = track.as_ref().map(|(t, a)| (t.as_str(), a.as_str()));
                 st.app.on_headless_tray_sync(meta, playing);
+                if self.window_hidden.load(Ordering::Acquire) {
+                    st.hidden_trim.on_tray_sync(Instant::now(), playing);
+                }
+            }
+            RunnerEvent::ScheduleHiddenTrim(delay) => {
+                if self.window_hidden.load(Ordering::Acquire) {
+                    st.hidden_trim.schedule_after_burst(Instant::now(), delay);
+                }
             }
         }
     }
@@ -1328,18 +1478,14 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         {
             st.next_repaint = None;
             st.redraw_queued_at = None;
-            if let Some(trim_at) = st.idle_settle_trim_at {
-                let now = Instant::now();
-                if now >= trim_at {
-                    st.idle_settle_trim_at = None;
-                    unsafe {
-                        st.gl_state.gl.finish();
-                    }
-                    crate::platform::trim_process_memory();
-                    event_loop.set_control_flow(ControlFlow::Wait);
-                } else {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(trim_at));
-                }
+            let now = Instant::now();
+            if st.hidden_trim.poll_due(now) {
+                // Zero OpenGL calls while hidden/minimized (context stays detached so the GPU
+                // driver never re-enters or faults private pages back into RAM).
+                crate::platform::trim_process_memory();
+            }
+            if let Some(deadline) = st.hidden_trim.next_deadline() {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             } else {
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
@@ -1541,5 +1687,64 @@ mod tests {
         assert_eq!(cap_ui_texture_side(4096), 4096);
         assert_eq!(cap_ui_texture_side(2048), 2048);
         assert_eq!(cap_ui_texture_side(1024), 1024);
+    }
+
+    #[test]
+    fn hidden_trim_schedule_arms_two_stage_settle_for_playback_and_single_for_idle() {
+        let t0 = Instant::now();
+        let mut sched = HiddenTrimSchedule::default();
+
+        // Active playback arms fast Stage-1 (5s) + post-HTTP/play-report Stage-2 (35s).
+        sched.on_enter_sleep(t0, true);
+        assert_eq!(sched.next_deadline(), Some(t0 + PLAYBACK_FAST_SETTLE_DELAY));
+        assert!(!sched.poll_due(t0 + Duration::from_secs(4)));
+        assert!(sched.poll_due(t0 + PLAYBACK_FAST_SETTLE_DELAY));
+        assert_eq!(
+            sched.next_deadline(),
+            Some(t0 + PLAYBACK_POST_BURST_SETTLE_DELAY)
+        );
+        assert!(sched.poll_due(t0 + PLAYBACK_POST_BURST_SETTLE_DELAY));
+        assert_eq!(sched.next_deadline(), None);
+
+        // Idle sleep arms a single 22s settle and then parks indefinitely.
+        sched.on_enter_sleep(t0, false);
+        assert_eq!(sched.next_deadline(), Some(t0 + IDLE_SETTLE_TRIM_DELAY));
+        assert!(sched.poll_due(t0 + IDLE_SETTLE_TRIM_DELAY));
+        assert_eq!(sched.next_deadline(), None);
+    }
+
+    #[test]
+    fn hidden_trim_schedule_coalesces_bursts_enforces_cooldown_and_clears_on_wake() {
+        let t0 = Instant::now();
+        let mut sched = HiddenTrimSchedule::default();
+        sched.on_enter_sleep(t0, true);
+        assert!(sched.poll_due(t0 + PLAYBACK_FAST_SETTLE_DELAY));
+
+        // Stream finishing at t=8s (+22s -> 30s) falls inside the 12s window of Stage-2 (35s),
+        // so it coalesces into the single 35s trim without thrashing.
+        sched.schedule_after_burst(t0 + Duration::from_secs(8), Duration::from_secs(22));
+        assert_eq!(
+            sched.next_deadline(),
+            Some(t0 + PLAYBACK_POST_BURST_SETTLE_DELAY)
+        );
+
+        // Play-report finishing at t=30s (+22s -> 52s) lands past the 35s window -> queued as followup.
+        sched.schedule_after_burst(t0 + Duration::from_secs(30), Duration::from_secs(22));
+        assert!(sched.poll_due(t0 + PLAYBACK_POST_BURST_SETTLE_DELAY));
+        assert_eq!(sched.next_deadline(), Some(t0 + Duration::from_secs(52)));
+        assert!(sched.poll_due(t0 + Duration::from_secs(52)));
+        assert_eq!(sched.next_deadline(), None);
+
+        // Headless track transition re-arms fast settle (respecting cooldown) + 35s followup.
+        let t_next = t0 + Duration::from_secs(54);
+        sched.on_tray_sync(t_next, true);
+        assert_eq!(
+            sched.next_deadline(),
+            Some(t0 + Duration::from_secs(52) + HIDDEN_TRIM_MIN_COOLDOWN)
+        );
+
+        // Waking window clears all pending hidden deadlines immediately.
+        sched.clear();
+        assert_eq!(sched.next_deadline(), None);
     }
 }

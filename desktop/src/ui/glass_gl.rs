@@ -103,19 +103,19 @@ pub fn probe_gpu_support(gl: &glow::Context) -> bool {
 }
 
 /// Releases ALL offscreen FBOs, textures, compiled GLSL programs, and VAO immediately
-/// (followed by unbinding GL state and `gl.finish()`) so hiding to System Tray, minimizing,
-/// toggling the shader OFF, or switching to a non-glass theme returns 100% of graphics driver RAM.
+/// without calling `gl.finish()` (the caller runs one consolidated `gl.finish()` after
+/// tearing down all GL surfaces/contexts during Tray/Minimize sleep).
 pub fn release_gpu_resources(gl: &glow::Context) -> bool {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    guard.release_all_gpu(gl)
+    guard.release_all_gpu(gl, false)
 }
 
 /// Releases all Liquid Glass GPU objects only when currently allocated.
-/// Returns `true` if GPU objects were actually freed (caller may trim process working set).
+/// Returns `true` if GPU objects were actually freed (caller may reclaim freed pages).
 pub fn release_gpu_resources_if_allocated(gl: &glow::Context) -> bool {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
     if guard.fbos.is_some() || guard.programs.is_some() {
-        guard.release_all_gpu(gl)
+        guard.release_all_gpu(gl, true)
     } else {
         false
     }
@@ -145,7 +145,7 @@ pub fn release_unused_fbos(gl: &glow::Context, current_frame: u64, idle_frames: 
 /// Destroys every OpenGL object owned by the glass renderer during application shutdown.
 pub fn destroy_all(gl: &glow::Context) {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    let _ = guard.release_all_gpu(gl);
+    let _ = guard.release_all_gpu(gl, true);
 }
 
 /// Render layer pass used to schedule backdrop capture in the exact right order:
@@ -564,7 +564,7 @@ impl GlassEngine {
         self.captured_fg_frame = 0;
     }
 
-    fn release_all_gpu(&mut self, gl: &glow::Context) -> bool {
+    fn release_all_gpu(&mut self, gl: &glow::Context, finish: bool) -> bool {
         let had_any = self.fbos.is_some() || self.programs.is_some();
         self.release_fbos_no_finish(gl);
         if let Some(progs) = self.programs.take() {
@@ -584,7 +584,9 @@ impl GlassEngine {
                 gl.bind_vertex_array(None);
                 gl.use_program(None);
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                gl.finish();
+                if finish {
+                    gl.finish();
+                }
             }
         }
         had_any

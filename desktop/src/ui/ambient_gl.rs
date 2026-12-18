@@ -44,18 +44,19 @@ pub fn is_supported() -> bool {
     AMBIENT_GPU_OK.load(Ordering::Acquire) && crate::ui::glass_gl::gpu_supported()
 }
 
-/// Releases all OpenGL resources owned by the Living Light shader (program, VAO, `32×32` textures).
+/// Releases all OpenGL resources owned by the Living Light shader (program, VAO, `32×32` textures)
+/// without calling `gl.finish()` (the caller runs one consolidated `gl.finish()` on sleep).
 /// Returns `true` if any GPU resources were actually freed.
 pub fn release_gpu_resources(gl: &glow::Context) -> bool {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    guard.release_all_gpu(gl)
+    guard.release_all_gpu(gl, false)
 }
 
 /// Releases Living Light GPU resources only when currently allocated.
 pub fn release_gpu_resources_if_allocated(gl: &glow::Context) -> bool {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
     if guard.gpu.is_some() {
-        guard.release_all_gpu(gl)
+        guard.release_all_gpu(gl, true)
     } else {
         false
     }
@@ -64,7 +65,7 @@ pub fn release_gpu_resources_if_allocated(gl: &glow::Context) -> bool {
 /// Destroys all OpenGL resources owned by the Living Light shader on application shutdown.
 pub fn destroy_all(gl: &glow::Context) {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    let _ = guard.release_all_gpu(gl);
+    let _ = guard.release_all_gpu(gl, true);
 }
 
 /// Downsamples and pre-blurs any decoded album cover into a compact `32×32` RGBA8 buffer (`4 KB`)
@@ -420,7 +421,7 @@ impl AmbientEngine {
         }
     }
 
-    fn release_all_gpu(&mut self, gl: &glow::Context) -> bool {
+    fn release_all_gpu(&mut self, gl: &glow::Context, finish: bool) -> bool {
         let Some(gpu) = self.gpu.take() else {
             return false;
         };
@@ -433,7 +434,9 @@ impl AmbientEngine {
             gl.delete_vertex_array(gpu.vao);
             gl.delete_program(gpu.program);
             crate::ui::glass_gl::restore_egui_callback_state(gl, None);
-            gl.finish();
+            if finish {
+                gl.finish();
+            }
         }
         true
     }
