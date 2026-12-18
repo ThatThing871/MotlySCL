@@ -4,19 +4,28 @@ All notable changes to **MotlySCL** are summarized below. Detailed bilingual rel
 
 ## [Unreleased]
 
-- **Apple Music & PureTune Liquid Glass Overhaul:**
+## [v1.9.0-rc.3] — 2026-12-18
+
+Full bilingual notes & checksums: [`docs/releases/v1.9.0-rc.3.md`](docs/releases/v1.9.0-rc.3.md) · [GitHub Release](https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.0-rc.3)
+
+- **Apple Music & PureTune Liquid Glass Overhaul (PR `#47`):**
   - Added a real OpenGL **Liquid Glass GLSL refraction shader** (`desktop/src/ui/glass_gl.rs`) with Dual Kawase blur (`<= 960x540` bounded FBOs), lens-dome UV refraction, and Fresnel rim highlights exclusively on floating chrome (Player Capsule, Floating Sidebar, Queue Drawer, Popovers, Miniplayer), with automatic 2D fallback on older drivers and an instant toggle in **Settings → Appearance / Performance**.
   - Added **Apple Music Living Light** (`desktop/src/ui/ambient_gl.rs`) — a vivid `32x32` cover-fluid ambient shader active strictly inside Now Playing (Cover Focus, Lyrics, Queue) using only `4 KB` VRAM and zero extra FBOs.
   - Added 3 new theme presets (**9 built-in themes** total): **Apple Pearl Light**, **Apple Music Velvet**, and **Deezer Dark**, plus a full-bleed Discover shelf layout and macOS System Settings-inspired configuration UI with clear RAM-impact notes.
   - Added critically-damped **spring physics** (`desktop/src/ui/spring.rs`) across Sidebar collapse, shared-element Now Playing cover zoom docking directly into the Player Bar's `44x44` mini-avatar, segmented tabs, and floating overlays.
-- **Giant Synced & Karaoke Lyrics (4 Sources):**
+- **Giant Synced & Karaoke Lyrics across 4 Zero-Auth Sources (PR `#47`, pre-release hardening):**
   - Redesigned Now Playing with **Cover Focus** and **Giant Apple Music-style Synced & Word-by-Word Karaoke Lyrics** (`desktop/src/ui/lyrics_view.rs`), smooth 60fps pacing, pure CPU distance opacity falloff (zero per-line GPU blur), and per-track manual sync offset (`lyrics_offsets`).
   - Expanded lyrics resolution (`desktop/src/api/lyrics.rs`) to 4 public zero-auth sources: **LRCLib** (`lrclib.net`), **NetEase Cloud Music** (`music.163.com`), **Lyrist** (`lyrist.vercel.app`), and **Lyrics.ovh** (`api.lyrics.ovh`).
-- **In-App What's New, Changelog & Old-vs-New Version Comparison:**
+  - Added a `12s` aggregate lookup timeout (`TOTAL_LYRICS_TIMEOUT`), `AbortHandle` cancellation on track changes, tray/minimize hiding, queue resets, or toggle-off, and deferred loading until the Lyrics view is visibly open.
+- **In-App What's New, Changelog & Old-vs-New Version Comparison (PR `#47`):**
   - Added a zero-RAM compile-time static **What's New / Changelog** modal (`desktop/src/ui/changelog_modal.rs`) that automatically summarizes new features once after upgrading (with a **"Don't show automatically after updates"** checkbox and toggle in **Settings → About**), displays full release history, and lets users compare any older version against any newer version side by side.
-- **GPU/VRAM & Cache Efficiency:**
-  - Kept Wave & content cards on crisp **Standard Material 2D** (-33%–50% GPU load), released OpenGL FBOs/textures/shaders/VAO on Tray hide, minimize, Now Playing cover mode, and shader toggle-off, and cleaned inactive UI/tab caches for an even lower open-window and Tray RAM footprint.
+- **GPU/VRAM, Tray & Background Playback Efficiency (PR `#47`, PR `#48`, pre-release hardening):**
+  - Lowered System Tray and minimized Taskbar background playback RAM (`#48`) by cleanly releasing OpenGL surfaces/FBOs, idle UI caches, and CJK/heavy font atlases on sleep and coalescing background track-switch wakeups without triggering redundant repaints.
+  - Added checked OpenGL `ensure_current()` return values with a 50ms retry path on transient context loss and panic-safe RAII `RepaintSuppressGuard` in `desktop/src/platform/runner.rs`.
+  - Kept Wave & content cards on crisp **Standard Material 2D** (-33%–50% GPU load) and released OpenGL FBOs/textures/shaders/VAO on Tray hide, minimize, Now Playing cover mode, and shader toggle-off.
   - Updated `.github/workflows/signpath-test.yml` to accept prerelease SemVer strings in `desktop/Cargo.toml`.
+- **Documentation & Showcase (`276f7d2`):**
+  - Refreshed bilingual README hero showcase, Bento feature grid, and 12 Liquid Glass screenshots, and corrected the Lyrist endpoint path pattern in `SECURITY.md`.
 
 ## [v1.9.0-rc.2] — 2026-12-16
 

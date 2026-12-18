@@ -19,6 +19,9 @@ use serde::Deserialize;
 
 const MAX_LYRICS_BYTES: usize = 512 * 1024;
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Aggregate wall-clock budget across all sequential lyrics providers so a slow or
+/// unreachable upstream cannot hold a background lookup task open for ~85s.
+pub const TOTAL_LYRICS_TIMEOUT: Duration = Duration::from_secs(12);
 const LYRICS_USER_AGENT: &str = concat!(
     "MotlySCL/",
     env!("CARGO_PKG_VERSION"),

@@ -23,10 +23,10 @@ use crate::ui::widgets::{card_divider, chip_toggle, paint_floating_glass_panel, 
 
 /// Release identifier paired with `CARGO_PKG_VERSION` so any package version bump OR new top
 /// changelog entry triggers the post-update What's New dialog exactly once.
-pub const CHANGELOG_HEAD_ID: &str = "2.0.0-liquid-glass";
+pub const CHANGELOG_HEAD_ID: &str = "1.9.0-rc.3";
 
 /// Compile-time unique version stamp persisted in `config.json` (`last_seen_version`).
-pub const EFFECTIVE_RELEASE_STAMP: &str = concat!(env!("CARGO_PKG_VERSION"), "@2.0.0-liquid-glass");
+pub const EFFECTIVE_RELEASE_STAMP: &str = env!("CARGO_PKG_VERSION");
 
 const GITHUB_RELEASES_URL: &str = "https://github.com/motly-suana/MotlySCL/releases";
 
@@ -86,6 +86,18 @@ pub struct ChangeItem {
 }
 
 impl ChangeItem {
+    const fn new(en: &'static str, vi: &'static str) -> Self {
+        Self { tag: ChangeTag::New, en, vi }
+    }
+
+    const fn improved(en: &'static str, vi: &'static str) -> Self {
+        Self { tag: ChangeTag::Improved, en, vi }
+    }
+
+    const fn fixed(en: &'static str, vi: &'static str) -> Self {
+        Self { tag: ChangeTag::Fixed, en, vi }
+    }
+
     fn text(self, lang: Language) -> &'static str {
         match lang {
             Language::Vietnamese => self.vi,
@@ -130,54 +142,29 @@ impl ReleaseNote {
     }
 }
 
+const RC3_ITEMS: &[ChangeItem] = &[
+    ChangeItem::new("Real OpenGL Liquid Glass GLSL shader (Dual Kawase blur, lens refraction, Fresnel rim highlights) exclusively on floating chrome (Player Capsule, Sidebar, Queue Drawer, Popovers, Miniplayer) with automatic 2D fallback.", "Shader kính lỏng OpenGL thật (làm mờ Dual Kawase, khúc xạ thấu kính, viền sáng Fresnel) cho các lớp nổi (Thanh nhạc, Sidebar, Hàng đợi, Popover, Miniplayer) kèm tự động dự phòng 2D."),
+    ChangeItem::new("Apple Music Living Light 32x32 fluid cover shader in Now Playing (Cover Focus, Lyrics & Queue) using 4 KB VRAM and zero extra FBOs.", "Nền ánh sáng động kiểu Apple Music (32x32 từ ảnh bìa) trong Now Playing (Cover Focus, Lời bài hát, Hàng đợi), chỉ tốn 4 KB VRAM và 0 FBO phụ."),
+    ChangeItem::new("Giant Apple Music-style Synced & Word-by-Word Karaoke Lyrics across 4 sources (LRCLib, NetEase, Lyrist, Lyrics.ovh) with 60fps pacing, 12s bounded lookup timeout, instant abort on skip/hide, and per-track sync offset.", "Lời bài hát phóng lớn kiểu Apple Music kèm chế độ Karaoke chạy từng chữ từ 4 nguồn (LRCLib, NetEase, Lyrist, Lyrics.ovh), cuộn mượt 60fps, giới hạn timeout 12 giây, hủy tìm ngay khi chuyển bài/ẩn cửa sổ và chỉnh độ lệch giây theo bài."),
+    ChangeItem::new("3 new themes (9 total): Apple Pearl Light, Apple Music Velvet, and Deezer Dark, plus macOS-inspired Settings with clear RAM impact guidance.", "Thêm 3 chủ đề mới (tổng 9 theme): Apple Pearl Sáng, Apple Music Nhung tối và Deezer Đậm sắc nét, cùng trang Cài đặt mới gọn gàng kèm ghi chú mức RAM."),
+    ChangeItem::new("In-app What's New, complete release history, and Old-vs-New version comparison modal (zero runtime heap RAM).", "Mục Có gì mới, lịch sử đầy đủ các bản cũ và công cụ so sánh Bản cũ vs Bản mới ngay trong app (0 KB RAM heap khi đóng)."),
+    ChangeItem::improved("Critically-damped spring physics across Sidebar collapse, shared-element Now Playing cover zoom docking cleanly into the Player Bar avatar, segmented tabs, and overlays.", "Chuyển động lò xo mượt khi đóng mở Sidebar, thu phóng ảnh bìa Now Playing khớp đúng avatar trên thanh nhạc, thanh chuyển tab và các cửa sổ nổi."),
+    ChangeItem::improved("Standard Material 2D on content & Wave cards (-33% to 50% GPU load), full GPU/VRAM and idle cache release in Tray and Now Playing, plus safer OpenGL context restore guards.", "Chuyển thẻ nội dung và Wave sang Standard Material 2D (giảm 33-50% tải GPU), xả sạch VRAM/cache nhàn rỗi khi ẩn Tray và vào Now Playing, cùng lớp bảo vệ khôi phục ngữ cảnh OpenGL an toàn hơn."),
+    ChangeItem::fixed("Lower System Tray and minimized Taskbar background playback RAM by sleeping GPU/font atlases cleanly, keeping Tray updates headless, and dropping stale caches without starving audio (#48).", "Giảm đáng kể RAM khi phát nhạc nền ở System Tray và lúc thu nhỏ Taskbar bằng cách giải phóng font atlas/GPU khi ngủ, giữ cập nhật Tray nhẹ nhàng và dọn cache cũ mà không làm gián đoạn âm thanh (#48)."),
+];
+
 /// Complete compile-time release history ordered newest (`0`) to oldest (`len - 1`).
 pub const RELEASES: &[ReleaseNote] = &[
     ReleaseNote {
         version: CHANGELOG_HEAD_ID,
-        short_label_en: "Liquid Glass (Latest)",
-        short_label_vi: "Liquid Glass (Mới nhất)",
+        short_label_en: "v1.9.0-rc.3 (Latest)",
+        short_label_vi: "v1.9.0-rc.3 (Mới nhất)",
         date: "2026-12-18",
-        title_en: "Apple Music Liquid Glass, Living Light & Karaoke Lyrics",
-        title_vi: "Giao diện Apple Liquid Glass, Nền Ánh Sáng & Karaoke",
-        summary_en: "Real OpenGL Liquid Glass refraction on floating controls, vivid 32x32 cover-fluid Living Light in Now Playing, giant word-by-word Karaoke lyrics across 4 sources, and even lower RAM usage.",
-        summary_vi: "Kính lỏng OpenGL thật trên các thanh nổi, nền ánh sáng sống 32x32 từ ảnh bìa trong Now Playing, lời Karaoke đồng bộ theo từng chữ từ 4 nguồn, và mức ăn RAM còn thấp hơn trước.",
-        items: &[
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Real OpenGL Liquid Glass GLSL shader (Dual Kawase blur, lens refraction, Fresnel rim highlights) exclusively on floating chrome (Player Capsule, Sidebar, Queue Drawer, Popovers, Miniplayer) with automatic 2D fallback.",
-                vi: "Shader kính lỏng OpenGL thật (làm mờ Dual Kawase, khúc xạ thấu kính, viền sáng Fresnel) cho các lớp nổi (Thanh nhạc, Sidebar, Hàng đợi, Popover, Miniplayer) kèm tự động dự phòng 2D.",
-            },
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Apple Music Living Light 32x32 fluid cover shader in Now Playing (Cover Focus, Lyrics & Queue) using 4 KB VRAM and zero extra FBOs.",
-                vi: "Nền ánh sáng động kiểu Apple Music (32x32 từ ảnh bìa) trong Now Playing (Cover Focus, Lời bài hát, Hàng đợi), chỉ tốn 4 KB VRAM và 0 FBO phụ.",
-            },
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "Giant Apple Music-style Synced & Word-by-Word Karaoke Lyrics across 4 sources (LRCLib, NetEase, Lyrist, Lyrics.ovh) with smooth 60fps pacing and per-track sync offset.",
-                vi: "Lời bài hát phóng lớn kiểu Apple Music kèm chế độ Karaoke chạy từng chữ từ 4 nguồn (LRCLib, NetEase, Lyrist, Lyrics.ovh), cuộn mượt 60fps và chỉnh độ lệch giây theo từng bài.",
-            },
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "3 new themes (9 total): Apple Pearl Light, Apple Music Velvet, and Deezer Dark, plus macOS-inspired Settings with clear RAM impact guidance.",
-                vi: "Thêm 3 chủ đề mới (tổng 9 theme): Apple Pearl Sáng, Apple Music Nhung tối và Deezer Đậm sắc nét, cùng trang Cài đặt mới gọn gàng kèm ghi chú mức RAM.",
-            },
-            ChangeItem {
-                tag: ChangeTag::New,
-                en: "In-app What's New, complete release history, and Old-vs-New version comparison modal (zero runtime heap RAM).",
-                vi: "Mục Có gì mới, lịch sử đầy đủ các bản cũ và công cụ so sánh Bản cũ vs Bản mới ngay trong app (0 KB RAM heap khi đóng).",
-            },
-            ChangeItem {
-                tag: ChangeTag::Improved,
-                en: "Critically-damped spring physics across Sidebar collapse, shared-element Now Playing cover zoom docking cleanly into the Player Bar avatar, segmented tabs, and overlays.",
-                vi: "Chuyển động lò xo mượt khi đóng mở Sidebar, thu phóng ảnh bìa Now Playing khớp đúng avatar trên thanh nhạc, thanh chuyển tab và các cửa sổ nổi.",
-            },
-            ChangeItem {
-                tag: ChangeTag::Improved,
-                en: "Standard Material 2D on content & Wave cards (-33% to 50% GPU load) plus full GPU/VRAM and idle cache release in Tray and Now Playing for lower open-window and Tray RAM.",
-                vi: "Chuyển thẻ nội dung và Wave sang Standard Material 2D (giảm 33-50% tải GPU), đồng thời xả sạch VRAM/cache nhàn rỗi khi ẩn Tray và vào Now Playing giúp RAM thấp hơn nữa.",
-            },
-        ],
+        title_en: "Liquid Glass, Living Light, Karaoke Lyrics & Lower Background RAM",
+        title_vi: "Liquid Glass, Nền Ánh Sáng, Karaoke & Tối ưu RAM nền",
+        summary_en: "Real OpenGL Liquid Glass refraction on floating controls, vivid 32x32 cover-fluid Living Light in Now Playing, giant word-by-word Karaoke lyrics across 4 sources with responsive cancellation, and even lower open and background playback RAM.",
+        summary_vi: "Kính lỏng OpenGL thật trên các thanh nổi, nền ánh sáng động 32x32 từ ảnh bìa trong Now Playing, lời Karaoke từng chữ từ 4 nguồn kèm hủy tác vụ mượt mà, và mức ăn RAM khi mở lẫn phát nhạc nền thấp hơn trước.",
+        items: RC3_ITEMS,
     },
     ReleaseNote {
         version: "1.9.0-rc.2",

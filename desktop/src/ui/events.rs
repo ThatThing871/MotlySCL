@@ -1043,14 +1043,9 @@ impl MotlyApp {
                             );
                         }
 
-                        self.lyrics = None;
-                        self.lyrics_error = None;
-                        self.lyrics_busy = false;
-                        self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
+                        self.reset_lyrics_state();
                         crate::ui::lyrics_view::clear_lyrics_cache(&self.egui_ctx);
-                        if self.config.enable_lyrics && self.show_lyrics {
-                            self.trigger_lyrics();
-                        }
+                        self.ensure_visible_lyrics_loaded();
                         self.record_history(track.clone());
                         self.sync_presence_explicit(Some(&track), true, 0.0, quality.is_preview());
                         self.sync_headless();

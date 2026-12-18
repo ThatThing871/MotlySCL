@@ -178,14 +178,9 @@ impl MotlyApp {
             );
         }
 
-        self.lyrics = None;
-        self.lyrics_error = None;
-        self.lyrics_busy = false;
-        self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
+        self.reset_lyrics_state();
         crate::ui::lyrics_view::clear_lyrics_cache(&self.egui_ctx);
-        if self.config.enable_lyrics && self.show_lyrics {
-            self.trigger_lyrics();
-        }
+        self.ensure_visible_lyrics_loaded();
         self.record_history(track_for_history);
         self.sync_headless();
     }
@@ -283,10 +278,7 @@ impl MotlyApp {
                     self.current_quality = None;
                     self.is_buffering = false;
                     self.now_playing_open = false;
-                    self.lyrics = None;
-                    self.lyrics_busy = false;
-                    self.lyrics_error = None;
-                    self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
+                    self.reset_lyrics_state();
                     self.sync_presence_explicit(None, false, 0.0, false);
                 } else {
                     let next = cur.min(self.queue.len() - 1);
@@ -321,10 +313,7 @@ impl MotlyApp {
         self.current_quality = None;
         self.is_buffering = false;
         self.now_playing_open = false;
-        self.lyrics = None;
-        self.lyrics_busy = false;
-        self.lyrics_error = None;
-        self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
+        self.reset_lyrics_state();
         self.sync_presence_explicit(None, false, 0.0, false);
         self.sync_headless();
     }

@@ -20,7 +20,7 @@ BEGIN
       VALUE "InternalName", "motly-scl"
       VALUE "OriginalFilename", "motly-scl.exe"
       VALUE "ProductName", "MotlySCL"
-      VALUE "ProductVersion", "1.9.0-rc.2"
+      VALUE "ProductVersion", "1.9.0-rc.3"
     END
   END
   BLOCK "VarFileInfo"

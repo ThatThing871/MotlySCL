@@ -250,21 +250,32 @@ impl GlState {
         })
     }
 
-    fn ensure_current(&mut self) {
-        if !self.context_current {
-            if let Some(ref ctx) = self.gl_context {
-                if ctx.make_current(&self.gl_surface).is_ok() {
+    fn ensure_current(&mut self) -> bool {
+        if self.context_current {
+            return true;
+        }
+        if let Some(ref ctx) = self.gl_context {
+            match ctx.make_current(&self.gl_surface) {
+                Ok(()) => {
                     self.context_current = true;
+                    return true;
+                }
+                Err(err) => {
+                    eprintln!("[gl] Failed to make OpenGL context current: {err}");
+                    return false;
                 }
             }
         }
+        false
     }
 
     fn resize(&mut self, physical_size: winit::dpi::PhysicalSize<u32>) {
         if physical_size.width == 0 || physical_size.height == 0 {
             return;
         }
-        self.ensure_current();
+        if !self.ensure_current() {
+            return;
+        }
         if let Some(ref ctx) = self.gl_context {
             let w = NonZeroU32::new(physical_size.width).unwrap();
             let h = NonZeroU32::new(physical_size.height).unwrap();
@@ -274,8 +285,10 @@ impl GlState {
     }
 
     fn ensure_surface_size(&mut self, physical_size: winit::dpi::PhysicalSize<u32>) {
-        self.ensure_current();
         if physical_size.width == 0 || physical_size.height == 0 {
+            return;
+        }
+        if !self.ensure_current() {
             return;
         }
         if self.surface_size != (physical_size.width, physical_size.height) {
@@ -317,7 +330,9 @@ impl GlState {
     }
 
     fn swap_buffers(&mut self) {
-        self.ensure_current();
+        if !self.ensure_current() {
+            return;
+        }
         if let Some(ref ctx) = self.gl_context {
             let _ = self.gl_surface.swap_buffers(ctx);
         }
@@ -467,6 +482,24 @@ fn compute_wait_deadline(
     earliest.map(|t| t.max(now + Duration::from_millis(8)))
 }
 
+#[must_use]
+struct RepaintSuppressGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> RepaintSuppressGuard<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self { flag }
+    }
+}
+
+impl Drop for RepaintSuppressGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 struct ActiveRunner {
     // Declare `painter` BEFORE `gl_state` so Rust drops OpenGL resources before the GL context.
     painter: egui_glow::Painter,
@@ -551,10 +584,11 @@ impl MotlyRunner {
         }
         st.shutdown_done = true;
         st.app.on_exit(&st.gl_state.window);
-        st.gl_state.ensure_current();
-        crate::ui::glass_gl::destroy_all(&st.gl_state.gl);
-        crate::ui::ambient_gl::destroy_all(&st.gl_state.gl);
-        st.painter.destroy();
+        if st.gl_state.ensure_current() {
+            crate::ui::glass_gl::destroy_all(&st.gl_state.gl);
+            crate::ui::ambient_gl::destroy_all(&st.gl_state.gl);
+            st.painter.destroy();
+        }
     }
 
     fn sleep_flush_input(st: &ActiveRunner) -> egui::RawInput {
@@ -577,9 +611,10 @@ impl MotlyRunner {
         // or clobbering HiDPI `native_pixels_per_point`.
         st.egui_ctx.memory_mut(|m| m.caches = Default::default());
         let flush_input = Self::sleep_flush_input(st);
-        st.suppress_repaint_cb.store(true, Ordering::Release);
-        let flush_out = st.egui_ctx.run(flush_input, |_| {});
-        st.suppress_repaint_cb.store(false, Ordering::Release);
+        let flush_out = {
+            let _suppress = RepaintSuppressGuard::new(&st.suppress_repaint_cb);
+            st.egui_ctx.run(flush_input, |_| {})
+        };
 
         let delta = {
             let tex_mgr = st.egui_ctx.tex_manager();
@@ -593,8 +628,7 @@ impl MotlyRunner {
 
         // Only touch OpenGL if the context is currently active or pending texture frees exist
         // (avoids waking the GPU driver when transitioning Minimized -> Tray).
-        if st.gl_state.context_current || has_tex_work {
-            st.gl_state.ensure_current();
+        if (st.gl_state.context_current || has_tex_work) && st.gl_state.ensure_current() {
             for (id, image_delta) in &flush_out.textures_delta.set {
                 st.painter.set_texture(*id, image_delta);
             }
@@ -709,7 +743,9 @@ impl MotlyRunner {
         st.covered_by_foreground = false;
         st.hidden_trim.clear();
         hidden.store(false, Ordering::Release);
-        st.gl_state.ensure_current();
+        if !st.gl_state.ensure_current() {
+            eprintln!("[gl] Deferring surface resize until redraw after minimize wake");
+        }
         st.app.on_restore_from_minimize();
         st.gl_state.ensure_surface_size(st.gl_state.window.inner_size());
         Self::raise_window_to_front(&st.gl_state.window);
@@ -728,7 +764,9 @@ impl MotlyRunner {
         // Clear `hidden` and re-attach GL context BEFORE showing the native window so
         // Win32/X11/AppKit paint & focus events delivered during show never discard or miss GL.
         hidden.store(false, Ordering::Release);
-        st.gl_state.ensure_current();
+        if !st.gl_state.ensure_current() {
+            eprintln!("[gl] Deferring surface resize until redraw after tray restore");
+        }
         #[cfg(target_os = "windows")]
         {
             if let Ok(wh) = st.gl_state.window.window_handle() {
@@ -800,7 +838,7 @@ impl MotlyRunner {
             event_loop.exit();
             return;
         }
-        st.gl_state.ensure_current();
+        let gl_ready = st.gl_state.ensure_current();
 
         let win = &st.gl_state.window;
         #[cfg(target_os = "windows")]
@@ -833,11 +871,12 @@ impl MotlyRunner {
         // Suppress redundant UI-thread repaint proxy wakes during `egui_ctx.run`:
         // `full_output.viewport_output` already carries the authoritative `repaint_delay`,
         // while background threads (`thread::current().id() != ui_thread_id`) still wake normally.
-        st.suppress_repaint_cb.store(true, Ordering::Release);
-        let full_output = st.egui_ctx.run(raw_input, |ctx| {
-            st.app.update(ctx, win);
-        });
-        st.suppress_repaint_cb.store(false, Ordering::Release);
+        let full_output = {
+            let _suppress = RepaintSuppressGuard::new(&st.suppress_repaint_cb);
+            st.egui_ctx.run(raw_input, |ctx| {
+                st.app.update(ctx, win);
+            })
+        };
 
         let egui::FullOutput {
             platform_output,
@@ -990,21 +1029,25 @@ impl MotlyRunner {
             // Commit only the primary font-atlas delta before hiding so egui's
             // glyph cache stays in sync after tray restore without uploading
             // transient artwork/icon textures that `on_hide_to_tray` immediately frees.
-            for (id, image_delta) in &textures_delta.set {
-                if *id == egui::TextureId::default() {
-                    st.painter.set_texture(*id, image_delta);
+            if gl_ready {
+                for (id, image_delta) in &textures_delta.set {
+                    if *id == egui::TextureId::default() {
+                        st.painter.set_texture(*id, image_delta);
+                    }
                 }
-            }
-            for &id in &textures_delta.free {
-                st.painter.free_texture(id);
+                for &id in &textures_delta.free {
+                    st.painter.free_texture(id);
+                }
             }
             Self::enter_tray_mode(st, hidden, event_loop);
             return;
         }
 
         if close_cmd && !cancel_close {
-            for &id in &textures_delta.free {
-                st.painter.free_texture(id);
+            if gl_ready {
+                for &id in &textures_delta.free {
+                    st.painter.free_texture(id);
+                }
             }
             Self::shutdown_once(st);
             event_loop.exit();
@@ -1014,7 +1057,7 @@ impl MotlyRunner {
         let phys_size = win.inner_size();
         let is_minimized = win.is_minimized() == Some(true);
         let dims: [u32; 2] = phys_size.into();
-        if !gpu_occluded && dims[0] > 0 && dims[1] > 0 && !is_minimized {
+        if gl_ready && !gpu_occluded && dims[0] > 0 && dims[1] > 0 && !is_minimized {
             st.gl_state.ensure_surface_size(phys_size);
             let glass_frame_id = if crate::ui::glass_gl::should_use_shader() {
                 Some(crate::ui::glass_gl::begin_frame())
@@ -1084,7 +1127,7 @@ impl MotlyRunner {
                     }
                 }
             }
-        } else {
+        } else if gl_ready {
             // Preserve texture uploads (artwork, font atlas updates) produced during
             // occluded non-GPU frames so un-occluding never renders missing textures/glyphs.
             for (id, image_delta) in &textures_delta.set {
@@ -1093,6 +1136,14 @@ impl MotlyRunner {
             for &id in &textures_delta.free {
                 st.painter.free_texture(id);
             }
+        } else if !hidden.load(Ordering::Acquire)
+            && !gpu_occluded
+            && dims[0] > 0
+            && dims[1] > 0
+            && !is_minimized
+        {
+            let retry_at = Instant::now() + Duration::from_millis(50);
+            st.next_repaint = Some(st.next_repaint.map_or(retry_at, |prev| prev.min(retry_at)));
         }
     }
 }

@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "motly-scl"
-version = "1.9.0-rc.2"
+version = "1.9.0-rc.3"
 dependencies = [
  "arabic",
  "cpal",

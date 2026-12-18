@@ -31,6 +31,12 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.9.0-rc.3" date="2026-12-18">
+      <url>https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.0-rc.3</url>
+      <description>
+        <p>Major visual and efficiency update building on v1.9.0-rc.2: real OpenGL Liquid Glass GLSL refraction on floating chrome, 32x32 Apple Music-style Living Light in Now Playing, giant synced and word-by-word Karaoke lyrics across 4 zero-auth sources with 12s timeout and instant task cancellation, 3 new themes (9 total), in-app zero-RAM changelog and version comparison modal, critically-damped spring physics, lower Tray and minimized background playback memory, and safer OpenGL context restore guards.</p>
+      </description>
+    </release>
     <release version="1.9.0-rc.2" date="2026-12-16">
       <url>https://github.com/motly-suana/MotlySCL/releases/tag/v1.9.0-rc.2</url>
       <description>

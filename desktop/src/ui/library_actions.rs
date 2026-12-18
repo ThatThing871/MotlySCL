@@ -829,8 +829,36 @@ impl MotlyApp {
         });
     }
 
+    pub(super) fn abort_inflight_lyrics(&mut self) {
+        if let Some(handle) = self.lyrics_abort.take() {
+            handle.abort();
+        }
+        self.lyrics_busy = false;
+    }
+
+    pub(super) fn reset_lyrics_state(&mut self) {
+        self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
+        self.abort_inflight_lyrics();
+        self.lyrics = None;
+        self.lyrics_error = None;
+    }
+
+    pub(super) fn ensure_visible_lyrics_loaded(&mut self) {
+        if self.config.enable_lyrics
+            && self.now_playing_open
+            && self.show_lyrics
+            && !self.window_hidden.load(Ordering::Acquire)
+        {
+            self.trigger_lyrics();
+        }
+    }
+
     pub(super) fn trigger_lyrics(&mut self) {
-        if !self.config.enable_lyrics {
+        if !self.config.enable_lyrics
+            || !self.now_playing_open
+            || !self.show_lyrics
+            || self.window_hidden.load(Ordering::Acquire)
+        {
             return;
         }
         let Some(track) = self.current_track().cloned() else {
@@ -839,6 +867,7 @@ impl MotlyApp {
         if self.lyrics.as_ref().is_some_and(|l| l.track_id == track.id) {
             return;
         }
+        self.abort_inflight_lyrics();
         self.lyrics_busy = true;
         self.lyrics_error = None;
         self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
@@ -846,24 +875,35 @@ impl MotlyApp {
         let http = self.client.media_http_client();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
-        self.rt.spawn(async move {
+        let handle = self.rt.spawn(async move {
             let dur_secs = track.duration_ms as f64 / 1000.0;
-            match fetch_lyrics_for_track(&http, track.id, &track.title, &track.artist, dur_secs)
-                .await
-            {
-                Ok(lyrics) => {
+            let res = tokio::time::timeout(
+                crate::api::lyrics::TOTAL_LYRICS_TIMEOUT,
+                fetch_lyrics_for_track(&http, track.id, &track.title, &track.artist, dur_secs),
+            )
+            .await;
+            match res {
+                Ok(Ok(lyrics)) => {
                     let _ = tx.send(AppEvent::LyricsLoaded { gen, lyrics });
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     let _ = tx.send(AppEvent::LyricsFailed {
                         gen,
                         track_id: track.id,
                         error,
                     });
                 }
+                Err(_) => {
+                    let _ = tx.send(AppEvent::LyricsFailed {
+                        gen,
+                        track_id: track.id,
+                        error: "Lyrics lookup timed out".to_string(),
+                    });
+                }
             }
             wake();
         });
+        self.lyrics_abort = Some(handle.abort_handle());
     }
 
     pub(super) fn trigger_import_playlist(&mut self, input: String, custom_name: String) {
