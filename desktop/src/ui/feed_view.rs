@@ -12,7 +12,7 @@ use crate::artwork::ArtworkCache;
 use crate::config::TrackLayout;
 use crate::i18n::{tr, Language};
 use crate::models::{FeedFilter, FeedItem};
-use crate::ui::theme::{bold, regular, ERROR_RED, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::ui::theme::{bold, regular, ERROR_RED, ui_text_primary, ui_text_secondary};
 use crate::ui::widgets::{
     chip_toggle, empty_state, layout_mode_toggle, paint_spinner, pill_button,
     render_tracks_virtualized, TrackListActions,
@@ -69,7 +69,7 @@ pub fn render_following_view(
         ui.label(
             egui::RichText::new(s.feed_title)
                 .font(bold(24.0))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if layout_mode_toggle(ui, track_layout, accent, lang) {
@@ -93,7 +93,7 @@ pub fn render_following_view(
     ui.label(
         egui::RichText::new(s.feed_sub)
             .font(regular(12.5))
-            .color(TEXT_SECONDARY),
+            .color(ui_text_secondary()),
     );
     ui.add_space(10.0);
 

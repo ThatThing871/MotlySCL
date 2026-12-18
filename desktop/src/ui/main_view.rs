@@ -8,18 +8,19 @@
 //!   and Settings pages — and hides the search bar completely when Now Playing is open.
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 
 use crate::api::lyrics::TrackLyrics;
 use crate::api::made_for_you::{build_discover_shelves, DiscoverShelf, MadeForYouMix};
 use crate::artwork::ArtworkCache;
+use crate::audio::PlaybackSnapshot;
 use crate::config::{AppConfig, TrackLayout};
 use crate::i18n::{import_matching_label, tr, tracks_count, wrapped_export_btn_label, Language};
 use crate::models::{
-    FeedFilter, FeedItem, LoginBrowserTab, NavTab, Playlist, ProfileTab, SearchMode, SettingsTab,
-    StreamQuality, Track, User, UserProfile,
+    FeedFilter, FeedItem, LoginBrowserTab, NavTab, Playlist, ProfileTab, RepeatMode, SearchMode,
+    SettingsTab, StreamQuality, Track, User, UserProfile,
 };
 
 /// Memoized likes filter cache: `(raw_filter, likes_rev, filtered_indices)`.
@@ -32,23 +33,24 @@ pub type LikesFilterCache = Option<(String, u64, Vec<usize>)>;
 /// instead of cloning shelves and tracks every rendered frame.
 pub type DiscoverShelvesCacheKey = (Language, u64, u64, u64, u64);
 pub type DiscoverShelvesCache = Option<(DiscoverShelvesCacheKey, Vec<DiscoverShelf>)>;
-use crate::ui::discover_shelf::{render_horizontal_shelf, web_shelf_card, SHELF_CARD_W};
-use crate::ui::feed_view::render_following_view;
-use crate::ui::icons::{
-    paint_lucide, LUCIDE_PIP, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_USER, LUCIDE_X,
+use crate::ui::discover_shelf::{
+    render_daily_mix_hero, render_horizontal_shelf, web_shelf_card, SHELF_CARD_W,
 };
+use crate::ui::feed_view::render_following_view;
+use crate::ui::icons::{paint_lucide, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_X};
 use crate::ui::now_playing::{render_now_playing, NowPlayingAction, NowPlayingProps};
+use crate::ui::player_bar::FLOATING_BAR_CLEARANCE;
 use crate::ui::profile_view::{
     render_profile_view, user_card, ProfileViewAction, ProfileViewProps,
 };
 use crate::ui::settings_view::{render_settings_view, SettingsAction, SettingsViewProps};
 use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, glass, lerp_color, regular, with_alpha, ERROR_RED, GREEN_GO,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, with_alpha,
+    ui_text_muted, ui_text_primary, ui_text_secondary, ERROR_RED,
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
-    chip_toggle, effective_track_like, empty_state, layout_mode_toggle, paint_liquid_glass_panel,
+    chip_toggle, effective_track_like, empty_state, layout_mode_toggle, paint_scroll_edge_fade,
     paint_spinner, pill_button, playlist_card, render_playlist_detail, render_track_context_menu,
     render_tracks_in_layout, render_tracks_virtualized, track_row, RemoveTrackTarget,
     TrackListActions, TrackRowAction,
@@ -85,8 +87,11 @@ pub struct MainViewProps<'a> {
     pub crash_log_path: &'a str,
     pub current_track: Option<&'a Track>,
     pub current_quality: Option<StreamQuality>,
-    pub is_playing: bool,
-    pub position_secs: f64,
+    pub snap: &'a PlaybackSnapshot,
+    pub buffering: bool,
+    pub repeat: RepeatMode,
+    pub drag_seek: &'a mut Option<f64>,
+    pub muted_restore: &'a mut Option<f32>,
     pub show_lyrics: &'a mut bool,
     pub lyrics: Option<&'a TrackLyrics>,
     pub lyrics_busy: bool,
@@ -164,9 +169,9 @@ pub struct MainViewProps<'a> {
     pub update_check_busy: bool,
     pub update_status_msg: Option<&'a str>,
     pub accent: Color32,
-    pub dominant_tint: Color32,
     pub now_playing_t: f32,
-    pub sidebar_hidden: bool,
+    pub dock_art_rect: Rect,
+    pub rail_clear_x: f32,
     pub time: f64,
     pub frameless: bool,
 }
@@ -212,7 +217,6 @@ pub struct MainViewAction {
     pub close_playlist: bool,
     pub refresh_playlists: bool,
     pub open_account_settings: bool,
-    pub toggle_miniplayer: bool,
     pub start_browser_oauth: bool,
     pub open_artist: Option<u64>,
     pub copy_track_link: Option<String>,
@@ -301,32 +305,28 @@ impl MainViewAction {
 
 pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainViewAction {
     let mut action = MainViewAction::default();
+    let screen = ctx.content_rect();
 
-    let frame = egui::Frame::NONE
-        .fill(Color32::TRANSPARENT)
-        .inner_margin(Margin {
-            left: if props.sidebar_hidden { 10 } else { 5 },
-            right: 10,
-            top: 10,
-            bottom: 6,
-        });
+    // Apple HIG Layer 1 (Content Layer): FULL-BLEED transparent CentralPanel spanning the entire
+    // window (`screen.left()..screen.right()`) so Discover horizontal shelves and track lists
+    // extend directly beneath the floating Order::Middle Liquid Glass Sidebar & Player Capsule.
+    let frame = egui::Frame::NONE.fill(Color32::TRANSPARENT);
 
     egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-        let stage = ui.max_rect();
-        let base_alpha = if props.now_playing_open { 126 } else { 108 };
-        paint_liquid_glass_panel(
-            ui.painter(),
-            stage,
-            20,
-            base_alpha,
-            props.dominant_tint,
-            true,
-        );
-        ui.set_clip_rect(stage.shrink(1.5));
+        let stage = screen;
+        ui.set_clip_rect(stage);
 
-        // Smooth animated slide-up Now Playing sheet (260ms cubic ease-out)
-        if props.now_playing_open || props.now_playing_t > 0.35 {
-            let np_rect = stage.shrink2(vec2(4.0, 2.0));
+        // Smooth animated zoom-up Now Playing sheet (keeps shared-element flying cover visible
+        // all the way to < 1 px of the Player Bar avatar slot before handing off cleanly)
+        if props.now_playing_open || props.now_playing_t > 0.004 {
+            let np_rect = Rect::from_min_max(
+                pos2(stage.left() + 14.0, stage.top() + 8.0),
+                pos2(stage.right() - 14.0, stage.bottom()),
+            );
+            let lyrics_sync_offset = props
+                .current_track
+                .map(|t| props.config.lyrics_offset_for(t.id))
+                .unwrap_or(0.0);
             let mut np_ui = ui.new_child(egui::UiBuilder::new().max_rect(np_rect));
             action.now_playing = render_now_playing(
                 &mut np_ui,
@@ -334,11 +334,19 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     artwork: props.artwork,
                     current_track: props.current_track,
                     current_quality: props.current_quality,
-                    is_playing: props.is_playing,
-                    position_secs: props.position_secs,
+                    snap: props.snap,
+                    buffering: props.buffering,
+                    repeat: props.repeat,
+                    drag_seek: props.drag_seek,
+                    volume: &mut props.config.volume,
+                    muted_restore: props.muted_restore,
+                    show_remaining_time: &mut props.config.show_remaining_time,
                     queue: props.queue,
                     queue_index: props.queue_index,
                     show_lyrics: props.show_lyrics,
+                    karaoke_lyrics: &mut props.config.karaoke_lyrics,
+                    lyrics_sync_offset,
+                    playback_speed: props.config.playback_speed,
                     enable_lyrics: props.config.enable_lyrics,
                     enable_radio: props.config.enable_radio,
                     lyrics: props.lyrics,
@@ -348,6 +356,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     accent: props.accent,
                     time: props.time,
                     slide_t: props.now_playing_t,
+                    dock_art_rect: props.dock_art_rect,
                     frameless: props.frameless,
                     lang: props.config.language,
                 },
@@ -355,7 +364,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             return;
         }
 
-        // Frameless top drag strip across the top of the rounded stage (excluding top-right controls)
+        // Frameless top drag strip across the top of the content area (excluding top-right controls)
         let right_win_w = right_controls_width(props.frameless);
         drag_area(
             ui,
@@ -370,25 +379,9 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             props.frameless,
         );
 
-        // ── Top Bar: Floating Glass Search Pill + Account Avatar ─────────
-        let top_rect = Rect::from_min_size(
-            pos2(stage.left() + 20.0, stage.top() + 12.0),
-            vec2((stage.width() - 40.0 - right_win_w).max(200.0), 38.0),
-        );
-        render_top_bar(
-            ui,
-            top_rect,
-            props.search_query,
-            props.search_busy,
-            props.user,
-            props.config.enable_miniplayer,
-            props.accent,
-            props.time,
-            props.config.language,
-            &mut action,
-        );
-
-        // ── Smooth Page-Enter Slide Transition on Tab / Playlist / Profile Change
+        // ── Smooth Page-Enter Slide Transition on Top-Level Tab / Playlist / Profile Change
+        // Note: `*props.settings_tab` is deliberately excluded so clicking categories inside
+        // Settings NEVER jolts the outer container or the stationary Settings left sidebar.
         let page_key = (
             if props.profile_view_open {
                 250u8
@@ -409,7 +402,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             if props.profile_view_open {
                 *props.profile_tab as u8
             } else {
-                *props.settings_tab as u8
+                0u8
             },
         );
         let slide_y = if !props.config.enable_backdrop_effects {
@@ -429,17 +422,49 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             });
             let t0 = ctx.data(|d| d.get_temp::<f64>(time_id).unwrap_or(props.time - 1.0));
             let elapsed = ((props.time - t0) / 0.18).clamp(0.0, 1.0) as f32;
+            if changed || elapsed < 1.0 {
+                ctx.request_repaint();
+            }
             let eased = ease_out_cubic(if changed { 0.0 } else { elapsed });
-            (1.0 - eased) * 11.0
+            (1.0 - eased) * 6.0
         };
 
-        // ── Main Scrollable Page Body ────────────────────────────────────
-        let body_rect = Rect::from_min_max(
-            pos2(stage.left() + 22.0, top_rect.bottom() + 10.0 + slide_y),
-            pos2(stage.right() - 18.0, stage.bottom() - 8.0),
-        );
+        // ── Main Scrollable Page Body ────────────────────────────────────────
+        // - ALL pages (Discover Home, Track lists, Settings, Profile) are permanently anchored to
+        //   the fixed compact rail margin (`rail_clear_x`) so expanding/collapsing the Liquid Glass
+        //   Sidebar NEVER shifts Home or any list underneath.
+        // - Discover Home still spans full-bleed horizontally so shelf cards scroll directly behind
+        //   both the rail and the expanded Liquid Glass Sidebar.
+        let is_discover_home = !props.profile_view_open
+            && props.active_tab == NavTab::Discover
+            && props.selected_discover_playlist.is_none();
+        let top_inset = if is_discover_home {
+            16.0
+        } else if props.frameless {
+            54.0
+        } else {
+            18.0
+        };
+        let rail_left = props
+            .rail_clear_x
+            .clamp(stage.left() + 18.0, (stage.right() - 280.0).max(stage.left() + 18.0));
+        let discover_left_inset = (rail_left - stage.left())
+            .clamp(22.0, (stage.width() - 320.0).max(22.0));
+        let body_rect = if is_discover_home {
+            Rect::from_min_max(
+                pos2(stage.left(), stage.top() + top_inset + slide_y),
+                stage.max,
+            )
+        } else {
+            Rect::from_min_max(
+                pos2(rail_left, stage.top() + top_inset + slide_y),
+                pos2(stage.right() - 18.0, stage.bottom()),
+            )
+        };
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
         let current_id = props.current_track.map(|t| t.id);
+        let is_playing = props.snap.is_playing;
+        let position_secs = props.snap.position_secs;
         let compact = props.config.compact_rows;
         let lang = props.config.language;
 
@@ -470,8 +495,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     current_user_id: props.user.map(|u| u.id),
                     follow_busy: props.profile_follow_busy,
                     current_track_id: current_id,
-                    is_playing: props.is_playing,
-                    active_pos_secs: props.position_secs,
+                    is_playing,
+                    active_pos_secs: position_secs,
                     compact_rows: compact,
                     track_layout: &mut props.config.track_layout,
                     artwork: props.artwork,
@@ -488,6 +513,9 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
             match props.active_tab {
                 NavTab::Discover => render_discover_tab(
                     &mut body,
+                    props.user,
+                    discover_left_inset,
+                    right_win_w,
                     props.discover_kind,
                     props.discover_genre,
                     props.discover_tracks,
@@ -508,8 +536,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.discover_busy,
                     props.discover_error,
                     current_id,
-                    props.is_playing,
-                    props.position_secs,
+                    is_playing,
+                    position_secs,
                     compact,
                     &mut props.config.track_layout,
                     props.artwork,
@@ -529,8 +557,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                         props.feed_busy,
                         props.feed_error,
                         current_id,
-                        props.is_playing,
-                        props.position_secs,
+                        is_playing,
+                        position_secs,
                         compact,
                         &mut props.config.track_layout,
                         props.artwork,
@@ -558,6 +586,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                 }
                 NavTab::Search => render_search_tab(
                     &mut body,
+                    props.search_query,
                     props.search_mode,
                     props.search_results,
                     props.search_has_more,
@@ -567,8 +596,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.search_busy,
                     props.search_error,
                     current_id,
-                    props.is_playing,
-                    props.position_secs,
+                    is_playing,
+                    position_secs,
                     compact,
                     &mut props.config.track_layout,
                     props.artwork,
@@ -589,8 +618,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.likes_busy,
                     props.likes_error,
                     current_id,
-                    props.is_playing,
-                    props.position_secs,
+                    is_playing,
+                    position_secs,
                     compact,
                     &mut props.config.track_layout,
                     props.artwork,
@@ -616,8 +645,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.import_progress,
                     props.import_error,
                     current_id,
-                    props.is_playing,
-                    props.position_secs,
+                    is_playing,
+                    position_secs,
                     compact,
                     &mut props.config.track_layout,
                     props.artwork,
@@ -633,7 +662,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     props.queue_index,
                     props.recent_history,
                     props.queue_page_recent,
-                    props.is_playing,
+                    is_playing,
                     compact,
                     props.artwork,
                     props.accent,
@@ -678,220 +707,30 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                 }
             }
         }
+
+        // Apple HIG soft scroll-edge feathers at top & bottom edges of the Content Layer
+        // (paints right before Order::Middle floating Player Capsule captures FBO 0).
+        paint_scroll_edge_fade(
+            ui.painter(),
+            Rect::from_min_max(stage.min, pos2(stage.right(), stage.top() + 20.0)),
+            true,
+            0.16,
+        );
+        paint_scroll_edge_fade(
+            ui.painter(),
+            Rect::from_min_max(pos2(stage.left(), stage.bottom() - 36.0), stage.max),
+            false,
+            0.24,
+        );
     });
 
     action
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_top_bar(
-    ui: &mut Ui,
-    rect: Rect,
-    search_query: &mut String,
-    search_busy: bool,
-    user: Option<&User>,
-    enable_miniplayer: bool,
-    accent: Color32,
-    time: f64,
-    lang: Language,
-    action: &mut MainViewAction,
-) {
-    let s = tr(lang);
-    let right_btns_w = if enable_miniplayer { 94.0 } else { 56.0 };
-    let pill_w = (rect.width() - right_btns_w).clamp(110.0, 480.0);
-    let pill_rect = Rect::from_min_size(rect.min, vec2(pill_w, 36.0));
-    let pill_r = 18.0;
-
-    let field_resp = ui
-        .interact(pill_rect, Id::new("motly_search_pill"), Sense::click())
-        .on_hover_cursor(CursorIcon::Text);
-
-    let edit_id = Id::new("motly_search_input");
-    let focused = ui.ctx().memory(|m| m.has_focus(edit_id));
-    let fh = anim_bool(ui.ctx(), Id::new("motly_search_focus"), focused, 0.16);
-
-    ui.painter().rect_filled(
-        pill_rect,
-        CornerRadius::same(pill_r as u8),
-        glass(0.085 + 0.045 * fh),
-    );
-    ui.painter().rect_stroke(
-        pill_rect,
-        CornerRadius::same(pill_r as u8),
-        Stroke::new(
-            1.0_f32,
-            lerp_color(glass(0.13), with_alpha(accent, 0.72), fh),
-        ),
-        StrokeKind::Inside,
-    );
-
-    paint_lucide(
-        ui.ctx(),
-        ui.painter(),
-        LUCIDE_SEARCH,
-        pos2(pill_rect.left() + 18.0, pill_rect.center().y),
-        15.5,
-        lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, fh),
-    );
-
-    let clearable = !search_query.is_empty();
-    let right_pad = if clearable || search_busy { 34.0 } else { 14.0 };
-    let text_rect = Rect::from_min_max(
-        pos2(pill_rect.left() + 36.0, pill_rect.top() + 5.0),
-        pos2(pill_rect.right() - right_pad, pill_rect.bottom() - 5.0),
-    );
-    let edit = ui.put(
-        text_rect,
-        egui::TextEdit::singleline(search_query)
-            .id(edit_id)
-            .frame(false)
-            .font(regular(13.5))
-            .text_color(TEXT_PRIMARY)
-            .hint_text(
-                egui::RichText::new(s.search_placeholder)
-                    .font(regular(13.5))
-                    .color(TEXT_SECONDARY),
-            ),
-    );
-
-    if field_resp.clicked() || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
-        edit.request_focus();
-    }
-    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        let q = search_query.trim().to_string();
-        if !q.is_empty() {
-            action.submit_search = Some(q);
-        }
-    }
-
-    if search_busy {
-        paint_spinner(
-            ui.painter(),
-            pos2(pill_rect.right() - 18.0, pill_rect.center().y),
-            6.5,
-            time,
-            accent,
-        );
-    } else if clearable {
-        let xr = Rect::from_center_size(
-            pos2(pill_rect.right() - 18.0, pill_rect.center().y),
-            Vec2::splat(24.0),
-        );
-        let xresp = ui
-            .interact(xr, Id::new("motly_search_clear"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(s.search_clear);
-        if xresp.hovered() {
-            ui.painter().circle_filled(xr.center(), 11.0, glass(0.12));
-        }
-        paint_lucide(
-            ui.ctx(),
-            ui.painter(),
-            LUCIDE_X,
-            xr.center(),
-            13.0,
-            TEXT_SECONDARY,
-        );
-        if xresp.clicked() {
-            search_query.clear();
-            action.clear_search = true;
-            edit.request_focus();
-        }
-    }
-
-    // Always-visible Compact / Miniplayer toggle right next to the Account avatar
-    if enable_miniplayer {
-        let mini_center = pos2(rect.right() - 60.0, pill_rect.center().y);
-        let mini_rect = Rect::from_center_size(mini_center, Vec2::splat(34.0));
-        let mini_tip = crate::i18n::keys(match lang {
-            Language::Vietnamese => "Chế độ cửa sổ gọn / Miniplayer (Ctrl+M)",
-            Language::German => "Kompaktmodus / Miniplayer (Ctrl+M)",
-            Language::Russian => "Компактный режим / Мини-плеер (Ctrl+M)",
-            Language::Spanish => "Modo compacto / Minireproductor (Ctrl+M)",
-            Language::ChineseSimplified => "精简窗口 / 迷你播放器 (Ctrl+M)",
-            Language::English => "Compact view / Miniplayer (Ctrl+M)",
-        });
-        let mini_resp = ui
-            .interact(mini_rect, Id::new("motly_top_miniplayer"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(mini_tip.as_ref());
-        let mh = anim_bool(ui.ctx(), mini_resp.id.with("h"), mini_resp.hovered(), 0.14);
-        ui.painter()
-            .circle_filled(mini_center, 16.5, glass(0.08 + 0.08 * mh));
-        paint_lucide(
-            ui.ctx(),
-            ui.painter(),
-            LUCIDE_PIP,
-            mini_center,
-            15.5,
-            lerp_color(TEXT_SECONDARY, Color32::WHITE, mh),
-        );
-        if mini_resp.clicked() {
-            action.toggle_miniplayer = true;
-        }
-    }
-
-    // Single compact Account avatar circle on the right (identical to ytm-rs!)
-    let av_center = pos2(rect.right() - 18.0, pill_rect.center().y);
-    let av_rect = Rect::from_center_size(av_center, Vec2::splat(34.0));
-    let tip = match user {
-        Some(u) if u.is_go_plus => format!("{} (Go+) · {}", u.username, s.account_settings_suffix),
-        Some(u) => format!("{} · {}", u.username, s.account_settings_suffix),
-        None => s.account_signin_tip.to_string(),
-    };
-    let av_resp = ui
-        .interact(av_rect, Id::new("motly_top_account"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(tip);
-    let ah = anim_bool(ui.ctx(), av_resp.id.with("h"), av_resp.hovered(), 0.14);
-
-    if let Some(u) = user {
-        ui.painter().circle_filled(
-            av_center,
-            16.5,
-            lerp_color(accent, Color32::BLACK, 0.32 - 0.10 * ah),
-        );
-        if u.is_go_plus {
-            ui.painter().circle_stroke(
-                av_center,
-                17.5,
-                Stroke::new(1.5_f32, with_alpha(GREEN_GO, 0.78)),
-            );
-        }
-        let ch = u
-            .username
-            .chars()
-            .next()
-            .unwrap_or('S')
-            .to_uppercase()
-            .to_string();
-        ui.painter().text(
-            av_center,
-            Align2::CENTER_CENTER,
-            ch,
-            bold(14.0),
-            Color32::WHITE,
-        );
-    } else {
-        ui.painter()
-            .circle_filled(av_center, 16.5, glass(0.10 + 0.08 * ah));
-        paint_lucide(
-            ui.ctx(),
-            ui.painter(),
-            LUCIDE_USER,
-            av_center,
-            16.0,
-            lerp_color(TEXT_SECONDARY, Color32::WHITE, ah),
-        );
-    }
-    if av_resp.clicked() {
-        action.open_account_settings = true;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn render_search_tab(
     ui: &mut Ui,
+    search_query: &mut String,
     mode: &mut SearchMode,
     results: &[Track],
     has_more: bool,
@@ -913,6 +752,101 @@ fn render_search_tab(
     action: &mut MainViewAction,
 ) {
     let s = tr(lang);
+
+    // Inline Apple Glass Search Bar directly on the Search page so clicking the magnifying
+    // glass in the left icon rail gives immediate typing without forcing the sidebar open.
+    let bar_w = ui.available_width().clamp(220.0, 520.0);
+    let (pill_rect, _) = ui.allocate_exact_size(vec2(bar_w, 38.0), Sense::hover());
+    let edit_id = Id::new("motly_search_page_input");
+    let focused = ui.ctx().memory(|m| m.has_focus(edit_id));
+    let fh = anim_bool(ui.ctx(), Id::new("motly_search_page_focus"), focused, 0.16);
+    let light = is_light_theme();
+    let pill_fill = if light {
+        Color32::from_rgba_unmultiplied(255, 255, 255, (195.0 + 45.0 * fh) as u8)
+    } else {
+        glass(0.08 + 0.05 * fh)
+    };
+    let pill_border = if fh > 0.05 {
+        with_alpha(accent, 0.72 * fh)
+    } else if light {
+        Color32::from_rgba_unmultiplied(18, 22, 34, 24)
+    } else {
+        glass(0.14)
+    };
+    ui.painter()
+        .rect_filled(pill_rect, CornerRadius::same(19), pill_fill);
+    ui.painter().rect_stroke(
+        pill_rect,
+        CornerRadius::same(19),
+        Stroke::new(1.0_f32, pill_border),
+        StrokeKind::Inside,
+    );
+    let field_resp = ui
+        .interact(pill_rect, Id::new("motly_search_page_pill"), Sense::click())
+        .on_hover_cursor(CursorIcon::Text);
+    paint_lucide(
+        ui.ctx(),
+        ui.painter(),
+        LUCIDE_SEARCH,
+        pos2(pill_rect.left() + 18.0, pill_rect.center().y),
+        15.0,
+        lerp_color(ui_text_muted(), ui_text_primary(), fh),
+    );
+    let text_rect = Rect::from_min_max(
+        pos2(pill_rect.left() + 36.0, pill_rect.top() + 7.0),
+        pos2(pill_rect.right() - 36.0, pill_rect.bottom() - 7.0),
+    );
+    let edit = ui.put(
+        text_rect,
+        egui::TextEdit::singleline(search_query)
+            .id(edit_id)
+            .frame(false)
+            .font(regular(13.5))
+            .text_color(ui_text_primary())
+            .hint_text(
+                egui::RichText::new(s.search_placeholder)
+                    .font(regular(13.0))
+                    .color(ui_text_muted()),
+            ),
+    );
+    if field_resp.clicked() {
+        edit.request_focus();
+    }
+    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        let q = search_query.trim().to_string();
+        if !q.is_empty() {
+            action.submit_search = Some(q);
+        }
+    }
+    let right_icon_c = pos2(pill_rect.right() - 18.0, pill_rect.center().y);
+    if busy {
+        paint_spinner(ui.painter(), right_icon_c, 6.5, time, accent);
+    } else if !search_query.is_empty() {
+        let xr = Rect::from_center_size(right_icon_c, Vec2::splat(24.0));
+        let xresp = ui
+            .interact(xr, Id::new("motly_search_page_clear"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(s.search_clear);
+        if xresp.hovered() {
+            ui.painter()
+                .circle_filled(right_icon_c, 11.0, glass(0.12));
+        }
+        paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            LUCIDE_X,
+            right_icon_c,
+            12.5,
+            ui_text_secondary(),
+        );
+        if xresp.clicked() {
+            search_query.clear();
+            action.clear_search = true;
+            edit.request_focus();
+        }
+    }
+    ui.add_space(10.0);
+
     ui.horizontal(|ui| {
         if chip_toggle(ui, s.search_tab_tracks, *mode == SearchMode::Tracks, accent).clicked()
             && *mode != SearchMode::Tracks
@@ -959,7 +893,7 @@ fn render_search_tab(
                 user_results.len()
             ))
             .font(bold(20.0))
-            .color(TEXT_PRIMARY),
+            .color(ui_text_primary()),
         );
         ui.add_space(10.0);
 
@@ -999,7 +933,7 @@ fn render_search_tab(
                         }
                     });
                 }
-                ui.add_space(20.0);
+                ui.add_space(FLOATING_BAR_CLEARANCE);
             });
         return;
     }
@@ -1020,7 +954,7 @@ fn render_search_tab(
                         recent_history.len()
                     ))
                     .font(bold(20.0))
-                    .color(TEXT_PRIMARY),
+                    .color(ui_text_primary()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if layout_mode_toggle(ui, track_layout, accent, lang) {
@@ -1066,7 +1000,7 @@ fn render_search_tab(
                             });
                         }
                     }
-                    ui.add_space(20.0);
+                    ui.add_space(FLOATING_BAR_CLEARANCE);
                 });
         } else {
             empty_state(
@@ -1082,7 +1016,7 @@ fn render_search_tab(
         ui.label(
             egui::RichText::new(format!("{}  ·  {}", s.search_results_label, results.len()))
                 .font(bold(20.0))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if layout_mode_toggle(ui, track_layout, accent, lang) {
@@ -1138,7 +1072,7 @@ fn render_search_tab(
                     }
                 });
             }
-            ui.add_space(20.0);
+            ui.add_space(FLOATING_BAR_CLEARANCE);
         });
 }
 
@@ -1168,7 +1102,7 @@ fn render_likes_tab(
     let s = tr(lang);
     if user.is_none() {
         empty_state(ui, s.likes_signin_title, s.likes_signin_sub);
-        ui.add_space(14.0);
+        ui.add_space(10.0);
         ui.vertical_centered(|ui| {
             ui.horizontal(|ui| {
                 if pill_button(ui, s.signin_with_soundcloud, true, accent).clicked() {
@@ -1186,13 +1120,13 @@ fn render_likes_tab(
         ui.label(
             egui::RichText::new(s.likes_title)
                 .font(bold(22.0))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(tracks_count(lang, tracks.len()))
                 .font(regular(13.0))
-                .color(TEXT_MUTED),
+                .color(ui_text_muted()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if layout_mode_toggle(ui, track_layout, accent, lang) {
@@ -1214,7 +1148,7 @@ fn render_likes_tab(
                 LUCIDE_REFRESH,
                 rr.center(),
                 15.0,
-                TEXT_PRIMARY,
+                ui_text_primary(),
             );
             if rresp.clicked() && !busy {
                 action.refresh_likes = true;
@@ -1265,9 +1199,9 @@ fn render_likes_tab(
         pos2(fr.left() + 16.0, fr.center().y),
         14.0,
         if f_focused {
-            TEXT_PRIMARY
+            ui_text_primary()
         } else {
-            TEXT_SECONDARY
+            ui_text_secondary()
         },
     );
     let f_inner = Rect::from_min_max(
@@ -1280,11 +1214,11 @@ fn render_likes_tab(
             .id(fid)
             .frame(false)
             .font(regular(13.0))
-            .text_color(TEXT_PRIMARY)
+            .text_color(ui_text_primary())
             .hint_text(
                 egui::RichText::new(s.likes_filter_hint)
                     .font(regular(13.0))
-                    .color(TEXT_SECONDARY),
+                    .color(ui_text_secondary()),
             ),
     );
     if fclick.clicked() {
@@ -1384,10 +1318,13 @@ fn render_likes_tab(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_discover_mix_shelf(
     ui: &mut Ui,
     shelf_idx: usize,
     shelf: &DiscoverShelf,
+    header_left_inset: f32,
+    peek_under_sidebar_px: f32,
     artwork: &mut ArtworkCache,
     accent: Color32,
     action: &mut MainViewAction,
@@ -1397,6 +1334,8 @@ fn render_discover_mix_shelf(
         ("disc_shelf", shelf_idx, shelf.title.as_str()),
         &shelf.title,
         shelf.subtitle.as_deref(),
+        header_left_inset,
+        peek_under_sidebar_px,
         accent,
         |ui| {
             for (idx, mix) in shelf.items.iter().enumerate() {
@@ -1430,6 +1369,9 @@ fn render_discover_mix_shelf(
 #[allow(clippy::too_many_arguments)]
 fn render_discover_tab(
     ui: &mut Ui,
+    user: Option<&User>,
+    left_inset: f32,
+    right_win_w: f32,
     kind: &mut String,
     genre: &mut String,
     tracks: &[Track],
@@ -1493,47 +1435,86 @@ fn render_discover_tab(
         return;
     }
 
-    // Compact top Discover header: title + refresh + List/Grid toggle
+    let (month, day) = crate::time_fmt::today_month_day();
+    let date_watermark = format!("{month:02}/{day:02}");
+    let date_eyebrow = match lang {
+        Language::Vietnamese => format!("{day:02}/{month:02} · GỢI Ý HÔM NAY"),
+        Language::German => format!("{day:02}.{month:02} · FÜR DICH"),
+        Language::Russian => format!("{day:02}.{month:02} · ПОДБОРКА ДНЯ"),
+        Language::Spanish => format!("{day:02}/{month:02} · PARA TI"),
+        Language::ChineseSimplified => format!("{month}月{day}日 · 每日推荐"),
+        Language::English => format!("{month:02}/{day:02} · MADE FOR YOU"),
+    };
+    let greeting = match (user, lang) {
+        (Some(u), Language::Vietnamese) => format!("Chào mừng trở lại, {}", u.username),
+        (Some(u), Language::German) => format!("Willkommen zurück, {}", u.username),
+        (Some(u), Language::Russian) => format!("С возвращением, {}", u.username),
+        (Some(u), Language::Spanish) => format!("Hola de nuevo, {}", u.username),
+        (Some(u), Language::ChineseSimplified) => format!("欢迎回来，{}", u.username),
+        (Some(u), Language::English) => format!("Welcome back, {}", u.username),
+        (None, _) => title.to_string(),
+    };
+
+    let full_w = ui.available_width().max(320.0);
+    let content_w = (full_w - left_inset - 22.0).max(260.0);
+    let peek_px = if left_inset > 150.0 { 76.0 } else { 0.0 };
+
+    // PureTune airy greeting header (indented right beside the Liquid Glass Sidebar)
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
-        ui.label(
-            egui::RichText::new(title)
-                .font(bold(22.0))
-                .color(TEXT_PRIMARY),
-        );
-        let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-        let rresp = rresp.on_hover_cursor(CursorIcon::PointingHand);
-        ui.painter().circle_filled(
-            rr.center(),
-            15.0,
-            glass(if rresp.hovered() { 0.14 } else { 0.06 }),
-        );
-        paint_lucide(
-            ui.ctx(),
-            ui.painter(),
-            LUCIDE_REFRESH,
-            rr.center(),
-            15.0,
-            TEXT_PRIMARY,
-        );
-        if rresp.clicked() && !busy {
-            action.refresh_discover = true;
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if layout_mode_toggle(ui, track_layout, accent, lang) {
-                action.track_layout_changed = true;
+        ui.add_space(left_inset);
+        ui.vertical(|ui| {
+            ui.set_width(content_w);
+            ui.label(
+                egui::RichText::new(&date_eyebrow)
+                    .font(crate::ui::theme::semibold(10.5))
+                    .color(ui_text_muted()),
+            );
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.label(
+                    egui::RichText::new(&greeting)
+                        .font(bold(24.0))
+                        .color(ui_text_primary()),
+                );
+                let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                let rresp = rresp.on_hover_cursor(CursorIcon::PointingHand);
+                ui.painter().circle_filled(
+                    rr.center(),
+                    14.0,
+                    glass(if rresp.hovered() { 0.14 } else { 0.06 }),
+                );
+                paint_lucide(
+                    ui.ctx(),
+                    ui.painter(),
+                    LUCIDE_REFRESH,
+                    rr.center(),
+                    14.5,
+                    ui_text_primary(),
+                );
+                if rresp.clicked() && !busy {
+                    action.refresh_discover = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if right_win_w > 0.0 {
+                        ui.add_space(right_win_w);
+                    }
+                    if layout_mode_toggle(ui, track_layout, accent, lang) {
+                        action.track_layout_changed = true;
+                    }
+                });
+            });
+
+            if let Some(err) = error {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(err)
+                        .font(regular(13.0))
+                        .color(ERROR_RED),
+                );
             }
         });
     });
-
-    if let Some(err) = error {
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(err)
-                .font(regular(13.0))
-                .color(ERROR_RED),
-        );
-    }
     ui.add_space(10.0);
 
     let cache_hit = discover_shelves_cache
@@ -1585,18 +1566,67 @@ fn render_discover_tab(
         .id_salt(("motly_discover_scroll", kind.as_str(), genre.as_str()))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // 1. Primary personalized shelf first ("More of what you like" / first SoundCloud Web shelf)
-            if let Some(first_shelf) = discover_shelves.first() {
-                render_discover_mix_shelf(ui, 0, first_shelf, artwork, accent, action);
+            // 0. Signature PureTune "Daily Mix / Made For You" Liquid Glass Hero Card
+            let hero_tracks: &[Track] = if !tracks.is_empty() {
+                tracks
+            } else if !likes_tracks.is_empty() {
+                likes_tracks
+            } else {
+                recent_slice
+            };
+            if !hero_tracks.is_empty() {
+                let hero_title = match lang {
+                    Language::Vietnamese => "Gợi ý hôm nay",
+                    Language::German => "Täglicher Mix",
+                    Language::Russian => "Подборка дня",
+                    Language::Spanish => "Mix diario",
+                    Language::ChineseSimplified => "每日推荐",
+                    Language::English => "Daily Mix",
+                };
+                ui.horizontal(|ui| {
+                    ui.add_space(left_inset);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_w);
+                        if let Some(idx) = render_daily_mix_hero(
+                            ui,
+                            &date_eyebrow,
+                            hero_title,
+                            &date_watermark,
+                            s.play_btn,
+                            hero_tracks,
+                            artwork,
+                            accent,
+                            lang,
+                        ) {
+                            action.play_track_in_list = Some((idx, hero_tracks.to_vec()));
+                        }
+                    });
+                });
             }
 
-            // 2. "Recently played" horizontal shelf directly from local/synced history (0 extra requests)
+            // 1. Primary personalized shelf as compact square cards
+            if let Some(first_shelf) = discover_shelves.first() {
+                render_discover_mix_shelf(
+                    ui,
+                    0,
+                    first_shelf,
+                    left_inset,
+                    peek_px,
+                    artwork,
+                    accent,
+                    action,
+                );
+            }
+
+            // 2. "Recently played" compact square horizontal shelf (0 extra requests)
             if !recent_slice.is_empty() {
                 render_horizontal_shelf(
                     ui,
                     "disc_recent_shelf",
                     s.mfy_recent_title,
                     None,
+                    left_inset,
+                    peek_px,
                     accent,
                     |ui| {
                         for (idx, track) in recent_slice.iter().enumerate() {
@@ -1636,10 +1666,19 @@ fn render_discover_tab(
 
             // 3. Remaining personalized shelves ("Made For You", Artist Mixes, Replay / Playback...)
             for (offset, shelf) in discover_shelves.iter().skip(1).enumerate() {
-                render_discover_mix_shelf(ui, offset + 1, shelf, artwork, accent, action);
+                render_discover_mix_shelf(
+                    ui,
+                    offset + 1,
+                    shelf,
+                    left_inset,
+                    peek_px,
+                    artwork,
+                    accent,
+                    action,
+                );
             }
 
-            // 4. Recommended genre playlists horizontal shelf
+            // 4. Recommended genre playlists as compact square cards
             if !discover_playlists.is_empty() {
                 let pls_title = match lang {
                     Language::Vietnamese => "Playlist gợi ý cho bạn",
@@ -1654,6 +1693,8 @@ fn render_discover_tab(
                     ("disc_pls_shelf", genre.as_str()),
                     pls_title,
                     None,
+                    left_inset,
+                    peek_px,
                     accent,
                     |ui| {
                         for (idx, pl) in discover_playlists.iter().enumerate() {
@@ -1678,114 +1719,128 @@ fn render_discover_tab(
                 );
             }
 
-            // 5. Charts & Trending + Genre Filter section below personalized shelves
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                ui.label(
-                    egui::RichText::new(match lang {
-                        Language::Vietnamese => "Bảng xếp hạng & Thịnh hành",
-                        Language::German => "Charts & Trends",
-                        Language::Russian => "Чарты и тренды",
-                        Language::Spanish => "Listas y tendencias",
-                        Language::ChineseSimplified => "榜单与热门",
-                        Language::English => "Charts & Trending",
-                    })
-                    .font(bold(18.5))
-                    .color(TEXT_PRIMARY),
-                );
-                ui.add_space(4.0);
-                let (trend_lbl, top_lbl) = match lang {
-                    Language::Vietnamese => ("Thịnh hành", "Top 50"),
-                    Language::German => ("Im Trend", "Top 50"),
-                    Language::Russian => ("В тренде", "Топ 50"),
-                    Language::Spanish => ("Tendencias", "Top 50"),
-                    Language::ChineseSimplified => ("热门趋势", "Top 50"),
-                    Language::English => ("Trending", "Top 50"),
-                };
-                if chip_toggle(ui, trend_lbl, kind == "trending", accent).clicked()
-                    && kind != "trending"
-                {
-                    *kind = "trending".to_string();
-                    action.refresh_discover = true;
-                }
-                if chip_toggle(ui, top_lbl, kind == "top", accent).clicked() && kind != "top" {
-                    *kind = "top".to_string();
-                    action.refresh_discover = true;
-                }
-                if !tracks.is_empty() {
-                    if pill_button(ui, s.play_btn, true, accent).clicked() {
-                        action.play_track_in_list = Some((0, tracks.to_vec()));
-                    }
-                    if pill_button(ui, s.shuffle_btn, false, accent).clicked() {
-                        action.play_shuffled_list = Some(tracks.to_vec());
-                    }
-                }
-            });
+            // 5. Charts & Trending + Genre Filter section below personalized shelves (indented beside Sidebar)
+            ui.horizontal(|ui| {
+                ui.add_space(left_inset);
+                ui.vertical(|ui| {
+                    ui.set_width(content_w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        ui.label(
+                            egui::RichText::new(match lang {
+                                Language::Vietnamese => "Bảng xếp hạng & Thịnh hành",
+                                Language::German => "Charts & Trends",
+                                Language::Russian => "Чарты и тренды",
+                                Language::Spanish => "Listas y tendencias",
+                                Language::ChineseSimplified => "榜单与热门",
+                                Language::English => "Charts & Trending",
+                            })
+                            .font(bold(17.5))
+                            .color(ui_text_primary()),
+                        );
+                        ui.add_space(4.0);
+                        let (trend_lbl, top_lbl) = match lang {
+                            Language::Vietnamese => ("Thịnh hành", "Top 50"),
+                            Language::German => ("Im Trend", "Top 50"),
+                            Language::Russian => ("В тренде", "Топ 50"),
+                            Language::Spanish => ("Tendencias", "Top 50"),
+                            Language::ChineseSimplified => ("热门趋势", "Top 50"),
+                            Language::English => ("Trending", "Top 50"),
+                        };
+                        if chip_toggle(ui, trend_lbl, kind == "trending", accent).clicked()
+                            && kind != "trending"
+                        {
+                            *kind = "trending".to_string();
+                            action.refresh_discover = true;
+                        }
+                        if chip_toggle(ui, top_lbl, kind == "top", accent).clicked()
+                            && kind != "top"
+                        {
+                            *kind = "top".to_string();
+                            action.refresh_discover = true;
+                        }
+                        if !tracks.is_empty() {
+                            if pill_button(ui, s.play_btn, true, accent).clicked() {
+                                action.play_track_in_list = Some((0, tracks.to_vec()));
+                            }
+                            if pill_button(ui, s.shuffle_btn, false, accent).clicked() {
+                                action.play_shuffled_list = Some(tracks.to_vec());
+                            }
+                        }
+                    });
 
-            ui.add_space(8.0);
-            let genres: &[(&str, &str, &str)] = &[
-                ("all-music", "All Music", "Tất cả"),
-                ("electronic", "Electronic", "Electronic"),
-                ("hiphoprap", "Hip-Hop & Rap", "Hip-Hop & Rap"),
-                ("pop", "Pop", "Pop"),
-                ("rbsoul", "R&B & Soul", "R&B & Soul"),
-                ("rock", "Rock", "Rock"),
-                ("indie", "Indie", "Indie"),
-                ("ambient", "Ambient / Lo-Fi", "Ambient / Lo-Fi"),
-                ("danceedm", "Dance & EDM", "Dance & EDM"),
-                ("house", "House", "House"),
-                ("jazzblues", "Jazz & Blues", "Jazz & Blues"),
-            ];
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                for &(slug, en, vi) in genres {
-                    let lbl = match lang {
-                        Language::Vietnamese => vi,
-                        Language::German if slug == "all-music" => "Alle Genres",
-                        Language::Russian if slug == "all-music" => "Вся музыка",
-                        Language::Spanish if slug == "all-music" => "Toda la música",
-                        Language::ChineseSimplified if slug == "all-music" => "全部音乐",
-                        _ => en,
-                    };
-                    if chip_toggle(ui, lbl, genre == slug, accent).clicked() && genre != slug {
-                        *genre = slug.to_string();
-                        action.refresh_discover = true;
-                    }
-                }
-            });
-            ui.add_space(10.0);
+                    ui.add_space(8.0);
+                    let genres: &[(&str, &str, &str)] = &[
+                        ("all-music", "All Music", "Tất cả"),
+                        ("electronic", "Electronic", "Electronic"),
+                        ("hiphoprap", "Hip-Hop & Rap", "Hip-Hop & Rap"),
+                        ("pop", "Pop", "Pop"),
+                        ("rbsoul", "R&B & Soul", "R&B & Soul"),
+                        ("rock", "Rock", "Rock"),
+                        ("indie", "Indie", "Indie"),
+                        ("ambient", "Ambient / Lo-Fi", "Ambient / Lo-Fi"),
+                        ("danceedm", "Dance & EDM", "Dance & EDM"),
+                        ("house", "House", "House"),
+                        ("jazzblues", "Jazz & Blues", "Jazz & Blues"),
+                    ];
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for &(slug, en, vi) in genres {
+                            let lbl = match lang {
+                                Language::Vietnamese => vi,
+                                Language::German if slug == "all-music" => "Alle Genres",
+                                Language::Russian if slug == "all-music" => "Вся музыка",
+                                Language::Spanish if slug == "all-music" => "Toda la música",
+                                Language::ChineseSimplified if slug == "all-music" => "全部音乐",
+                                _ => en,
+                            };
+                            if chip_toggle(ui, lbl, genre == slug, accent).clicked()
+                                && genre != slug
+                            {
+                                *genre = slug.to_string();
+                                action.refresh_discover = true;
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
 
-            if tracks.is_empty() && busy {
-                ui.add_space(16.0);
-                ui.vertical_centered(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                    paint_spinner(ui.painter(), r.center(), 10.0, time, accent);
+                    if tracks.is_empty() && busy {
+                        ui.add_space(16.0);
+                        ui.vertical_centered(|ui| {
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                            paint_spinner(ui.painter(), r.center(), 10.0, time, accent);
+                        });
+                    }
+
+                    if let Some((idx, r)) = render_tracks_in_layout(
+                        ui,
+                        "disc",
+                        *track_layout,
+                        tracks,
+                        current_id,
+                        is_playing,
+                        active_pos_secs,
+                        compact,
+                        artwork,
+                        waveform,
+                        accent,
+                        time,
+                        lang,
+                    ) {
+                        if let Some(track) = tracks.get(idx) {
+                            if r.remove {
+                                action.remove_list_track =
+                                    Some(RemoveTrackTarget::DiscoverCharts(idx));
+                            }
+                            action.apply_track_action(track, current_id, r, || {
+                                (idx, tracks.to_vec())
+                            });
+                        }
+                    }
+                    ui.add_space(FLOATING_BAR_CLEARANCE);
                 });
-            }
-
-            if let Some((idx, r)) = render_tracks_in_layout(
-                ui,
-                "disc",
-                *track_layout,
-                tracks,
-                current_id,
-                is_playing,
-                active_pos_secs,
-                compact,
-                artwork,
-                waveform,
-                accent,
-                time,
-                lang,
-            ) {
-                if let Some(track) = tracks.get(idx) {
-                    if r.remove {
-                        action.remove_list_track = Some(RemoveTrackTarget::DiscoverCharts(idx));
-                    }
-                    action.apply_track_action(track, current_id, r, || (idx, tracks.to_vec()));
-                }
-            }
-            ui.add_space(20.0);
+            });
         });
 }
 
@@ -1863,7 +1918,7 @@ fn render_playlists_tab(
         ui.label(
             egui::RichText::new(s.playlists_title)
                 .font(bold(22.0))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         if import_enabled {
             let import_lbl = match lang {
@@ -1893,7 +1948,7 @@ fn render_playlists_tab(
             LUCIDE_REFRESH,
             rr.center(),
             15.0,
-            TEXT_PRIMARY,
+            ui_text_primary(),
         );
         if rresp.clicked() && !busy {
             action.refresh_playlists = true;
@@ -1918,7 +1973,7 @@ fn render_playlists_tab(
                         Language::English => "Import Playlist from YouTube, Spotify, Apple Music, Deezer, Tidal, Amazon Music, Resso",
                     })
                     .font(crate::ui::theme::semibold(14.0))
-                    .color(TEXT_PRIMARY),
+                    .color(ui_text_primary()),
                 );
                 ui.add_space(4.0);
                 ui.label(
@@ -1931,7 +1986,7 @@ fn render_playlists_tab(
                         Language::English => "Paste a public playlist URL OR a track list (one per line: Artist - Title or CSV):",
                     })
                     .font(regular(12.0))
-                    .color(TEXT_SECONDARY),
+                    .color(ui_text_secondary()),
                 );
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
@@ -1946,11 +2001,11 @@ fn render_playlists_tab(
                             Language::English => "Playlist name (optional):",
                         })
                         .font(regular(12.5))
-                        .color(TEXT_SECONDARY),
+                        .color(ui_text_secondary()),
                     );
                     ui.add(
                         egui::TextEdit::singleline(import_name)
-                            .text_color(TEXT_PRIMARY)
+                            .text_color(ui_text_primary())
                             .desired_width(ui.available_width().clamp(140.0, 240.0))
                             .hint_text(s.import_name_hint),
                     );
@@ -1958,7 +2013,7 @@ fn render_playlists_tab(
                 ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::multiline(import_input)
-                        .text_color(TEXT_PRIMARY)
+                        .text_color(ui_text_primary())
                         .desired_rows(3)
                         .desired_width(ui.available_width())
                         .hint_text(s.import_hint_text),
@@ -2000,7 +2055,7 @@ fn render_playlists_tab(
     if user.is_none() && playlists.is_empty() {
         ui.add_space(16.0);
         empty_state(ui, s.playlists_signin_title, s.playlists_signin_sub);
-        ui.add_space(14.0);
+        ui.add_space(10.0);
         ui.vertical_centered(|ui| {
             ui.horizontal(|ui| {
                 if pill_button(ui, s.signin_with_soundcloud, true, accent).clicked() {
@@ -2062,7 +2117,7 @@ fn render_playlists_tab(
                 });
                 ui.add_space(10.0);
             }
-            ui.add_space(20.0);
+            ui.add_space(FLOATING_BAR_CLEARANCE);
         });
 }
 
@@ -2087,7 +2142,7 @@ fn render_queue_tab(
         ui.label(
             egui::RichText::new(s.queue_title)
                 .font(bold(22.0))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         if chip_toggle(
             ui,
@@ -2142,9 +2197,10 @@ fn render_queue_tab(
         ScrollArea::vertical()
             .id_salt("motly_recent_scroll")
             .auto_shrink([false, false])
-            .show_rows(ui, row_h, recent_history.len(), |ui, row_range| {
+            .show_rows(ui, row_h, recent_history.len() + 2, |ui, row_range| {
                 for i in row_range {
                     let Some(t) = recent_history.get(i) else {
+                        let _ = ui.allocate_exact_size(vec2(1.0, row_h), Sense::hover());
                         continue;
                     };
                     let r = track_row(
@@ -2196,9 +2252,10 @@ fn render_queue_tab(
     ScrollArea::vertical()
         .id_salt("motly_queue_scroll")
         .auto_shrink([false, false])
-        .show_rows(ui, row_h, queue.len(), |ui, row_range| {
+        .show_rows(ui, row_h, queue.len() + 2, |ui, row_range| {
             for i in row_range {
                 let Some(t) = queue.get(i) else {
+                    let _ = ui.allocate_exact_size(vec2(1.0, row_h), Sense::hover());
                     continue;
                 };
                 let r = track_row(

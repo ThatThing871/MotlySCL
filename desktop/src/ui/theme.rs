@@ -15,6 +15,7 @@ use crate::config::{AccentMode, ThemePreset};
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 static BACKDROP_EFFECTS_ENABLED: AtomicBool = AtomicBool::new(true);
+static FORCE_DARK_SURFACE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_active_theme(preset: ThemePreset) {
     ACTIVE_THEME.store(preset.as_u8(), Ordering::Relaxed);
@@ -22,6 +23,76 @@ pub fn set_active_theme(preset: ThemePreset) {
 
 pub fn active_theme() -> ThemePreset {
     ThemePreset::from_u8(ACTIVE_THEME.load(Ordering::Relaxed))
+}
+
+/// Runs `f` with dark-cinema surface tokens forced (`is_light_theme() == false`),
+/// used by immersive dark overlays (Now Playing, Miniplayer) when the library uses Pearl Light.
+pub fn with_dark_surface<R>(f: impl FnOnce() -> R) -> R {
+    struct ResetGuard(bool);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            FORCE_DARK_SURFACE.store(self.0, Ordering::Relaxed);
+        }
+    }
+    let prev = FORCE_DARK_SURFACE.swap(true, Ordering::Relaxed);
+    let _guard = ResetGuard(prev);
+    f()
+}
+
+/// Returns `true` when the active preset uses the luminous Apple Pearl Light palette
+/// and we are not inside a forced dark-cinema surface.
+pub fn is_light_theme() -> bool {
+    !FORCE_DARK_SURFACE.load(Ordering::Relaxed) && active_theme() == ThemePreset::ApplePearlLight
+}
+
+/// Adaptive primary foreground text color (>= 14:1 contrast in both Dark and Pearl Light).
+pub fn ui_text_primary() -> Color32 {
+    if is_light_theme() {
+        Color32::from_rgb(20, 21, 26)
+    } else {
+        TEXT_PRIMARY
+    }
+}
+
+/// Adaptive secondary text color (>= 6.5:1 contrast in Apple Pearl Light per Apple HIG).
+pub fn ui_text_secondary() -> Color32 {
+    if is_light_theme() {
+        Color32::from_rgb(78, 82, 96)
+    } else {
+        TEXT_SECONDARY
+    }
+}
+
+/// Adaptive tertiary / muted metadata color (>= 4.6:1 contrast in Apple Pearl Light).
+pub fn ui_text_muted() -> Color32 {
+    if is_light_theme() {
+        Color32::from_rgb(106, 111, 126)
+    } else {
+        TEXT_MUTED
+    }
+}
+
+/// Adaptive base window canvas color (used for SolidDark/fallback backdrops).
+pub fn ui_bg_base() -> Color32 {
+    match active_theme() {
+        ThemePreset::ApplePearlLight => Color32::from_rgb(234, 236, 242),
+        ThemePreset::AppleMusicDark => Color32::from_rgb(16, 16, 20),
+        ThemePreset::DeezerDark => Color32::from_rgb(15, 13, 19),
+        _ => BG_BASE,
+    }
+}
+
+/// Synchronizes egui's explicit `ThemePreference` (overriding OS `System` theme flips)
+/// with `ThemePreset` without allocating.
+pub fn sync_egui_theme(ctx: &egui::Context, preset: ThemePreset) {
+    let target = if preset == ThemePreset::ApplePearlLight {
+        egui::ThemePreference::Light
+    } else {
+        egui::ThemePreference::Dark
+    };
+    if ctx.options(|o| o.theme_preference) != target {
+        ctx.set_theme(target);
+    }
 }
 
 pub fn set_backdrop_effects_enabled(enabled: bool) {
@@ -60,7 +131,12 @@ pub const RADIUS_CARD: CornerRadius = CornerRadius::same(14);
 pub const RADIUS_ROW: CornerRadius = CornerRadius::same(11);
 
 pub fn glass(alpha: f32) -> Color32 {
-    Color32::from_white_alpha((alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
+    let a = alpha.clamp(0.0, 1.0);
+    if is_light_theme() {
+        Color32::from_rgba_unmultiplied(20, 24, 36, (a * 0.62 * 255.0).round() as u8)
+    } else {
+        Color32::from_white_alpha((a * 255.0).round() as u8)
+    }
 }
 
 pub fn shade(alpha: f32) -> Color32 {
@@ -75,7 +151,13 @@ pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {
 pub fn resolve_accent(mode: AccentMode, extracted: Option<Color32>) -> Color32 {
     match mode.fixed_rgb() {
         Some([r, g, b]) => Color32::from_rgb(r, g, b),
-        None => extracted.unwrap_or(ACCENT),
+        None => extracted.unwrap_or_else(|| match active_theme() {
+            ThemePreset::ApplePearlLight | ThemePreset::AppleMusicDark => {
+                Color32::from_rgb(250, 45, 72)
+            }
+            ThemePreset::DeezerDark => Color32::from_rgb(162, 56, 255),
+            _ => ACCENT,
+        }),
     }
 }
 
@@ -102,11 +184,6 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-pub fn ease_in_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 pub fn ease_out_cubic(t: f32) -> f32 {
     let inv = 1.0 - t.clamp(0.0, 1.0);
     1.0 - inv * inv * inv
@@ -116,11 +193,10 @@ pub fn anim_bool(ctx: &egui::Context, id: egui::Id, on: bool, secs: f32) -> f32 
     ctx.animate_bool_with_time(id, on, secs)
 }
 
-/// Interactive spring scale factor (gentle lift on hover, tactile squeeze on press).
+/// Interactive spring scale factor (gentle lift on hover, tactile squeeze on press)
+/// backed by damped harmonic spring physics (`spring::spring_button_scale`).
 pub fn spring_scale(ctx: &egui::Context, id: egui::Id, hovered: bool, pressed: bool) -> f32 {
-    let h = ease_out_cubic(anim_bool(ctx, id.with("sp_h"), hovered, 0.14));
-    let p = ease_out_cubic(anim_bool(ctx, id.with("sp_p"), pressed, 0.08));
-    1.0 + 0.06 * h - 0.11 * p
+    crate::ui::spring::spring_button_scale(ctx, id, hovered, pressed)
 }
 
 pub fn regular(size: f32) -> FontId {
@@ -245,10 +321,62 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.scroll.floating = true;
     style.spacing.scroll.floating_allocated_width = 0.0;
 
-    let style = Arc::new(style);
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.set_style_of(egui::Theme::Dark, Arc::clone(&style));
-    ctx.set_style_of(egui::Theme::Light, style);
+    let dark_style = Arc::new(style.clone());
+
+    let mut light_style = style;
+    let mut light_vis = Visuals::light();
+    let light_accent = Color32::from_rgb(250, 45, 72);
+    let light_primary = Color32::from_rgb(20, 21, 26);
+    let light_secondary = Color32::from_rgb(78, 82, 96);
+    light_vis.dark_mode = false;
+    light_vis.override_text_color = Some(light_primary);
+    light_vis.weak_text_color = Some(light_secondary);
+    light_vis.panel_fill = Color32::TRANSPARENT;
+    light_vis.window_fill = Color32::from_rgba_unmultiplied(248, 249, 252, 246);
+    light_vis.faint_bg_color = Color32::from_rgba_unmultiplied(20, 24, 36, 10);
+    light_vis.extreme_bg_color = Color32::from_rgba_unmultiplied(255, 255, 255, 210);
+    light_vis.text_edit_bg_color = Some(Color32::TRANSPARENT);
+    light_vis.code_bg_color = Color32::from_rgba_unmultiplied(20, 24, 36, 14);
+    light_vis.window_corner_radius = RADIUS_PANEL;
+    light_vis.menu_corner_radius = RADIUS_CARD;
+    light_vis.window_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(20, 24, 36, 26));
+    light_vis.interact_cursor = Some(CursorIcon::PointingHand);
+    light_vis.selection.bg_fill = with_alpha(light_accent, 0.20);
+    light_vis.selection.stroke = Stroke::new(1.0_f32, light_accent);
+    light_vis.hyperlink_color = light_accent;
+    light_vis.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 196);
+    light_vis.widgets.noninteractive.weak_bg_fill =
+        Color32::from_rgba_unmultiplied(255, 255, 255, 160);
+    light_vis.widgets.noninteractive.bg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(20, 24, 36, 20));
+    light_vis.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, light_primary);
+    light_vis.widgets.noninteractive.corner_radius = RADIUS_ROW;
+    light_vis.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(20, 24, 36, 14);
+    light_vis.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(20, 24, 36, 10);
+    light_vis.widgets.inactive.bg_stroke = Stroke::NONE;
+    light_vis.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, light_primary);
+    light_vis.widgets.inactive.corner_radius = RADIUS_ROW;
+    light_vis.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(20, 24, 36, 24);
+    light_vis.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(20, 24, 36, 20);
+    light_vis.widgets.hovered.bg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(20, 24, 36, 36));
+    light_vis.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, light_primary);
+    light_vis.widgets.hovered.corner_radius = RADIUS_ROW;
+    light_vis.widgets.hovered.expansion = 0.0;
+    light_vis.widgets.active.bg_fill = light_accent;
+    light_vis.widgets.active.weak_bg_fill = light_accent;
+    light_vis.widgets.active.bg_stroke = Stroke::NONE;
+    light_vis.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    light_vis.widgets.active.corner_radius = RADIUS_ROW;
+    light_vis.widgets.active.expansion = 0.0;
+    light_vis.widgets.open.bg_fill = Color32::from_rgba_unmultiplied(20, 24, 36, 22);
+    light_vis.widgets.open.weak_bg_fill = Color32::from_rgba_unmultiplied(20, 24, 36, 22);
+    light_vis.widgets.open.corner_radius = RADIUS_ROW;
+    light_style.visuals = light_vis;
+
+    ctx.set_style_of(egui::Theme::Dark, dark_style);
+    ctx.set_style_of(egui::Theme::Light, Arc::new(light_style));
+    sync_egui_theme(ctx, active_theme());
 }
 
 fn insert_deduped_font(
@@ -388,13 +516,61 @@ pub fn sync_script_fonts(
     apply_system_fonts(ctx, target_mask, true, prefer_cn);
 }
 
-/// Drops heavy optional CJK / Emoji (and macOS symbol) fallback font buffers before
-/// hiding to tray/menu bar so idle RAM footprint stays minimal.
+// With `MAX_UI_TEXTURE_SIDE = 4096`, an empty `4096×32` atlas is 512 KiB and a small
+// Latin session (`4096×64`) is 1 MiB. Resetting on Tray/Minimize above 1 MiB reclaims
+// `>= 2 MiB` grown atlases back to 512 KiB without re-rasterizing tiny sessions, while
+// live reclamation above 4 MiB trims `>= 8 MiB` giant Lyrics atlases with zero thrash.
+const SLEEP_FONT_ATLAS_MAX_BYTES: usize = 1024 * 1024;
+const LIVE_FONT_ATLAS_RECLAIM_BYTES: usize = 4 * 1024 * 1024;
+
+/// Returns the current resident byte size of egui's managed font glyph atlas texture.
+pub fn font_atlas_bytes(ctx: &egui::Context) -> usize {
+    ctx.tex_manager()
+        .read()
+        .meta(egui::TextureId::default())
+        .map(|m| {
+            m.size[0]
+                .saturating_mul(m.size[1])
+                .saturating_mul(m.bytes_per_pixel)
+        })
+        .unwrap_or(0)
+}
+
+/// Drops heavy optional CJK / Emoji (and macOS symbol) fallback font buffers while the
+/// window remains visible (e.g. toggling CJK script loading OFF in Settings).
 pub fn reset_heavy_script_fonts(ctx: &egui::Context, loaded_mask: &mut u8) {
     let was_loaded = *loaded_mask != 0;
     *loaded_mask = 0;
     if was_loaded || cfg!(target_os = "macos") {
         apply_system_fonts(ctx, 0, false, false);
+    }
+}
+
+/// Resets optional script fonts AND reclaims bloated glyph atlases (e.g. giant 26–30pt
+/// Lyrics glyphs on Latin/Vietnamese songs where `loaded_mask == 0`) before parking in
+/// System Tray or Minimize sleep.
+pub fn reset_fonts_for_sleep(ctx: &egui::Context, loaded_mask: &mut u8) {
+    let was_loaded = *loaded_mask != 0;
+    *loaded_mask = 0;
+    if was_loaded || cfg!(target_os = "macos") || font_atlas_bytes(ctx) > SLEEP_FONT_ATLAS_MAX_BYTES
+    {
+        force_apply_system_fonts(ctx, 0, false, false);
+    }
+}
+
+/// One-shot reclamation of an oversized glyph atlas (> 4 MiB, typically grown by giant
+/// 26–30pt Lyrics rendering) when returning to the normal library UI. Returns `true` if
+/// the font atlas was rebuilt so the caller can trim reclaimed process pages after swap.
+pub fn reclaim_bloated_font_atlas_if_needed(
+    ctx: &egui::Context,
+    loaded_mask: u8,
+    prefer_cn: bool,
+) -> bool {
+    if font_atlas_bytes(ctx) > LIVE_FONT_ATLAS_RECLAIM_BYTES {
+        force_apply_system_fonts(ctx, loaded_mask, true, prefer_cn);
+        true
+    } else {
+        false
     }
 }
 
@@ -404,6 +580,23 @@ pub fn restore_ui_fonts(ctx: &egui::Context, loaded_mask: u8, prefer_cn: bool) {
     apply_system_fonts(ctx, loaded_mask, true, prefer_cn);
     #[cfg(not(target_os = "macos"))]
     let _ = (ctx, loaded_mask, prefer_cn);
+}
+
+fn force_apply_system_fonts(
+    ctx: &egui::Context,
+    script_mask: u8,
+    include_ui_symbols: bool,
+    prefer_cn: bool,
+) {
+    let key = (script_mask, include_ui_symbols, prefer_cn);
+    let key_id = egui::Id::new("motly_applied_font_key");
+    ctx.set_fonts(build_font_definitions(
+        script_mask,
+        include_ui_symbols,
+        prefer_cn,
+    ));
+    ctx.data_mut(|d| d.insert_temp(key_id, key));
+    crate::ui::display_text::clear_wrapped_text_cache(ctx);
 }
 
 fn apply_system_fonts(
@@ -417,13 +610,7 @@ fn apply_system_fonts(
     if ctx.data(|d| d.get_temp::<(u8, bool, bool)>(key_id)) == Some(key) {
         return false;
     }
-    ctx.set_fonts(build_font_definitions(
-        script_mask,
-        include_ui_symbols,
-        prefer_cn,
-    ));
-    ctx.data_mut(|d| d.insert_temp(key_id, key));
-    crate::ui::display_text::clear_wrapped_text_cache(ctx);
+    force_apply_system_fonts(ctx, script_mask, include_ui_symbols, prefer_cn);
     true
 }
 
@@ -838,7 +1025,26 @@ mod tests {
         assert_eq!(observed_text_color, Some(TEXT_PRIMARY));
         assert_eq!(
             ctx.style_of(egui::Theme::Light).visuals.override_text_color,
-            Some(TEXT_PRIMARY)
+            Some(Color32::from_rgb(20, 21, 26))
         );
+
+        // Switching explicitly to ApplePearlLight activates Light visuals cleanly.
+        sync_egui_theme(&ctx, ThemePreset::ApplePearlLight);
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        assert!(!ctx.style().visuals.dark_mode);
+    }
+
+    #[test]
+    fn font_atlas_bytes_reports_resident_atlas_and_sleep_reset_clears_mask() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("MotlySCL font atlas probe");
+            });
+        });
+        assert!(font_atlas_bytes(&ctx) > 0);
+        let mut mask = 0b0101;
+        reset_fonts_for_sleep(&ctx, &mut mask);
+        assert_eq!(mask, 0);
     }
 }

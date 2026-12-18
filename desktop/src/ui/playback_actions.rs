@@ -182,6 +182,7 @@ impl MotlyApp {
         self.lyrics_error = None;
         self.lyrics_busy = false;
         self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
+        crate::ui::lyrics_view::clear_lyrics_cache(&self.egui_ctx);
         if self.config.enable_lyrics && self.show_lyrics {
             self.trigger_lyrics();
         }

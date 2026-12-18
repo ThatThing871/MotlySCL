@@ -18,8 +18,8 @@ use crate::ui::icons::{
     LUCIDE_PIP, LUCIDE_SKIP_BACK, LUCIDE_SKIP_FORWARD, LUCIDE_X,
 };
 use crate::ui::theme::{
-    anim_bool, format_duration_secs, glass, lerp_color, regular, semibold, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    anim_bool, format_duration_secs, glass, lerp_color, regular, semibold, with_dark_surface,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::widgets::{
     attach_like_hover, effective_track_like, paint_artwork_active, paint_liquid_glass_panel,
@@ -89,10 +89,10 @@ pub struct MiniplayerAction {
 }
 
 pub fn render_miniplayer(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAction {
-    match props.layout {
+    with_dark_surface(|| match props.layout {
         MiniplayerLayout::Card => render_card(ctx, props),
         MiniplayerLayout::Shade => render_shade(ctx, props),
-    }
+    })
 }
 
 fn close_tip(lang: Language) -> &'static str {

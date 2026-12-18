@@ -27,13 +27,13 @@ use crate::ui::icons::{
 use crate::ui::player_bar::PLAYER_BAR_HEIGHT;
 use crate::ui::settings_view::setting_toggle_row;
 use crate::ui::theme::{
-    bold, format_duration_secs, glass, regular, semibold, with_alpha, GREEN_GO, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    bold, format_duration_secs, glass, regular, semibold, with_alpha, GREEN_GO, ui_text_muted,
+    ui_text_primary, ui_text_secondary,
 };
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
 use crate::ui::widgets::{
-    card_divider, chip_toggle, effective_track_like, empty_state, paint_liquid_glass_panel,
-    paint_spinner, pill_button, soft_shadow, text_elided, track_row,
+    card_divider, chip_toggle, effective_track_like, empty_state, fill_foreground_glass_slots,
+    paint_floating_glass_panel, paint_spinner, pill_button, text_elided, track_row,
 };
 
 #[derive(Default)]
@@ -59,6 +59,7 @@ pub struct QuickAudioProps<'a> {
     pub has_track: bool,
     pub accent: Color32,
     pub dominant_tint: Color32,
+    pub open_t: f32,
 }
 
 pub fn render_quick_audio_popover(
@@ -66,18 +67,33 @@ pub fn render_quick_audio_popover(
     props: QuickAudioProps<'_>,
 ) -> QuickAudioAction {
     let mut act = QuickAudioAction::default();
+    let t = props.open_t.clamp(0.0, 1.0);
+    if t <= 0.01 {
+        return act;
+    }
     let s = tr(props.config.language);
     let lang = props.config.language;
     let screen = ctx.content_rect();
     let pop_w = (screen.width() - 32.0).clamp(260.0, 356.0);
     let max_h = (screen.height() - PLAYER_BAR_HEIGHT - TITLEBAR_HEIGHT - 24.0).clamp(240.0, 490.0);
+    let rise_y = (1.0 - t) * 12.0;
 
     let mut panel_rect = Rect::NOTHING;
     Area::new(Id::new("motly_quick_audio_popover"))
         .order(Order::Foreground)
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -(PLAYER_BAR_HEIGHT + 8.0)))
+        .interactable(t > 0.5)
+        .anchor(
+            Align2::RIGHT_BOTTOM,
+            vec2(-16.0, -(PLAYER_BAR_HEIGHT + 8.0) + rise_y),
+        )
         .constrain_to(screen)
         .show(ctx, |ui| {
+            let unclipped = ui.painter().with_clip_rect(screen);
+            let shadow_slot = unclipped.add(egui::Shape::Noop);
+            let glass_slot = unclipped.add(egui::Shape::Noop);
+            if t < 0.995 {
+                ui.multiply_opacity(t);
+            }
             ui.set_max_width(pop_w);
             ui.set_max_height(max_h);
             let frame = egui::Frame::NONE
@@ -90,23 +106,18 @@ pub fn render_quick_audio_popover(
                     ui.label(
                         egui::RichText::new(s.quick_audio_title)
                             .font(bold(15.0))
-                            .color(TEXT_PRIMARY),
+                            .color(ui_text_primary()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                        let xresp = xresp.on_hover_cursor(CursorIcon::PointingHand);
-                        if xresp.hovered() {
-                            ui.painter().circle_filled(xr.center(), 12.0, glass(0.14));
-                        }
-                        paint_lucide(
-                            ui.ctx(),
-                            ui.painter(),
+                        if popover_circle_icon_btn(
+                            ui,
+                            28.0,
                             LUCIDE_X,
-                            xr.center(),
                             14.0,
-                            TEXT_SECONDARY,
-                        );
-                        if xresp.clicked() {
+                            ui_text_secondary(),
+                            0.14,
+                            None,
+                        ) {
                             act.close = true;
                         }
                     });
@@ -123,7 +134,7 @@ pub fn render_quick_audio_popover(
                             ui.label(
                                 egui::RichText::new(s.transition_card_title)
                                     .font(semibold(12.5))
-                                    .color(TEXT_SECONDARY),
+                                    .color(ui_text_secondary()),
                             );
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
@@ -267,7 +278,7 @@ pub fn render_quick_audio_popover(
                             ui.label(
                                 egui::RichText::new(s.sleep_timer_title)
                                     .font(semibold(12.5))
-                                    .color(TEXT_SECONDARY),
+                                    .color(ui_text_secondary()),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -343,7 +354,7 @@ pub fn render_quick_audio_popover(
                                 ui.label(
                                     egui::RichText::new(s.ab_loop_title)
                                         .font(semibold(12.5))
-                                        .color(TEXT_SECONDARY),
+                                        .color(ui_text_secondary()),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -409,17 +420,22 @@ pub fn render_quick_audio_popover(
                     });
             });
             panel_rect = resp.response.rect;
+            if panel_rect.width() > 10.0 {
+                fill_foreground_glass_slots(
+                    &unclipped,
+                    shadow_slot,
+                    glass_slot,
+                    panel_rect,
+                    20,
+                    224,
+                    props.dominant_tint,
+                    t,
+                );
+            }
         });
 
-    // Paint Liquid Glass card background cleanly behind the Foreground layer content
-    // by inserting into the same foreground Area background if possible — wait:
-    // Area draws shapes immediately, so draw the frame first using egui::Area layer!
-    if panel_rect.width() > 10.0 {
-        let bg_layer = egui::LayerId::new(Order::Middle, Id::new("motly_qa_glass_bg"));
-        let p = ctx.layer_painter(bg_layer);
-        paint_liquid_glass_panel(&p, panel_rect, 18, 224, props.dominant_tint, true);
-    }
-    if !act.close && panel_rect.width() > 10.0 && clicked_outside_panel(ctx, panel_rect) {
+    if t > 0.5 && !act.close && panel_rect.width() > 10.0 && clicked_outside_panel(ctx, panel_rect)
+    {
         act.close = true;
     }
 
@@ -468,34 +484,47 @@ pub struct QueueDrawerProps<'a> {
     pub dominant_tint: Color32,
     pub time: f64,
     pub lang: Language,
+    pub open_t: f32,
 }
 
 pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> QueueDrawerAction {
     let mut act = QueueDrawerAction::default();
+    let t = props.open_t.clamp(0.0, 1.0);
+    if t <= 0.01 {
+        return act;
+    }
     let s = tr(props.lang);
     let screen = ctx.content_rect();
-    let drawer_w = (screen.width() - 28.0).clamp(280.0, 356.0);
-    let top_y = TITLEBAR_HEIGHT + 10.0;
-    let drawer_h = (screen.height() - top_y - PLAYER_BAR_HEIGHT - 8.0).max(200.0);
-    let left_x = (screen.right() - drawer_w - 10.0).max(10.0);
+    let drawer_w = (screen.width() - 28.0).clamp(290.0, 388.0);
+    let top_y = TITLEBAR_HEIGHT + 4.0;
+    let drawer_h = (screen.height() - top_y - 12.0).max(240.0);
+    let slide_x = (1.0 - t) * 36.0;
+    let left_x = (screen.right() - drawer_w - 12.0).max(12.0) + slide_x;
 
-    let bg_layer = egui::LayerId::new(Order::Middle, Id::new("motly_qdrawer_bg"));
     let rect = Rect::from_min_size(pos2(left_x, top_y), vec2(drawer_w, drawer_h));
-    paint_liquid_glass_panel(
-        &ctx.layer_painter(bg_layer),
-        rect,
-        20,
-        226,
-        props.dominant_tint,
-        true,
-    );
 
     Area::new(Id::new("motly_queue_drawer"))
         .order(Order::Foreground)
-        .fixed_pos(rect.min + vec2(12.0, 12.0))
+        .interactable(t > 0.5)
+        .fixed_pos(rect.min + vec2(14.0, 14.0))
         .show(ctx, |ui| {
-            ui.set_width(drawer_w - 24.0);
-            ui.set_max_height(drawer_h - 24.0);
+            let unclipped = ui.painter().with_clip_rect(screen);
+            paint_floating_glass_panel(
+                &unclipped,
+                rect,
+                24,
+                220,
+                props.dominant_tint,
+                t > 0.2,
+                crate::ui::glass_gl::GlassVariant::RegularPanel,
+                crate::ui::glass_gl::GlassPass::Foreground,
+                t,
+            );
+            if t < 0.995 {
+                ui.multiply_opacity(t);
+            }
+            ui.set_width(drawer_w - 28.0);
+            ui.set_max_height(drawer_h - 28.0);
 
             ui.horizontal(|ui| {
                 if chip_toggle(
@@ -519,20 +548,15 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                     *props.recent_tab = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                    let xresp = xresp.on_hover_cursor(CursorIcon::PointingHand);
-                    if xresp.hovered() {
-                        ui.painter().circle_filled(xr.center(), 12.0, glass(0.14));
-                    }
-                    paint_lucide(
-                        ui.ctx(),
-                        ui.painter(),
+                    if popover_circle_icon_btn(
+                        ui,
+                        28.0,
                         LUCIDE_X,
-                        xr.center(),
                         14.0,
-                        TEXT_SECONDARY,
-                    );
-                    if xresp.clicked() {
+                        ui_text_secondary(),
+                        0.14,
+                        None,
+                    ) {
                         act.close = true;
                     }
 
@@ -552,7 +576,7 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                                 LUCIDE_TRASH,
                                 cr.center(),
                                 13.5,
-                                TEXT_SECONDARY,
+                                ui_text_secondary(),
                             );
                             if cresp.clicked() {
                                 act.clear_recent_history = true;
@@ -573,7 +597,7 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                             LUCIDE_TRASH,
                             cr.center(),
                             13.5,
-                            TEXT_SECONDARY,
+                            ui_text_secondary(),
                         );
                         if cresp.clicked() {
                             act.clear_queue = true;
@@ -593,7 +617,7 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                             LUCIDE_SHUFFLE,
                             sr.center(),
                             13.5,
-                            TEXT_SECONDARY,
+                            ui_text_secondary(),
                         );
                         if sresp.clicked() {
                             act.shuffle_queue = true;
@@ -709,7 +733,7 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
             }
         });
 
-    if !act.close && clicked_outside_panel(ctx, rect) {
+    if t > 0.5 && !act.close && clicked_outside_panel(ctx, rect) {
         act.close = true;
     }
 
@@ -721,26 +745,42 @@ pub fn render_shortcuts_modal(
     accent: Color32,
     dominant_tint: Color32,
     lang: Language,
+    open_t: f32,
 ) -> bool {
     let mut close = false;
+    let t = open_t.clamp(0.0, 1.0);
+    if t <= 0.01 {
+        return false;
+    }
     let s = tr(lang);
     let screen = ctx.content_rect();
 
     let mw = (screen.width() - 48.0).clamp(300.0, 480.0);
     let mh = 390.0;
-    let mrect = Rect::from_center_size(screen.center(), vec2(mw, mh));
+    let mrect = Rect::from_center_size(screen.center() + vec2(0.0, (1.0 - t) * 14.0), vec2(mw, mh));
 
     // Dimmed modal scrim that blocks background clicks and dismisses on outside click
     Area::new(Id::new("motly_shortcuts_scrim"))
-        .order(Order::Middle)
+        .order(Order::Foreground)
+        .interactable(t > 0.5)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
-            soft_shadow(ui.painter(), mrect, 20.0, 26.0, 0.50);
-            paint_liquid_glass_panel(ui.painter(), mrect, 20, 236, dominant_tint, true);
-            if resp.clicked()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha((140.0 * t).round() as u8));
+            paint_floating_glass_panel(
+                ui.painter(),
+                mrect,
+                22,
+                232,
+                dominant_tint,
+                t > 0.2,
+                crate::ui::glass_gl::GlassVariant::RegularPanel,
+                crate::ui::glass_gl::GlassPass::Foreground,
+                t,
+            );
+            if t > 0.5
+                && resp.clicked()
                 && !ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| mrect.contains(p)))
             {
                 close = true;
@@ -749,30 +789,29 @@ pub fn render_shortcuts_modal(
 
     Area::new(Id::new("motly_shortcuts_modal"))
         .order(Order::Foreground)
+        .interactable(t > 0.5)
         .fixed_pos(mrect.min + vec2(20.0, 18.0))
         .show(ctx, |ui| {
+            if t < 0.995 {
+                ui.multiply_opacity(t);
+            }
             ui.set_width(mw - 40.0);
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(s.shortcuts_title)
                         .font(bold(17.0))
-                        .color(TEXT_PRIMARY),
+                        .color(ui_text_primary()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                    let xresp = xresp.on_hover_cursor(CursorIcon::PointingHand);
-                    if xresp.hovered() {
-                        ui.painter().circle_filled(xr.center(), 12.0, glass(0.14));
-                    }
-                    paint_lucide(
-                        ui.ctx(),
-                        ui.painter(),
+                    if popover_circle_icon_btn(
+                        ui,
+                        28.0,
                         LUCIDE_X,
-                        xr.center(),
                         14.0,
-                        TEXT_SECONDARY,
-                    );
-                    if xresp.clicked() {
+                        ui_text_secondary(),
+                        0.14,
+                        None,
+                    ) {
                         close = true;
                     }
                 });
@@ -872,7 +911,7 @@ pub fn render_shortcuts_modal(
                     ui.label(
                         egui::RichText::new(*desc)
                             .font(regular(12.5))
-                            .color(TEXT_PRIMARY),
+                            .color(ui_text_primary()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let key_box = ui.painter().layout_no_wrap(
@@ -916,6 +955,7 @@ pub struct CastPopoverProps<'a> {
     pub dominant_tint: Color32,
     pub time: f64,
     pub lang: Language,
+    pub open_t: f32,
 }
 
 pub fn render_cast_popover(
@@ -923,17 +963,32 @@ pub fn render_cast_popover(
     props: CastPopoverProps<'_>,
 ) -> CastPopoverAction {
     let mut act = CastPopoverAction::default();
+    let t = props.open_t.clamp(0.0, 1.0);
+    if t <= 0.01 {
+        return act;
+    }
     let s = tr(props.lang);
     let screen = ctx.content_rect();
     let pop_w = (screen.width() - 32.0).clamp(270.0, 360.0);
     let max_h = (screen.height() - PLAYER_BAR_HEIGHT - TITLEBAR_HEIGHT - 24.0).clamp(240.0, 440.0);
+    let rise_y = (1.0 - t) * 12.0;
 
     let mut panel_rect = Rect::NOTHING;
     Area::new(Id::new("motly_cast_popover"))
         .order(Order::Foreground)
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -(PLAYER_BAR_HEIGHT + 8.0)))
+        .interactable(t > 0.5)
+        .anchor(
+            Align2::RIGHT_BOTTOM,
+            vec2(-16.0, -(PLAYER_BAR_HEIGHT + 8.0) + rise_y),
+        )
         .constrain_to(screen)
         .show(ctx, |ui| {
+            let unclipped = ui.painter().with_clip_rect(screen);
+            let shadow_slot = unclipped.add(egui::Shape::Noop);
+            let glass_slot = unclipped.add(egui::Shape::Noop);
+            if t < 0.995 {
+                ui.multiply_opacity(t);
+            }
             ui.set_max_width(pop_w);
             ui.set_max_height(max_h);
             let frame = egui::Frame::NONE
@@ -955,23 +1010,18 @@ pub fn render_cast_popover(
                     ui.label(
                         egui::RichText::new(s.cast_popover_title)
                             .font(bold(15.0))
-                            .color(TEXT_PRIMARY),
+                            .color(ui_text_primary()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                        let xresp = xresp.on_hover_cursor(CursorIcon::PointingHand);
-                        if xresp.hovered() {
-                            ui.painter().circle_filled(xr.center(), 12.0, glass(0.14));
-                        }
-                        paint_lucide(
-                            ui.ctx(),
-                            ui.painter(),
+                        if popover_circle_icon_btn(
+                            ui,
+                            28.0,
                             LUCIDE_X,
-                            xr.center(),
                             14.0,
-                            TEXT_SECONDARY,
-                        );
-                        if xresp.clicked() {
+                            ui_text_secondary(),
+                            0.14,
+                            None,
+                        ) {
                             act.close = true;
                         }
 
@@ -991,7 +1041,7 @@ pub fn render_cast_popover(
                                 LUCIDE_REFRESH,
                                 rr.center(),
                                 13.5,
-                                TEXT_SECONDARY,
+                                ui_text_secondary(),
                             );
                         }
                         if rresp.clicked() && !props.scanning {
@@ -1023,7 +1073,7 @@ pub fn render_cast_popover(
                         StrokeKind::Inside,
                     );
                 }
-                let icon_col = if local_active { GREEN_GO } else { TEXT_PRIMARY };
+                let icon_col = if local_active { GREEN_GO } else { ui_text_primary() };
                 paint_lucide(
                     ui.ctx(),
                     ui.painter(),
@@ -1035,22 +1085,22 @@ pub fn render_cast_popover(
                 let title_g = ui.painter().layout_no_wrap(
                     s.cast_this_computer.to_string(),
                     semibold(13.0),
-                    if local_active { GREEN_GO } else { TEXT_PRIMARY },
+                    if local_active { GREEN_GO } else { ui_text_primary() },
                 );
                 ui.painter().galley(
                     pos2(local_rect.left() + 38.0, local_rect.top() + 8.0),
                     title_g,
-                    if local_active { GREEN_GO } else { TEXT_PRIMARY },
+                    if local_active { GREEN_GO } else { ui_text_primary() },
                 );
                 let sub_g = ui.painter().layout_no_wrap(
                     s.cast_this_computer_sub.to_string(),
                     regular(11.0),
-                    TEXT_MUTED,
+                    ui_text_muted(),
                 );
                 ui.painter().galley(
                     pos2(local_rect.left() + 38.0, local_rect.top() + 25.0),
                     sub_g,
-                    TEXT_MUTED,
+                    ui_text_muted(),
                 );
                 if local_active {
                     paint_lucide(
@@ -1071,7 +1121,7 @@ pub fn render_cast_popover(
                     ui.label(
                         egui::RichText::new(s.cast_speakers_heading)
                             .font(semibold(12.0))
-                            .color(TEXT_SECONDARY),
+                            .color(ui_text_secondary()),
                     );
                     if props.scanning {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1099,7 +1149,7 @@ pub fn render_cast_popover(
                                         s.cast_empty_label
                                     })
                                     .font(regular(12.0))
-                                    .color(TEXT_MUTED),
+                                    .color(ui_text_muted()),
                                 )
                                 .wrap(),
                             );
@@ -1143,7 +1193,7 @@ pub fn render_cast_popover(
                                 }
 
                                 let badge_w = 42.0;
-                                let name_col = if is_conn { GREEN_GO } else { TEXT_PRIMARY };
+                                let name_col = if is_conn { GREEN_GO } else { ui_text_primary() };
                                 let max_name_w = (dr.width() - badge_w - 48.0).max(80.0);
                                 text_elided(
                                     ui,
@@ -1168,7 +1218,7 @@ pub fn render_cast_popover(
                                     pos2(dr.left() + 12.0, dr.top() + 27.0),
                                     &sub_str,
                                     regular(11.0),
-                                    TEXT_MUTED,
+                                    ui_text_muted(),
                                     max_name_w,
                                 );
 
@@ -1210,7 +1260,7 @@ pub fn render_cast_popover(
                                 egui::Label::new(
                                     egui::RichText::new(s.cast_local_suspended_note)
                                         .font(regular(11.0))
-                                        .color(TEXT_MUTED),
+                                        .color(ui_text_muted()),
                                 )
                                 .wrap(),
                             );
@@ -1218,14 +1268,22 @@ pub fn render_cast_popover(
                     });
             });
             panel_rect = resp.response.rect;
+            if panel_rect.width() > 10.0 {
+                fill_foreground_glass_slots(
+                    &unclipped,
+                    shadow_slot,
+                    glass_slot,
+                    panel_rect,
+                    20,
+                    224,
+                    props.dominant_tint,
+                    t,
+                );
+            }
         });
 
-    if panel_rect.width() > 10.0 {
-        let bg_layer = egui::LayerId::new(Order::Middle, Id::new("motly_cast_glass_bg"));
-        let p = ctx.layer_painter(bg_layer);
-        paint_liquid_glass_panel(&p, panel_rect, 18, 224, props.dominant_tint, true);
-    }
-    if !act.close && panel_rect.width() > 10.0 && clicked_outside_panel(ctx, panel_rect) {
+    if t > 0.5 && !act.close && panel_rect.width() > 10.0 && clicked_outside_panel(ctx, panel_rect)
+    {
         act.close = true;
     }
 
@@ -1295,6 +1353,7 @@ pub struct BookmarksPopoverProps<'a> {
     pub accent: Color32,
     pub dominant_tint: Color32,
     pub lang: Language,
+    pub open_t: f32,
 }
 
 #[derive(Default)]
@@ -1311,7 +1370,7 @@ pub struct BookmarksPopoverAction {
 }
 
 /// Compact circular Lucide icon button used inside floating popovers.
-fn popover_circle_icon_btn(
+pub(crate) fn popover_circle_icon_btn(
     ui: &mut Ui,
     size: f32,
     icon: &'static str,
@@ -1348,7 +1407,7 @@ fn paint_row_circle_icon(
     } else if hovered {
         ui.painter().circle_filled(center, 10.0, glass(0.14));
     }
-    let fg = active_accent.unwrap_or(if hovered { hover_color } else { TEXT_MUTED });
+    let fg = active_accent.unwrap_or(if hovered { hover_color } else { ui_text_muted() });
     paint_lucide(ui.ctx(), ui.painter(), icon, center, 12.5, fg);
 }
 
@@ -1357,23 +1416,41 @@ pub fn render_bookmarks_popover(
     props: BookmarksPopoverProps<'_>,
 ) -> BookmarksPopoverAction {
     let mut act = BookmarksPopoverAction::default();
+    let t = props.open_t.clamp(0.0, 1.0);
+    if t <= 0.01 {
+        return act;
+    }
     let s = tr(props.lang);
     let screen = ctx.content_rect();
     let pop_w = (screen.width() - 32.0).clamp(312.0, 424.0);
     let max_h = (screen.height() - PLAYER_BAR_HEIGHT - TITLEBAR_HEIGHT - 24.0).clamp(250.0, 480.0);
+    let rise_y = (1.0 - t) * 12.0;
 
     let area = Area::new(Id::new("motly_bookmarks_popover"))
         .order(Order::Foreground)
+        .interactable(t > 0.5)
         .constrain_to(screen);
     let area = if let Some(ax) = props.state.anchor_x {
         let left_x = (ax - pop_w * 0.5).clamp(16.0, (screen.width() - pop_w - 16.0).max(16.0));
-        area.anchor(Align2::LEFT_BOTTOM, vec2(left_x, -(PLAYER_BAR_HEIGHT + 8.0)))
+        area.anchor(
+            Align2::LEFT_BOTTOM,
+            vec2(left_x, -(PLAYER_BAR_HEIGHT + 8.0) + rise_y),
+        )
     } else {
-        area.anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -(PLAYER_BAR_HEIGHT + 8.0)))
+        area.anchor(
+            Align2::RIGHT_BOTTOM,
+            vec2(-16.0, -(PLAYER_BAR_HEIGHT + 8.0) + rise_y),
+        )
     };
 
     let mut panel_rect = Rect::NOTHING;
     area.show(ctx, |ui| {
+        let unclipped = ui.painter().with_clip_rect(screen);
+        let shadow_slot = unclipped.add(egui::Shape::Noop);
+        let glass_slot = unclipped.add(egui::Shape::Noop);
+        if t < 0.995 {
+            ui.multiply_opacity(t);
+        }
         ui.set_max_width(pop_w);
         ui.set_max_height(max_h);
         let frame = egui::Frame::NONE
@@ -1397,7 +1474,7 @@ pub fn render_bookmarks_popover(
                 ui.label(
                     egui::RichText::new(s.bookmarks_title)
                         .font(bold(15.0))
-                        .color(TEXT_PRIMARY),
+                        .color(ui_text_primary()),
                 );
                 if !props.bookmarks.is_empty() {
                     ui.label(
@@ -1409,10 +1486,10 @@ pub fn render_bookmarks_popover(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if popover_circle_icon_btn(
                         ui,
-                        26.0,
+                        28.0,
                         LUCIDE_X,
                         14.0,
-                        TEXT_SECONDARY,
+                        ui_text_secondary(),
                         0.14,
                         None,
                     ) {
@@ -1428,7 +1505,7 @@ pub fn render_bookmarks_popover(
                 title_r.min,
                 props.track_title,
                 regular(11.5),
-                TEXT_MUTED,
+                ui_text_muted(),
                 inner_w,
             );
             ui.add_space(6.0);
@@ -1512,7 +1589,7 @@ pub fn render_bookmarks_popover(
                             24.0,
                             LUCIDE_TRASH,
                             13.0,
-                            TEXT_SECONDARY,
+                            ui_text_secondary(),
                             0.12,
                             Some(s.bookmarks_clear_btn),
                         ) {
@@ -1555,7 +1632,7 @@ pub fn render_bookmarks_popover(
                                 24.0,
                                 LUCIDE_COPY,
                                 13.0,
-                                TEXT_SECONDARY,
+                                ui_text_secondary(),
                                 0.12,
                                 Some(s.bookmarks_copy_btn),
                             ) {
@@ -1585,7 +1662,7 @@ pub fn render_bookmarks_popover(
                             egui::Label::new(
                                 egui::RichText::new(s.bookmarks_empty)
                                     .font(regular(12.0))
-                                    .color(TEXT_MUTED),
+                                    .color(ui_text_muted()),
                             )
                             .wrap(),
                         );
@@ -1637,7 +1714,7 @@ pub fn render_bookmarks_popover(
                                     24.0,
                                     LUCIDE_X,
                                     12.5,
-                                    TEXT_SECONDARY,
+                                    ui_text_secondary(),
                                     0.14,
                                     None,
                                 );
@@ -1747,9 +1824,9 @@ pub fn render_bookmarks_popover(
                                 regular(12.5)
                             },
                             if is_active || seek_resp.hovered() {
-                                TEXT_PRIMARY
+                                ui_text_primary()
                             } else {
-                                TEXT_SECONDARY
+                                ui_text_secondary()
                             },
                             lbl_w,
                         );
@@ -1779,7 +1856,7 @@ pub fn render_bookmarks_popover(
                                 LUCIDE_REPEAT,
                                 loop_resp.hovered(),
                                 is_looping.then_some(props.accent),
-                                TEXT_PRIMARY,
+                                ui_text_primary(),
                             );
                             if loop_resp.clicked() {
                                 act.toggle_loop_range = Some((start_s, end_s));
@@ -1793,7 +1870,7 @@ pub fn render_bookmarks_popover(
                             LUCIDE_EDIT,
                             edit_resp.hovered(),
                             None,
-                            TEXT_PRIMARY,
+                            ui_text_primary(),
                         );
                         paint_row_circle_icon(
                             ui,
@@ -1821,14 +1898,22 @@ pub fn render_bookmarks_popover(
                 });
         });
         panel_rect = resp.response.rect;
+        if panel_rect.width() > 10.0 {
+            fill_foreground_glass_slots(
+                &unclipped,
+                shadow_slot,
+                glass_slot,
+                panel_rect,
+                20,
+                224,
+                props.dominant_tint,
+                t,
+            );
+        }
     });
 
-    if panel_rect.width() > 10.0 {
-        let bg_layer = egui::LayerId::new(Order::Middle, Id::new("motly_bookmarks_glass_bg"));
-        let p = ctx.layer_painter(bg_layer);
-        paint_liquid_glass_panel(&p, panel_rect, 18, 224, props.dominant_tint, true);
-    }
-    if !act.close && panel_rect.width() > 10.0 && clicked_outside_panel(ctx, panel_rect) {
+    if t > 0.5 && !act.close && panel_rect.width() > 10.0 && clicked_outside_panel(ctx, panel_rect)
+    {
         act.close = true;
     }
 

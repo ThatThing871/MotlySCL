@@ -63,11 +63,13 @@ struct LoadedArtwork {
     image: Option<ColorImage>,
     accent: Option<Color32>,
     palette: Option<ArtworkPalette>,
+    ambient_32: Option<Arc<[u8; crate::ui::ambient_gl::AMBIENT_RGBA_LEN]>>,
 }
 
 struct CachedThumb {
     handle: TextureHandle,
     last_seen_frame: u64,
+    loaded_at: Instant,
 }
 
 /// Asynchronous cover-art loader backed by a strict 48-entry LRU texture cache
@@ -83,6 +85,9 @@ pub struct ArtworkCache {
     accents: lru::LruCache<String, Color32>,
     palettes: lru::LruCache<String, ArtworkPalette>,
     hero: Option<(String, TextureHandle)>,
+    /// Single-slot `32×32` pre-blurred cover (`4 KB`) strictly for the active track's
+    /// Apple Music Living Light GLSL backdrop in Now Playing (zero per-row LRU growth).
+    active_ambient: Option<(String, Arc<[u8; crate::ui::ambient_gl::AMBIENT_RGBA_LEN]>)>,
     hero_inflight: Option<String>,
     inflight: HashSet<String>,
     failed: HashMap<String, Instant>,
@@ -115,6 +120,7 @@ impl ArtworkCache {
             accents: lru::LruCache::new(NonZeroUsize::new(MAX_PALETTE_CACHE).unwrap()),
             palettes: lru::LruCache::new(NonZeroUsize::new(MAX_PALETTE_CACHE).unwrap()),
             hero: None,
+            active_ambient: None,
             hero_inflight: None,
             inflight: HashSet::new(),
             failed: HashMap::new(),
@@ -151,6 +157,50 @@ impl ArtworkCache {
     /// Advances the visible frame counter used by buffered viewport eviction.
     pub fn begin_frame(&mut self) {
         self.frame_seq = self.frame_seq.wrapping_add(1);
+    }
+
+    /// Returns `true` if any thumbnail texture other than the active track's Player Bar
+    /// cover is currently resident in GPU memory.
+    pub fn has_non_active_thumbs(&self, active_raw_url: Option<&str>) -> bool {
+        if self.textures.is_empty() {
+            return false;
+        }
+        let active_compact = compact_artwork_url(active_raw_url);
+        self.textures
+            .iter()
+            .any(|(k, _)| active_compact.as_deref() != Some(k.as_str()))
+    }
+
+    /// Evicts every cached list/grid thumbnail except the active track's Player Bar cover
+    /// immediately (regardless of `frame_seq` advances) and cancels pending background
+    /// thumbnail fetches. Used after the 28-second debounce in Now Playing / Settings /
+    /// Miniplayer so paused/idle views reclaim hidden GPU textures cleanly.
+    pub fn evict_all_except_active(&mut self, active_raw_url: Option<&str>) -> usize {
+        if self.textures.is_empty() && self.inflight.is_empty() {
+            return 0;
+        }
+        let active_compact = compact_artwork_url(active_raw_url);
+        let stale_keys: Vec<String> = self
+            .textures
+            .iter()
+            .filter_map(|(k, _)| {
+                if active_compact.as_deref() == Some(k.as_str()) {
+                    None
+                } else {
+                    Some(k.clone())
+                }
+            })
+            .collect();
+        let evicted = stale_keys.len();
+        for key in stale_keys {
+            self.textures.pop(&key);
+        }
+        if evicted > 0 || !self.inflight.is_empty() {
+            self.fetch_gen.fetch_add(1, Ordering::AcqRel);
+            self.inflight.clear();
+            self.inflight.shrink_to_fit();
+        }
+        evicted
     }
 
     /// Evicts thumbnail GPU textures that have left both the viewport and its 1-row buffer
@@ -210,10 +260,14 @@ impl ArtworkCache {
     }
 
     /// Drops only the `320×320` Now Playing hero texture when the Now Playing sheet closes.
-    pub fn release_hero(&mut self) {
-        self.hero_gen.fetch_add(1, Ordering::AcqRel);
-        self.hero = None;
-        self.hero_inflight = None;
+    /// Returns `true` if a resident GPU hero texture was actually freed.
+    pub fn release_hero(&mut self) -> bool {
+        let had_hero = self.hero.take().is_some();
+        if had_hero || self.hero_inflight.is_some() {
+            self.hero_gen.fetch_add(1, Ordering::AcqRel);
+            self.hero_inflight = None;
+        }
+        had_hero
     }
 
     /// Drops all decoded thumbnail & hero GPU textures (plus any unread decoded images in the
@@ -224,6 +278,7 @@ impl ArtworkCache {
         self.hero_gen.fetch_add(1, Ordering::AcqRel);
         self.textures.clear();
         self.release_hero();
+        self.active_ambient = None;
         self.inflight.clear();
         self.inflight.shrink_to_fit();
         self.failed.clear();
@@ -253,6 +308,9 @@ impl ArtworkCache {
                         TextureOptions::LINEAR,
                     );
                     self.hero = Some((item.url.clone(), handle));
+                    if let Some(amb) = item.ambient_32 {
+                        self.active_ambient = Some((item.url.clone(), amb));
+                    }
                 } else {
                     // Cooldown failed hero fetches so we do not spam every frame,
                     // while allowing automatic recovery after transient network errors.
@@ -272,11 +330,15 @@ impl ArtworkCache {
                 let entry = CachedThumb {
                     handle,
                     last_seen_frame: self.frame_seq,
+                    loaded_at: Instant::now(),
                 };
                 if let Some((evicted_url, _)) = self.textures.push(item.url.clone(), entry) {
                     if evicted_url != item.url {
                         self.accents.pop(&evicted_url);
                     }
+                }
+                if let Some(amb) = item.ambient_32 {
+                    self.active_ambient = Some((item.url.clone(), amb));
                 }
                 self.record_color_meta(&item.url, item.accent, item.palette);
             } else {
@@ -322,8 +384,46 @@ impl ArtworkCache {
     }
 
     /// Returns a cached `96×96` texture handle (promoting it in the LRU) or schedules async download.
+    #[cfg(test)]
     pub fn get_or_request(&mut self, ctx: &Context, raw_url: &str) -> Option<&TextureHandle> {
         self.get_or_request_thumb(ctx, raw_url, false)
+    }
+
+    /// Returns a cached thumbnail texture along with its smooth arrival fade (`0.0..=1.0`)
+    /// computed directly from `loaded_at` on the bounded 48-entry LRU — zero unbounded keys
+    /// in `egui::AnimationManager`.
+    pub fn get_or_request_with_fade(
+        &mut self,
+        ctx: &Context,
+        raw_url: &str,
+        fade_secs: f32,
+    ) -> Option<(&TextureHandle, f32)> {
+        if self.mode != ArtworkMode::Full {
+            return None;
+        }
+        let url = compact_artwork_url(Some(raw_url))?;
+        if self.textures.contains(&url) {
+            let frame_seq = self.frame_seq;
+            return self.textures.get_mut(&url).map(|entry| {
+                entry.last_seen_frame = frame_seq;
+                let fade = if fade_secs > 1e-4 {
+                    (entry.loaded_at.elapsed().as_secs_f32() / fade_secs).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                (&entry.handle, fade)
+            });
+        }
+        if self.is_in_failed_cooldown(&url)
+            || self.inflight.contains(&url)
+            || self.inflight.len() >= MAX_INFLIGHT_DOWNLOADS
+        {
+            return None;
+        }
+
+        self.inflight.insert(url.clone());
+        self.spawn_fetch(ctx.clone(), url, self.thumb_size_px, false, false);
+        None
     }
 
     fn get_or_request_thumb(
@@ -436,6 +536,26 @@ impl ArtworkCache {
         self.palettes.get(&hero).copied()
     }
 
+    /// Returns the single-slot `32×32` pre-blurred cover buffer (`4 KB`) for the currently
+    /// playing track if decoded, matching either its hero URL or priority thumbnail URL.
+    pub fn ambient_cover_for(
+        &self,
+        raw_url: Option<&str>,
+    ) -> Option<(&str, Arc<[u8; crate::ui::ambient_gl::AMBIENT_RGBA_LEN]>)> {
+        let raw = raw_url?;
+        let (stored_url, buf) = self.active_ambient.as_ref()?;
+        let hero = hero_artwork_url(raw);
+        if stored_url == &hero {
+            return Some((stored_url.as_str(), buf.clone()));
+        }
+        if let Some(compact) = compact_artwork_url(Some(raw)) {
+            if stored_url == &compact {
+                return Some((stored_url.as_str(), buf.clone()));
+            }
+        }
+        None
+    }
+
     fn spawn_fetch(&self, ctx: Context, url: String, size_px: u32, is_hero: bool, priority: bool) {
         let tx = self.tx.clone();
         let http = self.http.clone();
@@ -467,6 +587,7 @@ impl ArtworkCache {
                     image: None,
                     accent: None,
                     palette: None,
+                    ambient_32: None,
                 });
             };
             if is_stale() {
@@ -482,6 +603,7 @@ impl ArtworkCache {
                     image: None,
                     accent: None,
                     palette: None,
+                    ambient_32: None,
                 });
                 return;
             };
@@ -569,7 +691,12 @@ impl ArtworkCache {
                     drop(resized);
                     let accent = extract_accent_color(&color);
                     let palette = extract_artwork_palette(&color);
-                    Some((color, accent, palette))
+                    let ambient_32 = if is_hero || priority {
+                        Some(crate::ui::ambient_gl::build_ambient_cover_32(&color))
+                    } else {
+                        None
+                    };
+                    Some((color, accent, palette, ambient_32))
                 })
                 .await
                 .ok()
@@ -583,9 +710,9 @@ impl ArtworkCache {
                 send_cancelled(url);
                 return;
             }
-            let (image, accent, palette) = match decoded {
-                Some((img, acc, pal)) => (Some(img), acc, Some(pal)),
-                None => (None, None, None),
+            let (image, accent, palette, ambient_32) = match decoded {
+                Some((img, acc, pal, amb)) => (Some(img), acc, Some(pal), amb),
+                None => (None, None, None, None),
             };
             let _ = tx.send(LoadedArtwork {
                 url,
@@ -595,16 +722,12 @@ impl ArtworkCache {
                 image,
                 accent,
                 palette,
+                ambient_32,
             });
             if !hidden.load(Ordering::Acquire) {
                 ctx.request_repaint();
             }
         });
-    }
-
-    #[allow(dead_code)]
-    pub fn len(&self) -> usize {
-        self.textures.len()
     }
 
     /// Injects a synthetic high-resolution demo cover directly into the GPU cache for
@@ -626,6 +749,7 @@ impl ArtworkCache {
                 CachedThumb {
                     handle,
                     last_seen_frame: self.frame_seq,
+                    loaded_at: Instant::now() - Duration::from_secs(1),
                 },
             );
             self.accents.put(compact.clone(), accent);
@@ -633,8 +757,10 @@ impl ArtworkCache {
         }
         if let Some(hero) = hero_img {
             let hero_url = hero_artwork_url(raw_url);
+            let amb = crate::ui::ambient_gl::build_ambient_cover_32(&hero);
             let handle = ctx.load_texture(format!("hero:{hero_url}"), hero, TextureOptions::LINEAR);
             self.hero = Some((hero_url.clone(), handle));
+            self.active_ambient = Some((hero_url.clone(), amb));
             self.accents.put(hero_url.clone(), accent);
             self.palettes.put(hero_url, palette);
         }
@@ -1012,6 +1138,7 @@ mod tests {
             image: Some(ColorImage::new([4, 4], vec![Color32::RED; 16])),
             accent: Some(Color32::RED),
             palette: None,
+            ambient_32: None,
         });
 
         let gen_before = cache.fetch_gen.load(Ordering::Acquire);
@@ -1019,6 +1146,7 @@ mod tests {
         assert!(cache.fetch_gen.load(Ordering::Acquire) > gen_before);
         assert!(cache.inflight.is_empty());
         assert!(cache.hero_inflight.is_none());
+        assert!(cache.active_ambient.is_none());
         assert!(cache.failed.is_empty());
         assert!(cache.rx.is_empty());
 
@@ -1030,6 +1158,7 @@ mod tests {
             image: Some(ColorImage::new([4, 4], vec![Color32::BLUE; 16])),
             accent: None,
             palette: None,
+            ambient_32: None,
         });
         cache.set_mode(ArtworkMode::Off);
         assert!(cache.rx.is_empty());
@@ -1108,6 +1237,7 @@ mod tests {
             CachedThumb {
                 handle: mk("active"),
                 last_seen_frame: 1,
+                loaded_at: Instant::now(),
             },
         );
         cache.textures.put(
@@ -1115,6 +1245,7 @@ mod tests {
             CachedThumb {
                 handle: mk("old"),
                 last_seen_frame: 1,
+                loaded_at: Instant::now(),
             },
         );
 
@@ -1126,6 +1257,7 @@ mod tests {
             CachedThumb {
                 handle: mk("vis"),
                 last_seen_frame: cache.frame_seq,
+                loaded_at: Instant::now(),
             },
         );
 
@@ -1149,5 +1281,63 @@ mod tests {
             cache.textures.is_empty(),
             "switching 96->128 clears old sized thumbs"
         );
+    }
+
+    #[test]
+    fn evict_all_except_active_drops_all_hidden_thumbs_even_without_frame_advances() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut cache = ArtworkCache::new(
+            rt.handle().clone(),
+            reqwest::Client::new(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let ctx = egui::Context::default();
+        let mk = |name: &str| {
+            ctx.load_texture(
+                name,
+                ColorImage::filled([2, 2], Color32::WHITE),
+                TextureOptions::LINEAR,
+            )
+        };
+
+        let active_raw = "https://i1.sndcdn.com/artworks-active-large.jpg";
+        let active_key = compact_artwork_url(Some(active_raw)).unwrap();
+        let hidden_a = "https://i1.sndcdn.com/artworks-a-t200x200.jpg".to_string();
+        let hidden_b = "https://i1.sndcdn.com/artworks-b-t200x200.jpg".to_string();
+
+        cache.begin_frame();
+        for (key, name) in [
+            (active_key.clone(), "active"),
+            (hidden_a.clone(), "a"),
+            (hidden_b.clone(), "b"),
+        ] {
+            cache.textures.put(
+                key,
+                CachedThumb {
+                    handle: mk(name),
+                    last_seen_frame: cache.frame_seq,
+                    loaded_at: Instant::now(),
+                },
+            );
+        }
+        cache.hero = Some((active_key.clone(), mk("hero")));
+
+        // Without advancing frame_seq (paused/idle), evict_offscreen keeps all thumbs.
+        cache.evict_offscreen(Some(active_raw));
+        assert_eq!(cache.textures.len(), 3);
+        assert!(cache.has_non_active_thumbs(Some(active_raw)));
+
+        // After the 28s hidden-list debounce, evict_all_except_active drops all non-active
+        // thumbs immediately while preserving the active thumb & hero cover.
+        let evicted = cache.evict_all_except_active(Some(active_raw));
+        assert_eq!(evicted, 2);
+        assert!(!cache.has_non_active_thumbs(Some(active_raw)));
+        assert!(cache.textures.contains(&active_key));
+        assert!(!cache.textures.contains(&hidden_a));
+        assert!(!cache.textures.contains(&hidden_b));
+        assert!(cache.hero.is_some());
     }
 }

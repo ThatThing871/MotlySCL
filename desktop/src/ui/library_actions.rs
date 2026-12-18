@@ -19,9 +19,18 @@ impl MotlyApp {
             self.resolve_and_open_url(&ctx, trimmed);
             return;
         }
+        let prev_tab = self.active_tab;
+        let was_profile = self.profile_view_open;
         self.active_tab = NavTab::Search;
         self.profile_view_open = false;
         self.now_playing_open = false;
+        self.return_page = None;
+        if was_profile {
+            self.clear_profile_state();
+        }
+        if self.cleanup_on_tab_leave(prev_tab, NavTab::Search) || was_profile {
+            self.post_paint_trim_requested = true;
+        }
 
         let mode = self.search_mode;
         let active_query = if append {
@@ -316,10 +325,19 @@ impl MotlyApp {
                 profile_view_open: self.profile_view_open,
             });
         }
+        if self.active_tab == NavTab::Likes {
+            self.likes_filtered_cache = None;
+        }
         self.now_playing_open = false;
         self.profile_view_open = false;
         self.active_tab = NavTab::Settings;
         self.settings_tab = tab;
+        if self.output_devices.is_empty() {
+            self.trigger_output_devices_refresh();
+        }
+        if tab == SettingsTab::Storage {
+            self.trigger_cache_stats_refresh();
+        }
     }
 
     pub(super) fn toggle_settings(&mut self, tab: SettingsTab) {
@@ -333,6 +351,10 @@ impl MotlyApp {
                 self.active_tab = page.tab;
                 self.now_playing_open = page.now_playing_open;
                 self.profile_view_open = page.profile_view_open;
+                if page.tab != NavTab::Settings {
+                    self.output_devices.clear();
+                    self.output_devices.shrink_to_fit();
+                }
                 return;
             }
         }
@@ -489,11 +511,27 @@ impl MotlyApp {
 
     pub(super) fn trigger_playlist_tracks(&mut self, playlist_id: u64, open_view: bool) {
         if open_view {
+            let prev_tab = self.active_tab;
             self.active_tab = NavTab::Playlists;
             self.now_playing_open = false;
+            self.return_page = None;
             self.selected_playlist_id = Some(playlist_id);
+            if self.cleanup_on_tab_leave(prev_tab, NavTab::Playlists) {
+                self.post_paint_trim_requested = true;
+            }
         }
+        self.retain_single_cached_playlist(playlist_id);
         if self.imported_playlists.iter().any(|p| p.id == playlist_id) {
+            self.playlists_busy = false;
+            return;
+        }
+        if open_view
+            && self
+                .playlists
+                .iter()
+                .find(|p| p.id == playlist_id)
+                .is_some_and(|p| !playlist_needs_full_fetch(p))
+        {
             self.playlists_busy = false;
             return;
         }

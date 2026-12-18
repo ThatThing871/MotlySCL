@@ -12,12 +12,12 @@ use crate::config::AppConfig;
 use crate::i18n::{tr, Language};
 use crate::models::{LoginBrowserTab, User};
 use crate::ui::display_text::display_text;
-use crate::ui::settings_view::SettingsAction;
+use crate::ui::settings_view::{section_card, SettingsAction};
 use crate::ui::theme::{
-    bold, glass, lerp_color, regular, semibold, with_alpha, ERROR_RED, GREEN_GO, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    bold, glass, lerp_color, regular, semibold, with_alpha, ERROR_RED, GREEN_GO, ui_text_muted,
+    ui_text_primary, ui_text_secondary,
 };
-use crate::ui::widgets::{chip_toggle, liquid_glass_card_frame, paint_spinner, pill_button};
+use crate::ui::widgets::{chip_toggle, paint_spinner, pill_button};
 
 pub struct LoginViewProps<'a> {
     pub config: &'a AppConfig,
@@ -38,6 +38,18 @@ pub struct LoginViewProps<'a> {
     pub time: f64,
 }
 
+fn inset_sub_frame(ui: &mut Ui, margin: i8, add_contents: impl FnOnce(&mut Ui)) {
+    egui::Frame::NONE
+        .fill(glass(0.045))
+        .stroke(Stroke::new(1.0_f32, glass(0.09)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(margin))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
 pub fn render_account_login_card(
     ui: &mut Ui,
     action: &mut SettingsAction,
@@ -45,27 +57,13 @@ pub fn render_account_login_card(
 ) {
     let s = tr(props.lang);
 
-    liquid_glass_card_frame(ui, 16, 0.14, None, 18, |ui| {
-        ui.label(
-            egui::RichText::new(s.account_card_title)
-                .font(semibold(15.0))
-                .color(TEXT_PRIMARY),
-        );
-        ui.add_space(2.0);
-        ui.label(
-            egui::RichText::new(s.account_card_sub)
-                .font(regular(12.5))
-                .color(TEXT_SECONDARY),
-        );
-        ui.add_space(12.0);
-
+    section_card(ui, s.account_card_title, s.account_card_sub, |ui| {
         if let Some(u) = props.user {
             render_signed_in_profile(ui, action, &mut props, u);
         } else {
             render_signed_out_browser_tabs(ui, action, props);
         }
     });
-    ui.add_space(14.0);
 }
 
 fn render_signed_in_profile(
@@ -102,7 +100,7 @@ fn render_signed_in_profile(
             ui.label(
                 egui::RichText::new(display_text(&u.username))
                     .font(semibold(15.5))
-                    .color(TEXT_PRIMARY),
+                    .color(ui_text_primary()),
             );
             let plan = u.subscription_plan.as_deref().unwrap_or(if u.is_go_plus {
                 "SoundCloud Go+"
@@ -134,7 +132,7 @@ fn render_signed_in_profile(
                     .color(if u.is_go_plus || has_web_boost {
                         GREEN_GO
                     } else {
-                        TEXT_SECONDARY
+                        ui_text_secondary()
                     }),
             );
         });
@@ -166,13 +164,13 @@ fn render_web_discover_boost_section(
 ) {
     let s = tr(props.lang);
     let connected = props.config.web_discover_token.is_some();
-    liquid_glass_card_frame(ui, 12, 0.08, None, 12, |ui| {
+    inset_sub_frame(ui, 12, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
             ui.label(
                 egui::RichText::new(s.web_boost_title)
                     .font(semibold(13.5))
-                    .color(TEXT_PRIMARY),
+                    .color(ui_text_primary()),
             );
             if connected {
                 ui.label(
@@ -187,7 +185,7 @@ fn render_web_discover_boost_section(
             egui::Label::new(
                 egui::RichText::new(s.web_boost_sub)
                     .font(regular(12.0))
-                    .color(TEXT_SECONDARY),
+                    .color(ui_text_secondary()),
             )
             .wrap(),
         );
@@ -222,7 +220,7 @@ fn render_web_discover_boost_section(
                     ui.label(
                         egui::RichText::new(s.verifying_btn)
                             .font(regular(12.0))
-                            .color(TEXT_SECONDARY),
+                            .color(ui_text_secondary()),
                     );
                 });
             } else if let Some(err) = props.web_boost_error {
@@ -263,8 +261,8 @@ fn render_signed_out_browser_tabs(
 
     ui.add_space(12.0);
 
-    // ── Focused Frosted Guidance Card for Selected Sign-In Method ─────────────
-    liquid_glass_card_frame(ui, 12, 0.08, None, 14, |ui| match *props.browser_tab {
+    // ── Focused Guidance Panel for Selected Sign-In Method ───────────────────
+    inset_sub_frame(ui, 14, |ui| match *props.browser_tab {
         LoginBrowserTab::ChromiumAndAll => {
             render_chromium_tab(ui, action, &props);
         }
@@ -291,7 +289,7 @@ fn render_chromium_tab(ui: &mut Ui, action: &mut SettingsAction, props: &LoginVi
         ui.label(
             egui::RichText::new(s.chromium_heading)
                 .font(semibold(13.5))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         let badge_galley =
             ui.painter()
@@ -318,7 +316,7 @@ fn render_chromium_tab(ui: &mut Ui, action: &mut SettingsAction, props: &LoginVi
         egui::Label::new(
             egui::RichText::new(s.chromium_desc)
                 .font(regular(12.5))
-                .color(TEXT_SECONDARY),
+                .color(ui_text_secondary()),
         )
         .wrap(),
     );
@@ -339,7 +337,7 @@ fn render_chromium_tab(ui: &mut Ui, action: &mut SettingsAction, props: &LoginVi
             ui.label(
                 egui::RichText::new(s.waiting_browser_allow)
                     .font(semibold(13.0))
-                    .color(TEXT_PRIMARY),
+                    .color(ui_text_primary()),
             );
             let sg = ui.painter().layout_no_wrap(
                 server_badge.to_string(),
@@ -347,7 +345,7 @@ fn render_chromium_tab(ui: &mut Ui, action: &mut SettingsAction, props: &LoginVi
                 if is_primary_host {
                     GREEN_GO
                 } else {
-                    TEXT_SECONDARY
+                    ui_text_secondary()
                 },
             );
             let ssz = sg.size() + vec2(12.0, 6.0);
@@ -367,7 +365,7 @@ fn render_chromium_tab(ui: &mut Ui, action: &mut SettingsAction, props: &LoginVi
                 if is_primary_host {
                     GREEN_GO
                 } else {
-                    TEXT_SECONDARY
+                    ui_text_secondary()
                 },
             );
         });
@@ -401,7 +399,7 @@ fn render_chromium_tab(ui: &mut Ui, action: &mut SettingsAction, props: &LoginVi
             egui::Label::new(
                 egui::RichText::new(s.gateway_hint)
                     .font(regular(11.5))
-                    .color(TEXT_MUTED),
+                    .color(ui_text_muted()),
             )
             .wrap(),
         );
@@ -414,7 +412,7 @@ fn render_manual_tab(ui: &mut Ui, action: &mut SettingsAction, props: &mut Login
     ui.label(
         egui::RichText::new(s.manual_heading)
             .font(semibold(13.5))
-            .color(TEXT_PRIMARY),
+            .color(ui_text_primary()),
     );
     ui.add_space(6.0);
     for step in [s.manual_step1, s.manual_step2, s.manual_step3] {
@@ -422,7 +420,7 @@ fn render_manual_tab(ui: &mut Ui, action: &mut SettingsAction, props: &mut Login
             egui::Label::new(
                 egui::RichText::new(step)
                     .font(regular(12.0))
-                    .color(TEXT_SECONDARY),
+                    .color(ui_text_secondary()),
             )
             .wrap(),
         );
@@ -495,11 +493,11 @@ fn render_token_input_row(
                 .frame(false)
                 .password(!*show_token)
                 .font(regular(13.0))
-                .text_color(TEXT_PRIMARY)
+                .text_color(ui_text_primary())
                 .hint_text(
                     egui::RichText::new("oauth_token=...")
                         .font(regular(13.0))
-                        .color(TEXT_SECONDARY),
+                        .color(ui_text_secondary()),
                 ),
         );
         if tclick.clicked() {

@@ -15,22 +15,23 @@ use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallWindowProcW, DefWindowProcW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, IsIconic, IsZoomed, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, GWLP_WNDPROC, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WM_ERASEBKGND, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_NCHITTEST, WNDPROC, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    BringWindowToTop, CallWindowProcW, DefWindowProcW, GetDesktopWindow, GetForegroundWindow,
+    GetShellWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
+    IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER,
+    SM_CXSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WM_ERASEBKGND,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WNDPROC, WS_CAPTION, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 #[derive(Clone, Copy)]
@@ -153,6 +154,104 @@ pub fn is_maximized(hwnd: *mut c_void) -> bool {
         return false;
     }
     unsafe { IsZoomed(hwnd as HWND) != 0 }
+}
+
+/// Authoritative Win32 foreground check (avoids `winit` `WM_NCACTIVATE` / `WM_SETFOCUS`
+/// focus-state desync after an elevated window such as Task Manager closes).
+pub fn is_foreground_window(hwnd: *mut c_void) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe { std::ptr::eq(GetForegroundWindow(), hwnd) }
+}
+
+unsafe fn visible_frame_rect(hw: HWND) -> Option<RECT> {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let hr = DwmGetWindowAttribute(
+        hw,
+        DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+        &mut rc as *mut RECT as *mut c_void,
+        std::mem::size_of::<RECT>() as u32,
+    );
+    if hr == 0 && rc.right > rc.left && rc.bottom > rc.top {
+        return Some(rc);
+    }
+    if GetWindowRect(hw, &mut rc) != 0 && rc.right > rc.left && rc.bottom > rc.top {
+        Some(rc)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` only when another opaque, visible, non-cloaked foreground window sits
+/// strictly above `hwnd` in Z-order and completely covers `hwnd`'s visible frame bounds
+/// (e.g. a maximized browser or fullscreen game). Side-by-side windows, overlays, Desktop,
+/// and Taskbar always return `false`.
+pub fn is_fully_covered_by_foreground(hwnd: *mut c_void) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let hw = hwnd as HWND;
+    unsafe {
+        if IsWindowVisible(hw) == 0 || IsIconic(hw) != 0 {
+            return true;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_null()
+            || std::ptr::eq(fg, hw)
+            || std::ptr::eq(fg, GetShellWindow())
+            || std::ptr::eq(fg, GetDesktopWindow())
+        {
+            return false;
+        }
+        if IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
+            return false;
+        }
+        let ex_style = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+        if (ex_style & ((WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize)) != 0 {
+            return false;
+        }
+        let mut cloaked: u32 = 0;
+        let hr_cloak = DwmGetWindowAttribute(
+            fg,
+            DWMWA_CLOAKED as u32,
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if hr_cloak == 0 && cloaked != 0 {
+            return false;
+        }
+
+        // Confirm `fg` is strictly above `hw` in Z-order (Desktop/WorkerW sit below `hw`).
+        let mut fg_above = false;
+        let mut cur = GetWindow(hw, GW_HWNDPREV);
+        for _ in 0..64 {
+            if cur.is_null() {
+                break;
+            }
+            if std::ptr::eq(cur, fg) {
+                fg_above = true;
+                break;
+            }
+            cur = GetWindow(cur, GW_HWNDPREV);
+        }
+        if !fg_above {
+            return false;
+        }
+
+        let (Some(our_rc), Some(fg_rc)) = (visible_frame_rect(hw), visible_frame_rect(fg)) else {
+            return false;
+        };
+        fg_rc.left <= our_rc.left + 2
+            && fg_rc.top <= our_rc.top + 2
+            && fg_rc.right >= our_rc.right - 2
+            && fg_rc.bottom >= our_rc.bottom - 2
+    }
 }
 
 pub fn hide_to_tray(hwnd: *mut c_void) {

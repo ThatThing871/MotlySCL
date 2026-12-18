@@ -14,6 +14,7 @@ use crate::artwork::ArtworkPalette;
 const TEX_W: usize = 64;
 const TEX_H: usize = 48;
 const UPLOAD_INTERVAL_SECS: f64 = 0.115; // ~8.7 fps smooth drift with ~half UI/GPU draw load
+const LYRICS_UPLOAD_INTERVAL_SECS: f64 = 0.033; // ~30 fps silky drift strictly on focused Lyrics stage (12 KB texture)
 const CROSSFADE_SECS: f32 = 0.85;
 
 #[derive(Clone, Copy)]
@@ -49,6 +50,7 @@ pub struct DynamicBackdrop {
     last_upload_time: f64,
     last_brightness: f32,
     last_boost: f32,
+    last_light_blend: f32,
     needs_upload: bool,
 }
 
@@ -75,6 +77,7 @@ impl DynamicBackdrop {
             last_upload_time: -1.0,
             last_brightness: 1.0,
             last_boost: 0.0,
+            last_light_blend: 0.0,
             needs_upload: true,
         }
     }
@@ -116,8 +119,10 @@ impl DynamicBackdrop {
         dt: f64,
         now: f64,
         animated: bool,
+        smooth_lyrics: bool,
         brightness: f32,
         now_playing_boost: f32,
+        light_blend: f32,
     ) -> bool {
         if palette != self.last_target {
             self.last_target = palette;
@@ -146,21 +151,29 @@ impl DynamicBackdrop {
 
         let brightness = brightness.clamp(0.4, 1.6);
         let boost = now_playing_boost.clamp(0.0, 1.0);
+        let light_k = light_blend.clamp(0.0, 1.0);
         if (self.last_brightness - brightness).abs() > 0.01
             || (self.last_boost - boost).abs() > 0.02
+            || (self.last_light_blend - light_k).abs() > 0.02
         {
             self.last_brightness = brightness;
             self.last_boost = boost;
+            self.last_light_blend = light_k;
             self.needs_upload = true;
         }
 
-        let due_anim = animated && (now - self.last_upload_time >= UPLOAD_INTERVAL_SECS);
+        let upload_interval = if smooth_lyrics {
+            LYRICS_UPLOAD_INTERVAL_SECS
+        } else {
+            UPLOAD_INTERVAL_SECS
+        };
+        let due_anim = animated && (now - self.last_upload_time >= upload_interval);
         if self.tex.is_none()
             || (self.needs_upload && (now - self.last_upload_time >= 0.030))
             || due_anim
         {
             let t = if animated { motion_time as f32 } else { 0.0 };
-            self.rasterize(t, brightness, boost);
+            self.rasterize(t, brightness, boost, light_k);
             let img = ColorImage::new([TEX_W, TEX_H], self.pixels.clone());
             match self.tex.as_mut() {
                 Some(handle) => handle.set(img, TextureOptions::LINEAR),
@@ -188,7 +201,7 @@ impl DynamicBackdrop {
         transitioning
     }
 
-    fn rasterize(&mut self, t: f32, brightness: f32, boost: f32) {
+    fn rasterize(&mut self, t: f32, brightness: f32, boost: f32, light_k: f32) {
         if self.pixels.len() != TEX_W * TEX_H {
             self.pixels.resize(TEX_W * TEX_H, Color32::BLACK);
         }
@@ -230,16 +243,40 @@ impl DynamicBackdrop {
                 // Fast deterministic blue-noise-like dither (±0.6/255) kills 8-bit dark banding
                 let hash = (((x * 73856093) ^ (y * 19349663)) & 0xff) as f32 / 255.0 - 0.5;
 
-                let base_r =
-                    7.0 + energy * (w_1 * d1[0] * 0.92 + w_2 * d2[0] * 0.74 + w_3 * d3[0] * 0.56);
-                let base_g =
-                    7.5 + energy * (w_1 * d1[1] * 0.92 + w_2 * d2[1] * 0.74 + w_3 * d3[1] * 0.56);
-                let base_b =
-                    11.0 + energy * (w_1 * d1[2] * 0.92 + w_2 * d2[2] * 0.74 + w_3 * d3[2] * 0.56);
+                let dark_r =
+                    (7.0 + energy * (w_1 * d1[0] * 0.92 + w_2 * d2[0] * 0.74 + w_3 * d3[0] * 0.56))
+                        * vig;
+                let dark_g =
+                    (7.5 + energy * (w_1 * d1[1] * 0.92 + w_2 * d2[1] * 0.74 + w_3 * d3[1] * 0.56))
+                        * vig;
+                let dark_b =
+                    (11.0 + energy * (w_1 * d1[2] * 0.92 + w_2 * d2[2] * 0.74 + w_3 * d3[2] * 0.56))
+                        * vig;
 
-                let r = (base_r * vig + hash * 1.1).clamp(0.0, 255.0) as u8;
-                let g = (base_g * vig + hash * 1.1).clamp(0.0, 255.0) as u8;
-                let b = (base_b * vig + hash * 1.1).clamp(0.0, 255.0) as u8;
+                let (r_f, g_f, b_f) = if light_k > 0.005 {
+                    // Luminous pearlescent studio canvas infused with soft cover watercolor glows (PureTune Light).
+                    let tint_w = 0.22 * brightness.clamp(0.7, 1.2);
+                    let lr = 232.0 + (d1[0] - 180.0) * w_1 * tint_w * 0.42
+                        + (d2[0] - 180.0) * w_2 * tint_w * 0.30
+                        + (d3[0] - 180.0) * w_3 * tint_w * 0.22;
+                    let lg = 234.0 + (d1[1] - 180.0) * w_1 * tint_w * 0.42
+                        + (d2[1] - 180.0) * w_2 * tint_w * 0.30
+                        + (d3[1] - 180.0) * w_3 * tint_w * 0.22;
+                    let lb = 240.0 + (d1[2] - 180.0) * w_1 * tint_w * 0.42
+                        + (d2[2] - 180.0) * w_2 * tint_w * 0.30
+                        + (d3[2] - 180.0) * w_3 * tint_w * 0.22;
+                    (
+                        dark_r + (lr - dark_r) * light_k,
+                        dark_g + (lg - dark_g) * light_k,
+                        dark_b + (lb - dark_b) * light_k,
+                    )
+                } else {
+                    (dark_r, dark_g, dark_b)
+                };
+
+                let r = (r_f + hash * 1.1).clamp(0.0, 255.0) as u8;
+                let g = (g_f + hash * 1.1).clamp(0.0, 255.0) as u8;
+                let b = (b_f + hash * 1.1).clamp(0.0, 255.0) as u8;
                 self.pixels[y * TEX_W + x] = Color32::from_rgb(r, g, b);
             }
         }
@@ -263,10 +300,13 @@ mod tests {
     fn dynamic_backdrop_rasterizes_without_nan_or_panic() {
         let mut bd = DynamicBackdrop::new();
         assert_eq!(bd.pixels.capacity(), 0);
-        bd.rasterize(12.5, 1.0, 0.5);
+        bd.rasterize(12.5, 1.0, 0.5, 0.0);
         assert_eq!(bd.pixels.len(), TEX_W * TEX_H);
         let center = bd.pixels[(TEX_H / 2) * TEX_W + (TEX_W / 2)];
         assert!(center.r() > 0 || center.b() > 0);
+        bd.rasterize(12.5, 1.0, 0.0, 1.0);
+        let light_center = bd.pixels[(TEX_H / 2) * TEX_W + (TEX_W / 2)];
+        assert!(light_center.r() > 180 && light_center.b() > 180);
         bd.release_texture();
         assert_eq!(bd.pixels.capacity(), 0);
     }

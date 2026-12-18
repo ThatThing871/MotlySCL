@@ -13,7 +13,7 @@
 //! when the window is restored.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -54,6 +54,9 @@ pub enum BgAction {
     Previous,
     SeekTo(f64),
     SeekRelative(f64),
+    /// Sent FIFO when the window wakes from Tray/Minimize so the mirrored queue buffer
+    /// is released after all in-flight background actions drain (zero duplicate queue RAM while open).
+    ReleaseQueue,
 }
 
 impl From<MediaAction> for BgAction {
@@ -230,6 +233,12 @@ impl HeadlessController {
         g.dirty = false;
     }
 
+    /// Schedules FIFO release of the mirrored queue buffer once the UI window wakes up,
+    /// ensuring all queued background actions finish before reclaiming memory.
+    pub fn release_queue_if_visible(&self) {
+        let _ = self.tx.send(BgAction::ReleaseQueue);
+    }
+
     /// Pulls any track changes performed while hidden in System Tray back into the UI.
     pub fn take_ui_sync(&self) -> Option<HeadlessSnapshot> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -331,7 +340,7 @@ fn handle_bg_action(
     media: &MediaController,
     presence: &PresenceController,
     _event_tx: &Sender<AppEvent>,
-    _window_hidden: &Arc<AtomicBool>,
+    window_hidden: &Arc<AtomicBool>,
     _wake_ui: &Arc<dyn Fn() + Send + Sync>,
     sync_tray: &TraySyncFn,
     progress: &Arc<Mutex<PlaybackProgressStore>>,
@@ -772,6 +781,17 @@ fn handle_bg_action(
                 play_index_locked(state, idx, client, audio, media, presence, sync_tray);
             }
         }
+        BgAction::ReleaseQueue => {
+            release_queue_when_visible(state, window_hidden);
+        }
+    }
+}
+
+fn release_queue_when_visible(state: &Arc<Mutex<SharedInner>>, window_hidden: &AtomicBool) {
+    if !window_hidden.load(Ordering::Acquire) {
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+        g.queue.clear();
+        g.queue.shrink_to_fit();
     }
 }
 
@@ -838,4 +858,37 @@ fn play_index_locked(
 
     let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
     g.active_load_gen = gen;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_queue_when_visible_drops_buffer_only_while_shown() {
+        let state = Arc::new(Mutex::new(SharedInner::default()));
+        {
+            let mut g = state.lock().unwrap();
+            g.queue.push(Track {
+                id: 1,
+                title: "Track A".into(),
+                ..Default::default()
+            });
+            g.queue.push(Track {
+                id: 2,
+                title: "Track B".into(),
+                ..Default::default()
+            });
+        }
+
+        let hidden = AtomicBool::new(true);
+        release_queue_when_visible(&state, &hidden);
+        assert_eq!(state.lock().unwrap().queue.len(), 2);
+
+        hidden.store(false, Ordering::Release);
+        release_queue_when_visible(&state, &hidden);
+        let g = state.lock().unwrap();
+        assert!(g.queue.is_empty());
+        assert_eq!(g.queue.capacity(), 0);
+    }
 }

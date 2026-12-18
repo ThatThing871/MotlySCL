@@ -30,12 +30,12 @@ use crate::ui::icons::{
 use crate::ui::profile_view::format_compact_count;
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, format_duration_ms, format_duration_secs, glass, lerp_color,
-    regular, semibold, shade, with_alpha, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    regular, semibold, shade, with_alpha, ui_text_muted, ui_text_primary, ui_text_secondary,
 };
 use crate::ui::widgets::{
     attach_like_hover, effective_track_like, paint_artwork, paint_cover_repost_badge,
-    paint_cover_resume_bar, pill_button, render_track_context_menu, render_track_context_menu_items,
-    text_elided, TrackRowAction,
+    paint_cover_resume_bar, paint_liquid_glass_card, pill_button, render_track_context_menu,
+    render_track_context_menu_items, text_elided, TrackRowAction,
 };
 use crate::waveform::{fallback_waveform_bars, WaveformCache, WAVEFORM_BARS};
 
@@ -90,32 +90,21 @@ pub fn track_wave_card(
         let hovered = ui.rect_contains_pointer(card_r);
         let h = ease_out_cubic(anim_bool(ui.ctx(), id.with("wh"), hovered, 0.14));
 
-        // Subtle Liquid Glass card backdrop (matches SoundCloud dark card density cleanly)
-        let bg_fill = if is_current {
-            lerp_color(glass(0.065), with_alpha(accent, 0.14), 0.35)
-        } else {
-            glass(0.04 + 0.03 * h)
-        };
-        let border_col = if is_current {
-            with_alpha(accent, 0.52)
-        } else {
-            glass(0.09 + 0.06 * h)
-        };
-        ui.painter()
-            .rect_filled(card_r, CornerRadius::same(12), bg_fill);
-        ui.painter().rect_stroke(
+        // Apple HIG Standard Material 2D content card (keeps Real Liquid Glass GLSL for floating chrome)
+        paint_liquid_glass_card(
+            ui.painter(),
             card_r,
-            CornerRadius::same(12),
-            Stroke::new(1.0_f32, border_col),
-            StrokeKind::Inside,
+            16,
+            h,
+            is_current.then_some(accent),
         );
 
-        paint_artwork(ui, artwork, cover_url, art_r, 8.0);
+        paint_artwork(ui, artwork, cover_url, art_r, 12.0);
 
         if is_current {
             ui.painter().rect_stroke(
                 art_r,
-                CornerRadius::same(8),
+                CornerRadius::same(12),
                 Stroke::new(1.5_f32, with_alpha(accent, 0.85)),
                 StrokeKind::Inside,
             );
@@ -184,15 +173,15 @@ pub fn track_wave_card(
         if let Some(ref age) = age_str {
             let g = ui
                 .painter()
-                .layout_no_wrap(age.clone(), regular(11.0), TEXT_MUTED);
+                .layout_no_wrap(age.clone(), regular(11.0), ui_text_muted());
             right_meta_w = right_meta_w.max(g.size().x + 8.0);
             ui.painter()
-                .galley(pos2(content_right - g.size().x, top_y + 1.0), g, TEXT_MUTED);
+                .galley(pos2(content_right - g.size().x, top_y + 1.0), g, ui_text_muted());
         }
         if let Some(ref gtxt) = genre_pill_text {
             let gg = ui
                 .painter()
-                .layout_no_wrap(gtxt.clone(), semibold(10.5), TEXT_SECONDARY);
+                .layout_no_wrap(gtxt.clone(), semibold(10.5), ui_text_secondary());
             let pill_w = gg.size().x + 14.0;
             right_meta_w = right_meta_w.max(pill_w + 8.0);
             let pill_r = Rect::from_min_size(
@@ -210,7 +199,7 @@ pub fn track_wave_card(
             ui.painter().galley(
                 pill_r.center() - gg.size() * 0.5,
                 gg,
-                TEXT_SECONDARY,
+                ui_text_secondary(),
             );
         }
 
@@ -235,9 +224,9 @@ pub fn track_wave_card(
                 &artist_label,
                 regular(12.0),
                 if aresp.hovered() {
-                    TEXT_PRIMARY
+                    ui_text_primary()
                 } else {
-                    TEXT_SECONDARY
+                    ui_text_secondary()
                 },
                 title_max_w,
             );
@@ -251,12 +240,12 @@ pub fn track_wave_card(
                 artist_r.min,
                 &artist_label,
                 regular(12.0),
-                TEXT_SECONDARY,
+                ui_text_secondary(),
                 title_max_w,
             );
         }
 
-        let title_col = if is_current { accent } else { TEXT_PRIMARY };
+        let title_col = if is_current { accent } else { ui_text_primary() };
         text_elided(
             ui,
             pos2(title_x, top_y + 18.0),
@@ -377,14 +366,14 @@ pub fn track_wave_card(
         }
         if track.duration_ms > 0 {
             let dur_txt = format_duration_ms(track.duration_ms);
-            let dg = painter.layout_no_wrap(dur_txt, regular(10.0), TEXT_PRIMARY);
+            let dg = painter.layout_no_wrap(dur_txt, regular(10.0), Color32::WHITE);
             let badge_sz = dg.size() + vec2(8.0, 4.0);
             let badge_r = Rect::from_min_size(
                 pos2(wave_r.right() - badge_sz.x, baseline_y - badge_sz.y + 1.0),
                 badge_sz,
             );
             painter.rect_filled(badge_r, CornerRadius::same(3), shade(0.82));
-            painter.galley(badge_r.center() - dg.size() * 0.5, dg, TEXT_PRIMARY);
+            painter.galley(badge_r.center() - dg.size() * 0.5, dg, Color32::WHITE);
         }
 
         if wave_resp.clicked() {
@@ -410,7 +399,7 @@ pub fn track_wave_card(
             ui.painter().layout_no_wrap(
                 format_compact_count(likes_count),
                 semibold(11.0),
-                if liked { accent } else { TEXT_SECONDARY },
+                if liked { accent } else { ui_text_secondary() },
             )
         });
         let like_w = match &like_galley {
@@ -441,13 +430,13 @@ pub fn track_wave_card(
             pos2(heart_x, like_r.center().y),
             heart_sz,
             liked,
-            if liked { accent } else { TEXT_SECONDARY },
+            if liked { accent } else { ui_text_secondary() },
         );
         if let Some(g) = like_galley {
             ui.painter().galley(
                 pos2(like_r.left() + 24.0, like_r.center().y - g.size().y * 0.5),
                 g,
-                if liked { accent } else { TEXT_SECONDARY },
+                if liked { accent } else { ui_text_secondary() },
             );
         }
         if like_resp.clicked() {
@@ -481,9 +470,9 @@ pub fn track_wave_card(
             .on_hover_cursor(CursorIcon::PointingHand);
         paint_wave_pill_bg(ui.painter(), more_r, more_resp.hovered(), false, accent);
         let dot_col = if more_resp.hovered() {
-            TEXT_PRIMARY
+            ui_text_primary()
         } else {
-            TEXT_SECONDARY
+            ui_text_secondary()
         };
         for dx in [-4.5_f32, 0.0, 4.5] {
             ui.painter()
@@ -535,9 +524,9 @@ fn wave_icon_pill(
         rect.center(),
         icon_sz,
         if resp.hovered() {
-            TEXT_PRIMARY
+            ui_text_primary()
         } else {
-            TEXT_SECONDARY
+            ui_text_secondary()
         },
     );
     resp.clicked()
@@ -556,22 +545,22 @@ fn paint_wave_stat(
         return sx;
     }
     let txt = format_compact_count(count);
-    let g = ui.painter().layout_no_wrap(txt, regular(11.0), TEXT_MUTED);
+    let g = ui.painter().layout_no_wrap(txt, regular(11.0), ui_text_muted());
     let pad = if lucide_icon.is_some() { 16.0 } else { 14.0 };
     if sx - (g.size().x + pad) < min_x {
         return sx;
     }
     sx -= g.size().x;
     ui.painter()
-        .galley(pos2(sx, bot_y + (btn_h - g.size().y) * 0.5), g, TEXT_MUTED);
+        .galley(pos2(sx, bot_y + (btn_h - g.size().y) * 0.5), g, ui_text_muted());
     let cy = bot_y + btn_h * 0.5;
     if let Some(icon) = lucide_icon {
         sx -= 10.0;
-        paint_lucide(ui.ctx(), ui.painter(), icon, pos2(sx, cy), 11.5, TEXT_MUTED);
+        paint_lucide(ui.ctx(), ui.painter(), icon, pos2(sx, cy), 11.5, ui_text_muted());
         sx -= 14.0;
     } else {
         sx -= 8.0;
-        paint_play(ui.painter(), pos2(sx, cy), 3.8, TEXT_MUTED);
+        paint_play(ui.painter(), pos2(sx, cy), 3.8, ui_text_muted());
         sx -= 12.0;
     }
     sx
@@ -650,7 +639,8 @@ pub fn render_track_wave_virtualized<'a, F>(
 where
     F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
 {
-    let total_rows = count + usize::from(load_more_label.is_some());
+    let load_more_row = usize::from(load_more_label.is_some());
+    let total_rows = count + load_more_row + 1;
     let mut hit = None;
     let mut load_more_clicked = false;
     let mut near_bottom = false;
@@ -662,7 +652,7 @@ where
             .auto_shrink([false, false])
             .show_rows(ui, WAVE_ROW_H, total_rows, |ui, row_range| {
                 for row_idx in row_range {
-                    if row_idx == count {
+                    if row_idx == count && load_more_label.is_some() {
                         if let Some(label) = load_more_label {
                             ui.allocate_ui(vec2(ui.available_width(), WAVE_ROW_H), |ui| {
                                 ui.add_space(16.0);
@@ -673,6 +663,10 @@ where
                                 });
                             });
                         }
+                        continue;
+                    }
+                    if row_idx >= count + load_more_row {
+                        let _ = ui.allocate_exact_size(vec2(1.0, WAVE_ROW_H), Sense::hover());
                         continue;
                     }
                     if let Some((t, badge, reposter)) = get_item(row_idx) {

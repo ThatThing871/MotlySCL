@@ -15,7 +15,7 @@ pub const LUCIDE_SEARCH: &str = "M11 3a8 8 0 1 0 0 16a8 8 0 1 0 0-16zM21 21l-4.3
 pub const LUCIDE_PLAYLISTS: &str =
     "M21 15V6M18.5 18a2.5 2.5 0 1 0 0-5a2.5 2.5 0 1 0 0 5zM12 12H3M16 6H3M12 18H3";
 pub const LUCIDE_QUEUE: &str = "M3 12h12M3 6h18M3 18h8M19 14v8M15 18h8";
-pub const LUCIDE_SETTINGS: &str = "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8zM12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41";
+pub const LUCIDE_SETTINGS: &str = "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2zM12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6z";
 pub const LUCIDE_SLIDERS: &str =
     "M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4";
 pub const LUCIDE_SHUFFLE: &str = "M2 18h1.4c1.3 0 2.5-.6 3.3-1.7l6.1-8.6c.7-1.1 2-1.7 3.3-1.7H22M18 2l4 4-4 4M2 6h1.9c1.5 0 2.9.9 3.6 2.2M22 18h-5.9c-1.3 0-2.6-.7-3.3-1.8l-.5-.8M18 14l4 4-4 4";
@@ -666,5 +666,24 @@ mod tests {
         assert_eq!(quantize_placeholder_icon_size(31.2), 32.0);
         assert_eq!(quantize_placeholder_icon_size(41.8), 40.0);
         assert_eq!(quantize_placeholder_icon_size(64.0), 48.0);
+    }
+
+    #[test]
+    fn settings_icon_is_centered_closed_cogwheel() {
+        let polys = flatten_paths(LUCIDE_SETTINGS, true);
+        assert_eq!(polys.len(), 2, "expected outer cogwheel + inner ring");
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        for poly in &polys {
+            assert!(poly.len() > 8);
+            for pt in poly {
+                min_x = min_x.min(pt[0]);
+                max_x = max_x.max(pt[0]);
+                min_y = min_y.min(pt[1]);
+                max_y = max_y.max(pt[1]);
+            }
+        }
+        assert!(((min_x + max_x) * 0.5 - 12.0).abs() < 0.05);
+        assert!(((min_y + max_y) * 0.5 - 12.0).abs() < 0.05);
     }
 }

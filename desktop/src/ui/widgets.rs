@@ -28,8 +28,8 @@ use crate::ui::icons::{
 };
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, format_duration_ms, glass, lerp_color, regular, semibold,
-    shade, spring_scale, with_alpha, AMBER_PREVIEW, BG_BASE, ERROR_RED, GREEN_GO, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    shade, spring_scale, with_alpha, AMBER_PREVIEW, ERROR_RED, GREEN_GO, ui_text_muted,
+    ui_text_primary, ui_text_secondary,
 };
 use crate::ui::wave_card::{render_track_wave, render_track_wave_virtualized};
 use crate::waveform::WaveformCache;
@@ -216,88 +216,187 @@ fn push_rounded_perimeter(rect: Rect, radius: f32, out: &mut Vec<Pos2>) {
 /// - Smoked translucent glass fill letting the moving cover-color backdrop glow through
 /// - Exact-clipped top-left artwork corner refraction (`--lg-light`) + top specular sheen
 /// - Crisp `1px` diagonal lit rim + bright top highlight chord
-pub fn paint_liquid_glass_panel(
+fn effective_panel_radius(theme: crate::config::ThemePreset, effects: bool, radius: u8) -> u8 {
+    if theme == crate::config::ThemePreset::FlatMinimal || !effects {
+        radius.min(10)
+    } else if theme == crate::config::ThemePreset::DeezerDark {
+        radius.min(14)
+    } else {
+        radius
+    }
+}
+
+fn resolve_2d_panel_style(
+    theme: crate::config::ThemePreset,
+    effects: bool,
+    base_alpha: u8,
+    op: f32,
+) -> (Color32, Color32, bool) {
+    let scaled_alpha = (f32::from(base_alpha) * op).round().clamp(0.0, 255.0) as u8;
+    let min_a = |v: f32| (v * op).round().clamp(0.0, 255.0) as u8;
+    match theme {
+        crate::config::ThemePreset::OledBlack => (
+            Color32::from_rgba_unmultiplied(5, 5, 8, scaled_alpha.max(min_a(242.0))),
+            glass(0.08 * op),
+            false,
+        ),
+        crate::config::ThemePreset::DeezerDark => (
+            Color32::from_rgba_unmultiplied(23, 20, 30, scaled_alpha.max(min_a(242.0))),
+            Color32::from_rgba_unmultiplied(162, 56, 255, min_a(64.0)),
+            false,
+        ),
+        crate::config::ThemePreset::MidnightBlue => (
+            Color32::from_rgba_unmultiplied(
+                9,
+                14,
+                28,
+                scaled_alpha.max(min_a(if effects { 168.0 } else { 228.0 })),
+            ),
+            glass(0.11 * op),
+            effects,
+        ),
+        crate::config::ThemePreset::NordDark => (
+            Color32::from_rgba_unmultiplied(
+                26,
+                31,
+                42,
+                scaled_alpha.max(min_a(if effects { 188.0 } else { 232.0 })),
+            ),
+            glass(0.10 * op),
+            false,
+        ),
+        crate::config::ThemePreset::RosePine => (
+            Color32::from_rgba_unmultiplied(
+                24,
+                20,
+                36,
+                scaled_alpha.max(min_a(if effects { 176.0 } else { 230.0 })),
+            ),
+            glass(0.11 * op),
+            effects,
+        ),
+        crate::config::ThemePreset::FlatMinimal => (
+            Color32::from_rgba_unmultiplied(16, 17, 22, scaled_alpha.max(min_a(228.0))),
+            glass(0.08 * op),
+            false,
+        ),
+        crate::config::ThemePreset::ApplePearlLight if crate::ui::theme::is_light_theme() => (
+            Color32::from_rgba_unmultiplied(
+                248,
+                249,
+                253,
+                scaled_alpha.max(min_a(if effects { 216.0 } else { 244.0 })),
+            ),
+            Color32::from_rgba_unmultiplied(20, 24, 36, min_a(28.0)),
+            false,
+        ),
+        crate::config::ThemePreset::ApplePearlLight | crate::config::ThemePreset::AppleMusicDark => (
+            Color32::from_rgba_unmultiplied(
+                22,
+                20,
+                27,
+                scaled_alpha.max(min_a(if effects { 166.0 } else { 232.0 })),
+            ),
+            glass(0.13 * op),
+            effects,
+        ),
+        crate::config::ThemePreset::LiquidGlass => (
+            Color32::from_rgba_unmultiplied(
+                14,
+                15,
+                24,
+                scaled_alpha.max(min_a(if effects { 156.0 } else { 232.0 })),
+            ),
+            glass(0.14 * op),
+            effects,
+        ),
+    }
+}
+
+/// Paints a floating Liquid Glass functional surface (`apple-design` / `liquid-glass.md`):
+/// - When the OpenGL Liquid Glass shader is active, draws a subtle ambient outer drop shadow
+///   plus the real-time optical refraction/blur/Fresnel specular callback for `(variant, pass)`.
+/// - When disabled, unsupported, or on non-glass themes (`DeezerDark`, `OledBlack`, `FlatMinimal`,
+///   `NordDark`), falls back smoothly to crisp 2D glass or opaque surfaces with zero FBO cost.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_floating_glass_panel(
     painter: &Painter,
     rect: Rect,
     radius: u8,
     base_alpha: u8,
     art_tint: Color32,
     draw_shadow: bool,
+    variant: crate::ui::glass_gl::GlassVariant,
+    pass: crate::ui::glass_gl::GlassPass,
+    opacity_mul: f32,
 ) {
     let theme = crate::ui::theme::active_theme();
     let effects = crate::ui::theme::backdrop_effects_enabled();
-    let eff_radius = if theme == crate::config::ThemePreset::FlatMinimal || !effects {
-        radius.min(10)
-    } else {
-        radius
-    };
+    let eff_radius = effective_panel_radius(theme, effects, radius);
     let cr = CornerRadius::same(eff_radius);
     let r = eff_radius as f32;
+    let op = opacity_mul.clamp(0.0, 1.0);
 
+    let shadow_alpha = if crate::ui::theme::is_light_theme() {
+        0.14 * op
+    } else {
+        0.34 * op
+    };
     if effects
         && draw_shadow
+        && op > 0.05
         && !matches!(
             theme,
-            crate::config::ThemePreset::OledBlack | crate::config::ThemePreset::FlatMinimal
+            crate::config::ThemePreset::OledBlack
+                | crate::config::ThemePreset::FlatMinimal
+                | crate::config::ThemePreset::DeezerDark
         )
     {
-        soft_shadow(painter, rect, r, 24.0, 0.36);
-        let aura = egui::epaint::Shadow {
-            offset: [0, 4],
-            blur: 32,
-            spread: 0,
-            color: with_alpha(art_tint, 0.14),
-        };
-        painter.add(aura.as_shape(rect, cr));
+        soft_shadow(painter, rect, r, 24.0, shadow_alpha);
+        if !crate::ui::theme::is_light_theme() {
+            let aura = egui::epaint::Shadow {
+                offset: [0, 6],
+                blur: 30,
+                spread: 0,
+                color: with_alpha(art_tint, 0.11 * op),
+            };
+            painter.add(aura.as_shape(rect, cr));
+        }
     }
 
-    let (body_fill, rim_alpha, draw_refraction) = match theme {
-        crate::config::ThemePreset::OledBlack => (
-            Color32::from_rgba_unmultiplied(4, 4, 6, base_alpha.max(242)),
-            0.07,
-            false,
-        ),
-        crate::config::ThemePreset::MidnightBlue => (
-            Color32::from_rgba_unmultiplied(9, 14, 28, base_alpha.max(if effects { 165 } else { 228 })),
-            0.10,
-            effects,
-        ),
-        crate::config::ThemePreset::NordDark => (
-            Color32::from_rgba_unmultiplied(26, 31, 42, base_alpha.max(if effects { 185 } else { 232 })),
-            0.10,
-            false,
-        ),
-        crate::config::ThemePreset::RosePine => (
-            Color32::from_rgba_unmultiplied(24, 20, 36, base_alpha.max(if effects { 175 } else { 230 })),
-            0.10,
-            effects,
-        ),
-        crate::config::ThemePreset::FlatMinimal => (
-            Color32::from_rgba_unmultiplied(16, 17, 22, base_alpha.max(225)),
-            0.08,
-            false,
-        ),
-        crate::config::ThemePreset::LiquidGlass => (
-            Color32::from_rgba_unmultiplied(
-                11,
-                12,
-                18,
-                if effects { base_alpha } else { base_alpha.max(230) },
-            ),
-            0.10,
-            effects,
-        ),
-    };
+    if crate::ui::glass_gl::should_use_shader() {
+        let pointer = painter.ctx().input(|i| i.pointer.latest_pos());
+        let hover_intensity = if pointer.is_some_and(|p| rect.expand(56.0).contains(p)) {
+            0.90
+        } else {
+            0.26
+        };
+        let spec = crate::ui::glass_gl::GlassSurfaceSpec::for_surface(
+            variant,
+            pass,
+            r,
+            op,
+            art_tint,
+            pointer,
+            hover_intensity,
+        );
+        if crate::ui::glass_gl::paint_glass_surface(painter, rect, spec) {
+            return;
+        }
+    }
+
+    let (body_fill, rim_color, draw_refraction) =
+        resolve_2d_panel_style(theme, effects, base_alpha, op);
 
     painter.rect_filled(rect, cr, body_fill);
 
-    if draw_refraction {
+    if draw_refraction && op > 0.05 {
         let mut ring = Vec::with_capacity(28);
         push_rounded_perimeter(rect.shrink(0.5), (r - 0.5).max(0.0), &mut ring);
         if ring.len() >= 3 {
             let mut mesh = Mesh::default();
             let center_pt = rect.center();
-            mesh.colored_vertex(center_pt, glass(0.015));
+            mesh.colored_vertex(center_pt, glass(0.015 * op));
 
             let w = rect.width().max(1.0);
             let h = rect.height().max(1.0);
@@ -306,14 +405,14 @@ pub fn paint_liquid_glass_panel(
                 let nx = ((pt.x - rect.left()) / w).clamp(0.0, 1.0);
                 let ny = ((pt.y - rect.top()) / h).clamp(0.0, 1.0);
                 let corner = ((1.0 - nx * 0.95) * (1.0 - ny * 1.15)).clamp(0.0, 1.0).powi(2);
-                let top_sheen = (1.0 - ny * 2.2).clamp(0.0, 1.0) * 0.035;
+                let top_sheen = (1.0 - ny * 2.2).clamp(0.0, 1.0) * 0.04;
                 let bottom_shade = ((ny - 0.55) / 0.45).clamp(0.0, 1.0) * 0.10;
 
                 let alpha_tint = corner * 0.14;
                 let rr = (tint_rgb[0] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
                 let gg = (tint_rgb[1] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
                 let bb = (tint_rgb[2] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
-                let aa = ((alpha_tint + top_sheen + bottom_shade) * 255.0).clamp(0.0, 255.0) as u8;
+                let aa = ((alpha_tint + top_sheen + bottom_shade) * 255.0 * op).clamp(0.0, 255.0) as u8;
                 mesh.colored_vertex(pt, Color32::from_rgba_unmultiplied(rr, gg, bb, aa));
             }
             let n = ring.len() as u32;
@@ -328,64 +427,275 @@ pub fn paint_liquid_glass_panel(
     painter.rect_stroke(
         rect,
         cr,
-        Stroke::new(1.0_f32, glass(rim_alpha)),
+        Stroke::new(1.0_f32, rim_color),
         StrokeKind::Inside,
     );
 }
 
-/// Builds vector shapes for a sleek smoked Liquid Glass card (used both for immediate
-/// painting and deferred slot replacement once exact card layout bounds are known).
-pub fn liquid_glass_card_shapes(
+/// Convenience wrapper for floating Regular-variant Liquid Glass panels on the Middle layer.
+pub fn paint_liquid_glass_panel(
+    painter: &Painter,
+    rect: Rect,
+    radius: u8,
+    base_alpha: u8,
+    art_tint: Color32,
+    draw_shadow: bool,
+) {
+    paint_floating_glass_panel(
+        painter,
+        rect,
+        radius,
+        base_alpha,
+        art_tint,
+        draw_shadow,
+        crate::ui::glass_gl::GlassVariant::RegularPanel,
+        crate::ui::glass_gl::GlassPass::Middle,
+        1.0,
+    );
+}
+
+/// Deferred two-slot foreground glass painter for auto-sized `Order::Foreground` popovers:
+/// caller reserves `(shadow_slot, glass_slot)` via `painter.add(Shape::Noop)` BEFORE rendering
+/// popover contents, then fills them once `panel_rect` is known — keeping the `Shape::Callback`
+/// strictly outside `Shape::Vec` and strictly behind popover controls / above `Order::Middle`.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_foreground_glass_slots(
+    painter: &Painter,
+    shadow_slot: egui::layers::ShapeIdx,
+    glass_slot: egui::layers::ShapeIdx,
+    rect: Rect,
+    radius: u8,
+    base_alpha: u8,
+    art_tint: Color32,
+    opacity_mul: f32,
+) {
+    let theme = crate::ui::theme::active_theme();
+    let effects = crate::ui::theme::backdrop_effects_enabled();
+    let eff_radius = effective_panel_radius(theme, effects, radius);
+    let cr = CornerRadius::same(eff_radius);
+    let r = eff_radius as f32;
+    let op = opacity_mul.clamp(0.0, 1.0);
+    if op <= 0.01 {
+        return;
+    }
+
+    if effects
+        && !matches!(
+            theme,
+            crate::config::ThemePreset::OledBlack
+                | crate::config::ThemePreset::FlatMinimal
+                | crate::config::ThemePreset::DeezerDark
+        )
+    {
+        let drop = egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 28,
+            spread: 0,
+            color: shade(0.42 * op),
+        };
+        painter.set(shadow_slot, Shape::from(drop.as_shape(rect, cr)));
+    }
+
+    if crate::ui::glass_gl::should_use_shader() {
+        let pointer = painter.ctx().input(|i| i.pointer.latest_pos());
+        let hover_intensity = if pointer.is_some_and(|p| rect.expand(48.0).contains(p)) {
+            0.85
+        } else {
+            0.25
+        };
+        let spec = crate::ui::glass_gl::GlassSurfaceSpec::for_surface(
+            crate::ui::glass_gl::GlassVariant::RegularPanel,
+            crate::ui::glass_gl::GlassPass::Foreground,
+            r,
+            op,
+            art_tint,
+            pointer,
+            hover_intensity,
+        );
+        if let Some(cb_shape) = crate::ui::glass_gl::glass_surface_shape(rect, spec) {
+            painter.set(glass_slot, cb_shape);
+            return;
+        }
+    }
+
+    let (fill, rim, _) = resolve_2d_panel_style(theme, effects, base_alpha.max(220), op);
+    painter.set(
+        glass_slot,
+        Shape::Vec(vec![
+            egui::epaint::RectShape::filled(rect, cr, fill).into(),
+            egui::epaint::RectShape::stroke(rect, cr, Stroke::new(1.0_f32, rim), StrokeKind::Inside)
+                .into(),
+        ]),
+    );
+}
+
+/// Paints a soft Apple HIG scroll-edge feather (`scroll-views.md › Scroll edge effects`)
+/// in the content layer right before floating bars capture the framebuffer.
+pub fn paint_scroll_edge_fade(
+    painter: &Painter,
+    rect: Rect,
+    top_to_bottom: bool,
+    max_alpha: f32,
+) {
+    if !rect.is_positive() || max_alpha <= 0.005 {
+        return;
+    }
+    let a = (max_alpha.clamp(0.0, 1.0) * 255.0) as u8;
+    let opaque = if crate::ui::theme::is_light_theme() {
+        Color32::from_rgba_unmultiplied(234, 236, 242, a)
+    } else {
+        Color32::from_rgba_unmultiplied(8, 8, 14, a)
+    };
+    let clear = Color32::TRANSPARENT;
+    let (top_c, bot_c) = if top_to_bottom {
+        (opaque, clear)
+    } else {
+        (clear, opaque)
+    };
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top_c);
+    mesh.colored_vertex(rect.right_top(), top_c);
+    mesh.colored_vertex(rect.right_bottom(), bot_c);
+    mesh.colored_vertex(rect.left_bottom(), bot_c);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Paints a luminous frosted selection pill (sidebar nav indicator / segmented control)
+/// without nesting a second GLSL capture callback inside an existing glass panel (Apple HIG).
+pub fn paint_luminous_tab_pill(
+    painter: &Painter,
+    rect: Rect,
+    radius: u8,
+    accent: Color32,
+    opacity: f32,
+    tinted_fill: bool,
+) {
+    let op = opacity.clamp(0.0, 1.0);
+    if op <= 0.01 || !rect.is_positive() {
+        return;
+    }
+    let cr = CornerRadius::same(radius);
+    let light = crate::ui::theme::is_light_theme();
+    let fill = if tinted_fill {
+        with_alpha(accent, if light { 0.18 * op } else { 0.28 * op })
+    } else if light {
+        Color32::from_rgba_unmultiplied(255, 255, 255, (196.0 * op) as u8)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, (34.0 * op) as u8)
+    };
+    painter.rect_filled(rect, cr, fill);
+    if rect.width() > f32::from(radius) * 2.2 {
+        let inset = f32::from(radius).max(6.0);
+        painter.line_segment(
+            [
+                pos2(rect.left() + inset, rect.top() + 0.8),
+                pos2(rect.right() - inset, rect.top() + 0.8),
+            ],
+            Stroke::new(
+                1.0_f32,
+                with_alpha(Color32::WHITE, if light { 0.85 * op } else { 0.24 * op }),
+            ),
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        cr,
+        Stroke::new(
+            1.0_f32,
+            if light {
+                Color32::from_rgba_unmultiplied(20, 24, 36, (26.0 * op) as u8)
+            } else {
+                glass(0.20 * op)
+            },
+        ),
+        StrokeKind::Inside,
+    );
+}
+
+/// Paints a refined Apple HIG Standard Material 2D content card (Wave track cards, Daily Mix
+/// Hero, playlist/user cards, active rows, and Now Playing Queue dock) with zero heap allocation
+/// and zero extra GPU capture passes — keeping Real Liquid Glass GLSL strictly reserved for
+/// floating functional surfaces (`materials.md › Liquid Glass`).
+pub fn paint_liquid_glass_card(
+    painter: &Painter,
     rect: Rect,
     radius: u8,
     hover_t: f32,
     accent: Option<Color32>,
-) -> Vec<Shape> {
+) {
+    if !rect.is_positive() {
+        return;
+    }
     let theme = crate::ui::theme::active_theme();
     let effects = crate::ui::theme::backdrop_effects_enabled();
     let eff_radius = if theme == crate::config::ThemePreset::FlatMinimal || !effects {
         radius.min(10)
+    } else if theme == crate::config::ThemePreset::DeezerDark {
+        radius.min(12)
     } else {
         radius
     };
     let cr = CornerRadius::same(eff_radius);
-    let mut shapes = Vec::with_capacity(4);
+    let light = crate::ui::theme::is_light_theme();
 
     if effects
-        && hover_t > 0.02
         && !matches!(
             theme,
-            crate::config::ThemePreset::OledBlack | crate::config::ThemePreset::FlatMinimal
+            crate::config::ThemePreset::OledBlack
+                | crate::config::ThemePreset::FlatMinimal
+                | crate::config::ThemePreset::DeezerDark
         )
     {
+        let shadow_a = if light {
+            0.06 + 0.06 * hover_t
+        } else {
+            0.14 + 0.14 * hover_t
+        };
         let shadow = egui::epaint::Shadow {
             offset: [0, 4],
-            blur: 16,
+            blur: if light { 14 } else { 18 },
             spread: 0,
-            color: shade(0.24 * hover_t),
+            color: shade(shadow_a),
         };
-        shapes.push(shadow.as_shape(rect, cr).into());
+        painter.add(shadow.as_shape(rect, cr));
     }
 
     let base_fill = match theme {
+        crate::config::ThemePreset::ApplePearlLight if light => Color32::from_rgba_unmultiplied(
+            255,
+            255,
+            255,
+            (226.0 + 22.0 * hover_t) as u8,
+        ),
+        crate::config::ThemePreset::ApplePearlLight | crate::config::ThemePreset::AppleMusicDark => {
+            Color32::from_rgba_unmultiplied(24, 23, 31, (152.0 + 26.0 * hover_t) as u8)
+        }
         crate::config::ThemePreset::OledBlack => {
             Color32::from_rgba_unmultiplied(10, 10, 14, (232.0 + 14.0 * hover_t) as u8)
         }
+        crate::config::ThemePreset::DeezerDark => Color32::from_rgba_unmultiplied(
+            (30.0 + 9.0 * hover_t) as u8,
+            (26.0 + 8.0 * hover_t) as u8,
+            (40.0 + 12.0 * hover_t) as u8,
+            244,
+        ),
         crate::config::ThemePreset::MidnightBlue => {
-            Color32::from_rgba_unmultiplied(15, 22, 42, (164.0 + 22.0 * hover_t) as u8)
+            Color32::from_rgba_unmultiplied(15, 22, 42, (158.0 + 24.0 * hover_t) as u8)
         }
         crate::config::ThemePreset::NordDark => {
             Color32::from_rgba_unmultiplied(33, 39, 54, (176.0 + 22.0 * hover_t) as u8)
         }
         crate::config::ThemePreset::RosePine => {
-            Color32::from_rgba_unmultiplied(30, 25, 44, (166.0 + 22.0 * hover_t) as u8)
+            Color32::from_rgba_unmultiplied(30, 25, 44, (158.0 + 24.0 * hover_t) as u8)
         }
         crate::config::ThemePreset::FlatMinimal => {
             Color32::from_rgba_unmultiplied(22, 24, 31, (222.0 + 16.0 * hover_t) as u8)
         }
         crate::config::ThemePreset::LiquidGlass => {
             let a = if effects {
-                (144.0 + 22.0 * hover_t) as u8
+                (132.0 + 28.0 * hover_t) as u8
             } else {
                 (220.0 + 16.0 * hover_t) as u8
             };
@@ -397,73 +707,44 @@ pub fn liquid_glass_card_shapes(
         Some(acc) => lerp_color(base_fill, with_alpha(acc, 0.24), 0.34 + 0.34 * hover_t),
         None => base_fill,
     };
-    shapes.push(egui::epaint::RectShape::filled(rect, cr, fill).into());
+    painter.rect_filled(rect, cr, fill);
 
-    // Subtle specular top highlight rim inside rounded corners for glass depth
+    // Subtle specular top highlight hairline inside rounded corners for calm studio depth
     if effects
         && !matches!(
             theme,
-            crate::config::ThemePreset::OledBlack | crate::config::ThemePreset::FlatMinimal
+            crate::config::ThemePreset::OledBlack
+                | crate::config::ThemePreset::FlatMinimal
+                | crate::config::ThemePreset::DeezerDark
         )
         && rect.width() > f32::from(eff_radius) * 2.5
     {
         let inset = f32::from(eff_radius).max(6.0);
-        shapes.push(Shape::line_segment(
+        let top_a = if light {
+            0.70 + 0.15 * hover_t
+        } else {
+            0.12 + 0.07 * hover_t
+        };
+        painter.line_segment(
             [
                 pos2(rect.left() + inset, rect.top() + 0.8),
                 pos2(rect.right() - inset, rect.top() + 0.8),
             ],
-            Stroke::new(1.0_f32, with_alpha(Color32::WHITE, 0.11 + 0.05 * hover_t)),
-        ));
+            Stroke::new(1.0_f32, with_alpha(Color32::WHITE, top_a)),
+        );
     }
 
     let rim = match accent {
-        Some(acc) => with_alpha(acc, 0.38 + 0.22 * hover_t),
-        None => glass(if effects { 0.11 + 0.06 * hover_t } else { 0.09 + 0.05 * hover_t }),
+        Some(acc) => with_alpha(acc, 0.42 + 0.24 * hover_t),
+        None if theme == crate::config::ThemePreset::DeezerDark => {
+            Color32::from_rgba_unmultiplied(162, 56, 255, (42.0 + 48.0 * hover_t) as u8)
+        }
+        None if light => {
+            Color32::from_rgba_unmultiplied(20, 24, 36, (18.0 + 22.0 * hover_t) as u8)
+        }
+        None => glass(if effects { 0.11 + 0.08 * hover_t } else { 0.09 + 0.05 * hover_t }),
     };
-    shapes.push(
-        egui::epaint::RectShape::stroke(rect, cr, Stroke::new(1.0_f32, rim), StrokeKind::Inside)
-            .into(),
-    );
-    shapes
-}
-
-/// Paints a sleek rounded Liquid Glass card (`Settings` blocks, dialogs, queue dock)
-/// with smooth hover elevation and clean uniform border.
-pub fn paint_liquid_glass_card(
-    painter: &Painter,
-    rect: Rect,
-    radius: u8,
-    hover_t: f32,
-    accent: Option<Color32>,
-) {
-    for shape in liquid_glass_card_shapes(rect, radius, hover_t, accent) {
-        painter.add(shape);
-    }
-}
-
-/// Wraps arbitrary content inside a properly measured Liquid Glass card (`Shape::Noop` slot
-/// filled with exact measured `resp.response.rect` after layout so tall cards never stretch or overlap).
-pub fn liquid_glass_card_frame<R>(
-    ui: &mut Ui,
-    radius: u8,
-    hover_t: f32,
-    accent: Option<Color32>,
-    margin: i8,
-    add_contents: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    let bg_idx = ui.painter().add(Shape::Noop);
-    let resp = egui::Frame::NONE
-        .fill(Color32::TRANSPARENT)
-        .inner_margin(egui::Margin::same(margin))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add_contents(ui)
-        });
-    let card_rect = resp.response.rect;
-    let shapes = liquid_glass_card_shapes(card_rect, radius, hover_t, accent);
-    ui.painter().set(bg_idx, Shape::Vec(shapes));
-    resp.inner
+    painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, rim), StrokeKind::Inside);
 }
 
 /// Paints a hairline divider inside Settings / Glass cards.
@@ -496,7 +777,10 @@ fn radial_glow(painter: &Painter, center: Pos2, rx: f32, ry: f32, color: Color32
 
 pub fn ambient_backdrop(painter: &Painter, screen: Rect, accent: Color32, brightness: f32) {
     let b = brightness.clamp(0.4, 1.6);
-    painter.rect_filled(screen, 0.0, BG_BASE);
+    let light = crate::ui::theme::is_light_theme();
+    painter.rect_filled(screen, 0.0, crate::ui::theme::ui_bg_base());
+    let g1_alpha = if light { (0.14 * b).min(0.24) } else { (0.24 * b).min(0.48) };
+    let g2_alpha = if light { (0.10 * b).min(0.18) } else { (0.16 * b).min(0.36) };
     radial_glow(
         painter,
         pos2(
@@ -505,7 +789,7 @@ pub fn ambient_backdrop(painter: &Painter, screen: Rect, accent: Color32, bright
         ),
         screen.width() * 0.52,
         screen.height() * 0.56,
-        with_alpha(accent, (0.24 * b).min(0.48)),
+        with_alpha(accent, g1_alpha),
     );
     let secondary = lerp_color(accent, Color32::from_rgb(76, 86, 200), 0.58);
     radial_glow(
@@ -516,12 +800,14 @@ pub fn ambient_backdrop(painter: &Painter, screen: Rect, accent: Color32, bright
         ),
         screen.width() * 0.44,
         screen.height() * 0.48,
-        with_alpha(secondary, (0.16 * b).min(0.36)),
+        with_alpha(secondary, g2_alpha),
     );
-    vgradient(painter, screen, shade(0.06), shade(0.42));
+    if !light {
+        vgradient(painter, screen, shade(0.06), shade(0.42));
+    }
 }
 
-const ARTWORK_VIEWPORT_BUFFER_Y: f32 = 220.0;
+const ARTWORK_VIEWPORT_BUFFER_Y: f32 = 360.0;
 
 pub fn paint_artwork(
     ui: &Ui,
@@ -530,24 +816,54 @@ pub fn paint_artwork(
     rect: Rect,
     radius: f32,
 ) {
-    // Only fetch/keep artwork within the visible scroll viewport plus ~1 row buffer above/below.
+    paint_artwork_alpha(ui, artwork, url, rect, radius, 1.0);
+}
+
+/// Paints rounded artwork with a smooth 220ms crossfade when a newly fetched cover finishes
+/// decoding (eliminating jarring pop-in during fast scrolling at ~0 KB RAM and 0% idle CPU).
+pub fn paint_artwork_alpha(
+    ui: &Ui,
+    artwork: &mut ArtworkCache,
+    url: Option<&str>,
+    rect: Rect,
+    radius: f32,
+    alpha_mul: f32,
+) {
     let buffered_rect = rect.expand2(vec2(0.0, ARTWORK_VIEWPORT_BUFFER_Y));
     if !ui.is_rect_visible(buffered_rect) {
         return;
     }
     let cr = CornerRadius::same(radius.round() as u8);
     let draw_visible = ui.is_rect_visible(rect);
+    let animate = crate::ui::theme::backdrop_effects_enabled();
     if let Some(u) = url {
-        if let Some(tex) = artwork.get_or_request(ui.ctx(), u) {
+        if let Some((tex, raw_fade)) = artwork.get_or_request_with_fade(ui.ctx(), u, 0.22) {
             if draw_visible {
+                let fade = if animate {
+                    if raw_fade < 1.0 {
+                        ui.ctx().request_repaint();
+                    }
+                    ease_out_cubic(raw_fade)
+                } else {
+                    1.0
+                };
+                let eff_a = (fade * alpha_mul).clamp(0.0, 1.0);
+                if eff_a < 0.995 {
+                    paint_music_placeholder(ui.ctx(), ui.painter(), rect, cr);
+                }
+                let tint = if eff_a >= 0.995 {
+                    Color32::WHITE
+                } else {
+                    Color32::from_white_alpha((eff_a * 255.0).round() as u8)
+                };
                 ui.painter().add(
-                    egui::epaint::RectShape::filled(rect, cr, Color32::WHITE)
+                    egui::epaint::RectShape::filled(rect, cr, tint)
                         .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
                 );
                 ui.painter().rect_stroke(
                     rect,
                     cr,
-                    Stroke::new(0.8_f32, glass(0.14)),
+                    Stroke::new(0.8_f32, glass(0.14 * eff_a)),
                     StrokeKind::Inside,
                 );
             }
@@ -587,8 +903,9 @@ pub fn paint_artwork_active(
     paint_music_placeholder(ui.ctx(), ui.painter(), rect, cr);
 }
 
-pub fn paint_artwork_hero(
-    ui: &Ui,
+pub fn paint_artwork_hero_on(
+    ctx: &egui::Context,
+    painter: &Painter,
     artwork: &mut ArtworkCache,
     url: Option<&str>,
     rect: Rect,
@@ -596,12 +913,12 @@ pub fn paint_artwork_hero(
 ) {
     let cr = CornerRadius::same(radius.round() as u8);
     if let Some(u) = url {
-        if let Some(tex) = artwork.get_or_request_hero(ui.ctx(), u) {
-            ui.painter().add(
+        if let Some(tex) = artwork.get_or_request_hero(ctx, u) {
+            painter.add(
                 egui::epaint::RectShape::filled(rect, cr, Color32::WHITE)
                     .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
             );
-            ui.painter().rect_stroke(
+            painter.rect_stroke(
                 rect,
                 cr,
                 Stroke::new(1.0_f32, glass(0.20)),
@@ -610,7 +927,7 @@ pub fn paint_artwork_hero(
             return;
         }
     }
-    paint_music_placeholder(ui.ctx(), ui.painter(), rect, cr);
+    paint_music_placeholder(ctx, painter, rect, cr);
 }
 
 pub fn paint_equalizer_bars(painter: &Painter, rect: Rect, time: f64, color: Color32) {
@@ -668,7 +985,7 @@ pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> 
         if primary {
             Color32::WHITE
         } else {
-            TEXT_PRIMARY
+            ui_text_primary()
         },
     );
     let size = galley.size() + vec2(28.0, 14.0);
@@ -708,7 +1025,7 @@ pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> 
         if primary {
             Color32::WHITE
         } else {
-            TEXT_PRIMARY
+            ui_text_primary()
         },
     );
     resp
@@ -719,7 +1036,7 @@ pub fn chip_toggle(ui: &mut Ui, label: &str, selected: bool, accent: Color32) ->
     let fg = if selected {
         Color32::WHITE
     } else {
-        TEXT_SECONDARY
+        ui_text_secondary()
     };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
     let size = galley.size() + vec2(22.0, 12.0);
@@ -745,7 +1062,11 @@ pub fn chip_toggle(ui: &mut Ui, label: &str, selected: bool, accent: Color32) ->
     ui.painter().galley(
         rect.center() - galley.size() * 0.5,
         galley,
-        lerp_color(TEXT_SECONDARY, Color32::WHITE, (h + s).min(1.0)),
+        lerp_color(
+            lerp_color(ui_text_secondary(), ui_text_primary(), h),
+            Color32::WHITE,
+            s,
+        ),
     );
     resp
 }
@@ -763,12 +1084,16 @@ pub fn toggle_switch(
         *on = !*on;
         changed = true;
     }
-    let t = ease_out_cubic(anim_bool(
+    let target = if *on { 1.0_f32 } else { 0.0_f32 };
+    let (raw_t, vel) = crate::ui::spring::spring_f32(
         ui.ctx(),
         Id::new(("motly_sw", id_salt)),
-        *on,
-        0.18,
-    ));
+        target,
+        460.0,
+        30.0,
+        0.002,
+    );
+    let t = raw_t.clamp(0.0, 1.0);
     let bg = lerp_color(glass(0.14), accent, t);
     ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
     ui.painter().rect_stroke(
@@ -777,17 +1102,23 @@ pub fn toggle_switch(
         Stroke::new(1.0_f32, glass(0.18)),
         StrokeKind::Inside,
     );
+    let vel_stretch = (vel.abs() * 0.025).min(0.14);
     let stretch = if resp.is_pointer_button_down_on() {
         1.15
     } else {
-        1.0
+        1.0 + vel_stretch
     };
     let knob_x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
-    ui.painter().rect_filled(
-        Rect::from_center_size(pos2(knob_x, rect.center().y), vec2(18.0 * stretch, 18.0)),
-        CornerRadius::same(9),
-        Color32::WHITE,
-    );
+    let knob_r = Rect::from_center_size(pos2(knob_x, rect.center().y), vec2(18.0 * stretch, 18.0));
+    ui.painter().rect_filled(knob_r, CornerRadius::same(9), Color32::WHITE);
+    if crate::ui::theme::is_light_theme() {
+        ui.painter().rect_stroke(
+            knob_r,
+            CornerRadius::same(9),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(18, 22, 34, 24)),
+            StrokeKind::Outside,
+        );
+    }
     changed
 }
 
@@ -811,7 +1142,7 @@ pub fn quality_pill(
             with_alpha(GREEN_GO, 0.38),
         )
     } else {
-        (TEXT_SECONDARY, with_alpha(accent, 0.12), glass(0.14))
+        (ui_text_secondary(), with_alpha(accent, 0.12), glass(0.14))
     };
     let galley = painter.layout_no_wrap(label.to_string(), bold(9.5), fg);
     let size = galley.size() + vec2(12.0, 6.0);
@@ -1136,14 +1467,14 @@ pub fn track_row_with_repost(
             accent,
         );
     } else if pointer_in_row {
-        paint_play(ui.painter(), num_center, 6.2, Color32::WHITE);
+        paint_play(ui.painter(), num_center, 6.2, ui_text_primary());
     } else {
         ui.painter().text(
             num_center,
             Align2::CENTER_CENTER,
             format!("{}", index + 1),
             regular(12.5),
-            if is_current { accent } else { TEXT_MUTED },
+            if is_current { accent } else { ui_text_muted() },
         );
     }
 
@@ -1196,14 +1527,14 @@ pub fn track_row_with_repost(
     let dur_text = format_duration_ms(track.duration_ms);
     let dur_galley = ui
         .painter()
-        .layout_no_wrap(dur_text, regular(12.5), TEXT_MUTED);
+        .layout_no_wrap(dur_text, regular(12.5), ui_text_muted());
     ui.painter().galley(
         pos2(
             dur_right - dur_galley.size().x,
             rect.center().y - dur_galley.size().y * 0.5,
         ),
         dur_galley,
-        TEXT_MUTED,
+        ui_text_muted(),
     );
 
     let (liked, likes_count) = effective_track_like(track);
@@ -1229,7 +1560,7 @@ pub fn track_row_with_repost(
         let heart_col = if liked {
             accent
         } else {
-            lerp_color(TEXT_MUTED, TEXT_PRIMARY, lh.max(h * 0.7))
+            lerp_color(ui_text_muted(), ui_text_primary(), lh.max(h * 0.7))
         };
         let heart_sz = if like_resp.is_pointer_button_down_on() {
             12.5
@@ -1273,7 +1604,7 @@ pub fn track_row_with_repost(
             ui.painter()
                 .circle_filled(extra_center, 13.0, glass(0.12 * eh));
         }
-        let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, eh);
+        let fg = lerp_color(ui_text_secondary(), ui_text_primary(), eh);
         paint_lucide(
             ui.ctx(),
             ui.painter(),
@@ -1295,7 +1626,7 @@ pub fn track_row_with_repost(
     // Track title & artist
     let text_x = art_rect.right() + 14.0;
     let text_max_w = (extra_rect.left() - text_x - 10.0).max(60.0);
-    let title_col = if is_current { accent } else { TEXT_PRIMARY };
+    let title_col = if is_current { accent } else { ui_text_primary() };
     let title_y = if compact {
         rect.center().y - 16.5
     } else {
@@ -1368,7 +1699,7 @@ pub fn track_row_with_repost(
             ui.painter().layout_no_wrap(
                 format!("  ·  {age}"),
                 regular(if compact { 11.5 } else { 12.0 }),
-                TEXT_MUTED,
+                ui_text_muted(),
             )
         });
     let age_w = age_galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
@@ -1383,14 +1714,14 @@ pub fn track_row_with_repost(
         pos2(text_x, artist_y),
         &track.artist,
         regular(if compact { 12.0 } else { 12.5 }),
-        TEXT_SECONDARY,
+        ui_text_secondary(),
         artist_max_w,
     );
     if show_age {
         if let Some(galley) = age_galley {
             let age_y = artist_rect.center().y - galley.size().y * 0.5;
             ui.painter()
-                .galley(pos2(artist_rect.right(), age_y), galley, TEXT_MUTED);
+                .galley(pos2(artist_rect.right(), age_y), galley, ui_text_muted());
         }
     }
     if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
@@ -1497,7 +1828,7 @@ pub fn playlist_card(
         pos2(text_x, art_rect.bottom() + 9.0),
         &playlist.title,
         semibold(13.5),
-        TEXT_PRIMARY,
+        ui_text_primary(),
         art_side - 4.0,
     );
     text_elided(
@@ -1505,7 +1836,7 @@ pub fn playlist_card(
         pos2(text_x, art_rect.bottom() + 28.0),
         &playlist_subtitle(lang, playlist.track_count, &playlist.creator),
         regular(12.0),
-        TEXT_SECONDARY,
+        ui_text_secondary(),
         art_side - 4.0,
     );
 
@@ -1578,6 +1909,28 @@ pub fn layout_mode_toggle(
         ),
     ];
 
+    let target_dx = match *layout {
+        TrackLayout::List => 2.0_f32,
+        TrackLayout::Grid => 32.0_f32,
+        TrackLayout::Wave => 62.0_f32,
+    };
+    let (pill_dx, pill_vel) = crate::ui::spring::spring_f32(
+        ui.ctx(),
+        ui.id().with("motly_layout_spring_x"),
+        target_dx,
+        420.0,
+        28.0,
+        0.15,
+    );
+    let stretch = (pill_vel.abs() * 0.004).min(5.0);
+    let inner_bounds = pill_r.shrink(2.0);
+    let active_pill = Rect::from_min_size(
+        pos2(pill_r.left() + pill_dx - stretch * 0.5, pill_r.top() + 2.0),
+        vec2(28.0 + stretch, 24.0),
+    )
+    .intersect(inner_bounds);
+    paint_luminous_tab_pill(ui.painter(), active_pill, 12, accent, 1.0, true);
+
     for (mode, id_key, icon_path, tip, dx) in segments {
         let seg_r = Rect::from_min_size(pos2(pill_r.left() + dx, pill_r.top() + 2.0), vec2(28.0, 24.0));
         let resp = ui
@@ -1585,10 +1938,7 @@ pub fn layout_mode_toggle(
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tip);
         let active = *layout == mode;
-        if active {
-            ui.painter()
-                .rect_filled(seg_r, CornerRadius::same(12), with_alpha(accent, 0.28));
-        } else if resp.hovered() {
+        if !active && resp.hovered() {
             ui.painter()
                 .rect_filled(seg_r, CornerRadius::same(12), glass(0.10));
         }
@@ -1598,7 +1948,15 @@ pub fn layout_mode_toggle(
             icon_path,
             seg_r.center(),
             13.5,
-            if active { Color32::WHITE } else { TEXT_SECONDARY },
+            if active {
+                if crate::ui::theme::is_light_theme() {
+                    accent
+                } else {
+                    Color32::WHITE
+                }
+            } else {
+                ui_text_secondary()
+            },
         );
         if resp.clicked() && *layout != mode {
             *layout = mode;
@@ -1722,7 +2080,7 @@ pub fn track_grid_card(
     let text_x = card_r.left();
     let text_w = width.max(60.0);
     let title_y = art_r.bottom() + 8.0;
-    let title_col = if is_current { accent } else { TEXT_PRIMARY };
+    let title_col = if is_current { accent } else { ui_text_primary() };
     text_elided(
         ui,
         pos2(text_x, title_y),
@@ -1735,7 +2093,7 @@ pub fn track_grid_card(
     let dur_str = format_duration_ms(track.duration_ms);
     let dur_g = ui
         .painter()
-        .layout_no_wrap(dur_str, regular(11.0), TEXT_MUTED);
+        .layout_no_wrap(dur_str, regular(11.0), ui_text_muted());
     let artist_y = title_y + 19.0;
     let artist_max_w = (text_w - dur_g.size().x - 8.0).max(40.0);
     let artist_r = Rect::from_min_size(pos2(text_x, artist_y), vec2(artist_max_w, 16.0));
@@ -1751,9 +2109,9 @@ pub fn track_grid_card(
             &track.artist,
             regular(12.0),
             if aresp.hovered() {
-                TEXT_PRIMARY
+                ui_text_primary()
             } else {
-                TEXT_SECONDARY
+                ui_text_secondary()
             },
             artist_max_w,
         );
@@ -1767,7 +2125,7 @@ pub fn track_grid_card(
             artist_r.min,
             &track.artist,
             regular(12.0),
-            TEXT_SECONDARY,
+            ui_text_secondary(),
             artist_max_w,
         );
     }
@@ -1775,7 +2133,7 @@ pub fn track_grid_card(
     ui.painter().galley(
         pos2(card_r.right() - dur_g.size().x, artist_y + 1.0),
         dur_g,
-        TEXT_MUTED,
+        ui_text_muted(),
     );
 
     // Playing subtle indicator pulse on active card
@@ -1915,7 +2273,9 @@ where
 {
     let (cols, card_w, gap, card_h) = track_grid_metrics(ui.available_width());
     let grid_rows = count.div_ceil(cols);
-    let total_rows = grid_rows + usize::from(load_more_label.is_some());
+    let load_more_row = usize::from(load_more_label.is_some());
+    // Extra trailing row gives clean bottom scroll clearance above the floating Player Bar capsule.
+    let total_rows = grid_rows + load_more_row + 1;
     let mut hit: Option<(usize, TrackRowAction)> = None;
     let mut load_more_clicked = false;
     let mut near_bottom = false;
@@ -1927,7 +2287,7 @@ where
             .auto_shrink([false, false])
             .show_rows(ui, card_h, total_rows, |ui, row_range| {
                 for row_idx in row_range {
-                    if row_idx == grid_rows {
+                    if row_idx == grid_rows && load_more_label.is_some() {
                         if let Some(label) = load_more_label {
                             ui.allocate_ui(vec2(ui.available_width(), card_h), |ui| {
                                 ui.add_space(12.0);
@@ -1940,6 +2300,10 @@ where
                                 });
                             });
                         }
+                        continue;
+                    }
+                    if row_idx >= grid_rows + load_more_row {
+                        let _ = ui.allocate_exact_size(vec2(1.0, card_h), Sense::hover());
                         continue;
                     }
                     let start = row_idx * cols;
@@ -2005,7 +2369,9 @@ where
     F: FnMut(usize) -> Option<(&'a Track, Option<&'a str>, Option<&'a str>)>,
 {
     let row_h = if compact { 48.0 } else { 58.0 };
-    let total_rows = count + usize::from(load_more_label.is_some());
+    let load_more_row = usize::from(load_more_label.is_some());
+    let clearance_rows = 2usize;
+    let total_rows = count + load_more_row + clearance_rows;
     let mut hit: Option<(usize, TrackRowAction)> = None;
     let mut load_more_clicked = false;
 
@@ -2014,7 +2380,7 @@ where
         .auto_shrink([false, false])
         .show_rows(ui, row_h, total_rows, |ui, row_range| {
             for row_idx in row_range {
-                if row_idx == count {
+                if row_idx == count && load_more_label.is_some() {
                     if let Some(label) = load_more_label {
                         ui.allocate_ui(vec2(ui.available_width(), row_h), |ui| {
                             ui.add_space(8.0);
@@ -2027,6 +2393,10 @@ where
                             });
                         });
                     }
+                    continue;
+                }
+                if row_idx >= count + load_more_row {
+                    let _ = ui.allocate_exact_size(vec2(1.0, row_h), Sense::hover());
                     continue;
                 }
                 if let Some((t, repost_badge, repost_by)) = get_item(row_idx) {
@@ -2244,13 +2614,13 @@ pub fn render_playlist_detail(
             LUCIDE_CHEVRON_LEFT,
             br.center(),
             16.0,
-            TEXT_PRIMARY,
+            ui_text_primary(),
         );
         if bresp.clicked() {
             act.back = true;
         }
         ui.add_space(6.0);
-        ui.label(display_rich_text(ui, back_label, semibold(13.5), TEXT_SECONDARY));
+        ui.label(display_rich_text(ui, back_label, semibold(13.5), ui_text_secondary()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if layout_mode_toggle(ui, track_layout, accent, lang) {
                 act.layout_changed = true;
@@ -2273,9 +2643,9 @@ pub fn render_playlist_detail(
                     s.playlist_badge
                 })
                 .font(semibold(10.5))
-                .color(TEXT_MUTED),
+                .color(ui_text_muted()),
             );
-            ui.label(display_rich_text(ui, &pl.title, bold(24.0), TEXT_PRIMARY));
+            ui.label(display_rich_text(ui, &pl.title, bold(24.0), ui_text_primary()));
             ui.horizontal(|ui| {
                 if let Some(cid) = pl.creator_id.filter(|&id| id > 0) {
                     let cresp = ui
@@ -2283,7 +2653,7 @@ pub fn render_playlist_detail(
                             egui::Label::new(
                                 egui::RichText::new(display_text(&pl.creator))
                                     .font(semibold(13.0))
-                                    .color(TEXT_SECONDARY),
+                                    .color(ui_text_secondary()),
                             )
                             .sense(Sense::click()),
                         )
@@ -2305,13 +2675,13 @@ pub fn render_playlist_detail(
                     ui.label(
                         egui::RichText::new(display_text(&pl.creator))
                             .font(regular(13.0))
-                            .color(TEXT_SECONDARY),
+                            .color(ui_text_secondary()),
                     );
                 }
                 ui.label(
                     egui::RichText::new(format!("·  {}", tracks_count(lang, pl.track_count)))
                         .font(regular(13.0))
-                        .color(TEXT_SECONDARY),
+                        .color(ui_text_secondary()),
                 );
             });
             ui.add_space(14.0);
@@ -2400,7 +2770,7 @@ pub fn render_playlist_detail(
                     paint_spinner(ui.painter(), r.center(), 9.0, time, accent);
                 });
             }
-            ui.add_space(20.0);
+            ui.add_space(crate::ui::player_bar::FLOATING_BAR_CLEARANCE);
         });
 
     act
@@ -2439,13 +2809,13 @@ pub fn empty_state(ui: &mut Ui, title: &str, subtitle: &str) {
         ui.label(
             egui::RichText::new(title)
                 .font(semibold(17.0))
-                .color(TEXT_PRIMARY),
+                .color(ui_text_primary()),
         );
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(subtitle)
                 .font(regular(13.5))
-                .color(TEXT_SECONDARY),
+                .color(ui_text_secondary()),
         );
     });
 }

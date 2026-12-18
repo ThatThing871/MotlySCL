@@ -223,6 +223,26 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
+/// Returns `(month, day)` in UTC (`1..=12`, `1..=31`) using zero external dependencies.
+pub fn today_month_day() -> (u32, u32) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    month_day_from_unix_secs(secs)
+}
+
+fn month_day_from_unix_secs(secs: i64) -> (u32, u32) {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (m as u32, d as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +319,6 @@ mod tests {
             .as_deref(),
             Some("2 năm trước")
         );
+        assert_eq!(month_day_from_unix_secs(base), (3, 15));
     }
 }

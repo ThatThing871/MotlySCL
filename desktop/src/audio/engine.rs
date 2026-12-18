@@ -156,7 +156,6 @@ struct ActiveSource {
     part_path: Option<PathBuf>,
     duration_secs: f64,
     base_offset_secs: f64,
-    last_wall_pos_secs: f64,
     prefer_hq: bool,
     cache_limit_mb: u64,
     client: Option<SoundCloudClient>,
@@ -167,6 +166,36 @@ struct ActiveSource {
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Atomic song/wall playback position anchor shared between `audio-watcher` and live UI snapshots.
+#[derive(Clone, Copy, Default)]
+struct PositionClock {
+    song_secs: f64,
+    last_wall_secs: f64,
+}
+
+impl PositionClock {
+    fn reset(&mut self, song_secs: f64) {
+        self.song_secs = song_secs.max(0.0);
+        self.last_wall_secs = 0.0;
+    }
+
+    fn peek(&self, wall_secs: f64, dur: f64, speed: f32) -> f64 {
+        let next = advance_song_position(self.song_secs, self.last_wall_secs, wall_secs, speed);
+        if dur > 0.0 {
+            next.min(dur)
+        } else {
+            next
+        }
+    }
+
+    fn advance(&mut self, wall_secs: f64, dur: f64, speed: f32) -> f64 {
+        let clamped = self.peek(wall_secs, dur, speed);
+        self.song_secs = clamped;
+        self.last_wall_secs = wall_secs;
+        clamped
+    }
 }
 
 /// Computes updated song position given wall-clock playback elapsed delta and active playback speed.
@@ -239,7 +268,7 @@ pub struct AudioEngine {
     ab_loop: Arc<Mutex<AbLoopRange>>,
     automix_badge: Arc<Mutex<Option<AutoMixBadge>>>,
     active: Arc<Mutex<Option<ActiveSource>>>,
-    position_secs: Arc<Mutex<f64>>,
+    position_clock: Arc<Mutex<PositionClock>>,
     pending_seek: Arc<Mutex<Option<(u64, Instant)>>>,
     has_track: Arc<AtomicBool>,
     ended_notified: Arc<AtomicBool>,
@@ -533,7 +562,7 @@ impl AudioEngine {
             ab_loop: Arc::new(Mutex::new(None)),
             automix_badge: Arc::new(Mutex::new(None)),
             active: Arc::new(Mutex::new(None)),
-            position_secs: Arc::new(Mutex::new(0.0)),
+            position_clock: Arc::new(Mutex::new(PositionClock::default())),
             pending_seek: Arc::new(Mutex::new(None)),
             has_track: Arc::new(AtomicBool::new(false)),
             ended_notified: Arc::new(AtomicBool::new(false)),
@@ -589,7 +618,7 @@ impl AudioEngine {
         current_req: Option<PlayTrackRequest>,
     ) -> Result<Option<u64>, String> {
         let resume_pos = if current_req.is_some() {
-            *lock_unpoisoned(&self.position_secs)
+            self.snapshot().position_secs
         } else {
             0.0
         };
@@ -728,6 +757,7 @@ impl AudioEngine {
                             if !engine.device_suspended.load(Ordering::Acquire)
                                 && started.elapsed() >= Duration::from_secs(AUDIO_IDLE_SUSPEND_SECS)
                             {
+                                engine.clear_prefetch();
                                 let _ = engine.audio_tx.send(AudioThreadCmd::Suspend);
                                 idle_since = None;
                             }
@@ -754,6 +784,7 @@ impl AudioEngine {
                             if !engine.device_suspended.load(Ordering::Acquire)
                                 && started.elapsed() >= Duration::from_secs(AUDIO_IDLE_SUSPEND_SECS)
                             {
+                                engine.clear_prefetch();
                                 let _ = engine.audio_tx.send(AudioThreadCmd::Suspend);
                                 idle_since = None;
                             }
@@ -774,6 +805,7 @@ impl AudioEngine {
                         if !engine.device_suspended.load(Ordering::Acquire)
                             && started.elapsed() >= Duration::from_secs(AUDIO_IDLE_SUSPEND_SECS)
                         {
+                            engine.clear_prefetch();
                             let _ = engine.audio_tx.send(AudioThreadCmd::Suspend);
                             idle_since = None;
                         }
@@ -833,27 +865,12 @@ impl AudioEngine {
                     }
 
                     let speed = *lock_unpoisoned(&engine.speed);
-                    let updated_song_secs = {
-                        let cur_song = *lock_unpoisoned(&engine.position_secs);
-                        let (last_wall, dur) = {
-                            let mut active = lock_unpoisoned(&engine.active);
-                            if let Some(ref mut act) = *active {
-                                let prev_wall = act.last_wall_pos_secs;
-                                act.last_wall_pos_secs = wall_secs;
-                                (prev_wall, act.duration_secs)
-                            } else {
-                                (wall_secs, 0.0)
-                            }
-                        };
-                        let next_pos = advance_song_position(cur_song, last_wall, wall_secs, speed);
-                        let clamped = if dur > 0.0 {
-                            next_pos.min(dur)
-                        } else {
-                            next_pos
-                        };
-                        *lock_unpoisoned(&engine.position_secs) = clamped;
-                        clamped
-                    };
+                    let dur = lock_unpoisoned(&engine.active)
+                        .as_ref()
+                        .map(|a| a.duration_secs)
+                        .unwrap_or(0.0);
+                    let updated_song_secs = lock_unpoisoned(&engine.position_clock)
+                        .advance(wall_secs, dur, speed);
 
                     let pos_ms = (updated_song_secs * 1000.0) as u64;
                     if playing {
@@ -969,7 +986,6 @@ impl AudioEngine {
     ) {
         self.suppress_ended();
         self.abort_active_live();
-        self.clear_loading_if(generation);
         {
             let mut guard = lock_unpoisoned(&self.player);
             if let Some(old) = guard.take() {
@@ -994,9 +1010,10 @@ impl AudioEngine {
         if let Some(part) = stale_part {
             self.remove_part_file_with_retry(part);
         }
-        *lock_unpoisoned(&self.position_secs) = initial_pos_secs;
-        self.has_track.store(true, Ordering::Relaxed);
+        lock_unpoisoned(&self.position_clock).reset(initial_pos_secs);
+        self.has_track.store(true, Ordering::Release);
         self.ended_notified.store(false, Ordering::Relaxed);
+        self.clear_loading_if(generation);
     }
 
     fn reload_on_current_device(&self) {
@@ -1015,7 +1032,7 @@ impl AudioEngine {
                 .as_ref()
                 .map(|pl| pl.is_paused())
                 .unwrap_or(false);
-            let pos = *lock_unpoisoned(&self.position_secs);
+            let pos = lock_unpoisoned(&self.position_clock).song_secs;
             (src, pos, paused)
         };
 
@@ -1026,9 +1043,8 @@ impl AudioEngine {
                 self.suppress_ended();
                 if let Some(ref mut act) = *lock_unpoisoned(&self.active) {
                     act.base_offset_secs = applied_seek;
-                    act.last_wall_pos_secs = 0.0;
                 }
-                *lock_unpoisoned(&self.position_secs) = applied_seek;
+                lock_unpoisoned(&self.position_clock).reset(applied_seek);
                 let mut guard = lock_unpoisoned(&self.player);
                 if let Some(old) = guard.take() {
                     old.stop();
@@ -1121,7 +1137,27 @@ impl AudioEngine {
 
     pub fn set_speed(&self, speed: f32) {
         let clamped = speed.clamp(0.5, 2.0);
-        *lock_unpoisoned(&self.speed) = clamped;
+        let dur = lock_unpoisoned(&self.active)
+            .as_ref()
+            .map(|a| a.duration_secs)
+            .unwrap_or(0.0);
+        let wall_opt = lock_unpoisoned(&self.player)
+            .as_ref()
+            .filter(|p| !p.empty())
+            .map(|p| p.get_pos().as_secs_f64());
+        let old_speed = {
+            let mut s = lock_unpoisoned(&self.speed);
+            let prev = *s;
+            *s = clamped;
+            prev
+        };
+        if let Some(wall_secs) = wall_opt {
+            let seek_or_load = self.loading_gen.load(Ordering::Acquire) != 0
+                || lock_unpoisoned(&self.pending_seek).is_some();
+            if !seek_or_load {
+                lock_unpoisoned(&self.position_clock).advance(wall_secs, dur, old_speed);
+            }
+        }
         self.time_pitch.set_speed(clamped);
     }
 
@@ -1222,7 +1258,7 @@ impl AudioEngine {
                 self.remove_part_file_with_retry(part);
             }
         }
-        *lock_unpoisoned(&self.position_secs) = clean_start;
+        lock_unpoisoned(&self.position_clock).reset(clean_start);
         self.has_track.store(false, Ordering::Release);
         self.ended_notified.store(false, Ordering::Relaxed);
 
@@ -1270,7 +1306,6 @@ impl AudioEngine {
                                     part_path: None,
                                     duration_secs: dur,
                                     base_offset_secs: applied_seek,
-                                    last_wall_pos_secs: 0.0,
                                     prefer_hq: req.prefer_hq,
                                     cache_limit_mb: req.cache_limit_mb,
                                     client: Some(client),
@@ -1362,7 +1397,7 @@ impl AudioEngine {
             if let Some(old) = lock_unpoisoned(&self.player).take() {
                 old.stop();
             }
-            *lock_unpoisoned(&self.position_secs) = src.duration_secs;
+            lock_unpoisoned(&self.position_clock).reset(src.duration_secs);
             self.ended_notified.store(false, Ordering::Relaxed);
             // Fire the normal ended routing (tray/headless vs UI) after the
             // suppress window so the queue advances exactly like natural end.
@@ -1388,7 +1423,7 @@ impl AudioEngine {
         let sgen = self.seek_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.suppress_ended();
         *lock_unpoisoned(&self.pending_seek) = Some((sgen, Instant::now()));
-        *lock_unpoisoned(&self.position_secs) = clamped;
+        lock_unpoisoned(&self.position_clock).reset(clamped);
         self.ended_notified.store(false, Ordering::Relaxed);
         self.wake_watcher();
 
@@ -1437,7 +1472,6 @@ impl AudioEngine {
                             part_path: None,
                             duration_secs: src.duration_secs,
                             base_offset_secs: applied_seek,
-                            last_wall_pos_secs: 0.0,
                             prefer_hq: src.prefer_hq,
                             cache_limit_mb: src.cache_limit_mb,
                             client: Some(client),
@@ -1670,7 +1704,6 @@ impl AudioEngine {
                                         part_path: Some(part_path.clone()),
                                         duration_secs: dur,
                                         base_offset_secs: committed_origin,
-                                        last_wall_pos_secs: 0.0,
                                         prefer_hq,
                                         cache_limit_mb,
                                         client: Some(client.clone()),
@@ -1821,7 +1854,6 @@ impl AudioEngine {
                                         .then_some(part_path),
                                     duration_secs: dur,
                                     base_offset_secs: origin,
-                                    last_wall_pos_secs: 0.0,
                                     prefer_hq,
                                     cache_limit_mb,
                                     client: Some(client.clone()),
@@ -1978,7 +2010,7 @@ impl AudioEngine {
                 self.remove_part_file_with_retry(part);
             }
         }
-        *lock_unpoisoned(&self.position_secs) = 0.0;
+        lock_unpoisoned(&self.position_clock).reset(0.0);
     }
 
     pub fn stop(&self) {
@@ -2630,7 +2662,6 @@ impl AudioEngine {
                 part_path: in_part_path,
                 duration_secs: effective_in_dur,
                 base_offset_secs: plan.in_start_secs,
-                last_wall_pos_secs: 0.0,
                 prefer_hq: hint.prefer_hq,
                 cache_limit_mb: hint.cache_limit_mb,
                 client: Some(hint.client.clone()),
@@ -2902,7 +2933,7 @@ impl AudioEngine {
                 engine.remove_part_file_with_retry(part);
             }
 
-            *lock_unpoisoned(&engine.position_secs) = applied_seek;
+            lock_unpoisoned(&engine.position_clock).reset(applied_seek);
             *lock_unpoisoned(&engine.ab_loop) = None;
             engine.has_track.store(true, Ordering::Release);
             engine.ended_notified.store(false, Ordering::Relaxed);
@@ -3106,15 +3137,28 @@ impl AudioEngine {
                 ..PlaybackSnapshot::default()
             };
         }
-        let is_playing = lock_unpoisoned(&self.player)
-            .as_ref()
-            .map(|p| !p.is_paused() && !p.empty())
-            .unwrap_or(false);
-        let position_secs = *lock_unpoisoned(&self.position_secs);
         let duration_secs = lock_unpoisoned(&self.active)
             .as_ref()
             .map(|a| a.duration_secs)
             .unwrap_or(0.0);
+        let (is_playing, live_wall_secs) = match lock_unpoisoned(&self.player).as_ref() {
+            Some(p) if !p.empty() => (!p.is_paused(), Some(p.get_pos().as_secs_f64())),
+            _ => (false, None),
+        };
+        let seek_or_load = self.loading_gen.load(Ordering::Acquire) != 0
+            || lock_unpoisoned(&self.pending_seek)
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(900));
+        let position_secs = if is_playing && !seek_or_load {
+            if let Some(wall_secs) = live_wall_secs {
+                let speed = *lock_unpoisoned(&self.speed);
+                lock_unpoisoned(&self.position_clock).peek(wall_secs, duration_secs, speed)
+            } else {
+                lock_unpoisoned(&self.position_clock).song_secs
+            }
+        } else {
+            lock_unpoisoned(&self.position_clock).song_secs
+        };
         let ab_loop = *lock_unpoisoned(&self.ab_loop);
         let automix_badge = {
             let mut guard = lock_unpoisoned(&self.automix_badge);
@@ -3169,6 +3213,24 @@ mod tests {
         assert!(!is_player_mixer_stale(true, true, false, true, 1, 2));
         assert!(!is_player_mixer_stale(true, true, false, false, 2, 2));
         assert!(is_player_mixer_stale(true, true, false, false, 1, 2));
+    }
+
+    #[test]
+    fn position_clock_peeks_live_progress_monotonically_between_watcher_ticks() {
+        let mut clock = PositionClock::default();
+        clock.reset(30.0);
+        // Live UI peek between 450ms watcher ticks tracks exact hardware wall delta
+        let live_1 = clock.peek(0.016, 180.0, 1.0);
+        let live_2 = clock.peek(0.032, 180.0, 1.0);
+        assert!((live_1 - 30.016).abs() < 1e-6);
+        assert!(live_2 > live_1);
+        // Watcher advances anchor at 450ms; subsequent peek stays continuous
+        let anchored = clock.advance(0.450, 180.0, 1.0);
+        assert!((anchored - 30.450).abs() < 1e-6);
+        let after_speed = clock.peek(0.550, 180.0, 1.5);
+        assert!((after_speed - 30.600).abs() < 1e-6);
+        // Never steps backward if a stale wall sample arrives
+        assert!((clock.peek(0.400, 180.0, 1.0) - anchored).abs() < 1e-6);
     }
 
     #[test]

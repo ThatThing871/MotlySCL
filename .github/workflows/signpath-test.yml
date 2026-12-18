@@ -116,7 +116,7 @@ jobs:
             throw 'Could not extract package version from desktop\Cargo.toml'
           }
           $appVersion = $versionMatch.Matches[0].Groups[1].Value
-          if ($appVersion -notmatch '^\d+\.\d+\.\d+$') {
+          if ($appVersion -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
             throw "Invalid package version in desktop\Cargo.toml: '$appVersion'"
           }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"

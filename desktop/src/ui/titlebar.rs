@@ -14,7 +14,12 @@ use egui::{
 };
 
 use crate::i18n::{tr, Language};
-use crate::ui::theme::{anim_bool, glass, lerp_color, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::ui::icons::{paint_lucide, LUCIDE_PIP};
+use crate::ui::theme::{
+    anim_bool, glass, is_light_theme, lerp_color, ui_text_primary, ui_text_secondary,
+    TEXT_SECONDARY,
+};
+use crate::ui::widgets::soft_shadow;
 
 static WINDOW_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 
@@ -35,10 +40,10 @@ const EDGE: f32 = 8.0;
 #[cfg(not(target_os = "windows"))]
 const CORNER: f32 = 20.0;
 
-/// Width reserved at the top-right corner for the 3 custom window control buttons.
+/// Width reserved at the top-right corner for the custom floating window controls pill.
 pub fn right_controls_width(frameless: bool) -> f32 {
     if frameless {
-        3.0 * BTN_W + 2.0 * BTN_GAP + 14.0
+        4.0 * BTN_W + 3.0 * BTN_GAP + 20.0
     } else {
         0.0
     }
@@ -79,22 +84,34 @@ pub fn drag_area(ui: &Ui, rect: Rect, id_salt: &str, frameless: bool) {
     }
 }
 
-/// Renders sleek custom minimize / maximize-restore / close buttons in a subtle
-/// top-right curved notch over the foreground layer.
-pub fn render_window_controls(ctx: &egui::Context, frameless: bool, lang: Language) {
+/// Renders sleek custom (optional miniplayer +) minimize / maximize-restore / close buttons
+/// in a PureTune-style floating pill over the foreground layer.
+/// Returns `true` when the optional top-right Miniplayer button is clicked.
+pub fn render_window_controls(
+    ctx: &egui::Context,
+    frameless: bool,
+    now_playing_open: bool,
+    enable_miniplayer: bool,
+    lang: Language,
+) -> bool {
     if !frameless {
-        return;
+        return false;
     }
+    let mut toggle_miniplayer = false;
     let s = tr(lang);
     let screen = ctx.content_rect();
     let maximized = is_window_maximized();
-    let total_w = 3.0 * BTN_W + 2.0 * BTN_GAP + 12.0;
+    let show_mini = enable_miniplayer && !now_playing_open;
+    let btn_count = if show_mini { 4.0 } else { 3.0 };
+    let total_w = btn_count * BTN_W + (btn_count - 1.0) * BTN_GAP + 14.0;
     let notch_h = BTN_H + 8.0;
-    let inset = 10.0;
+    let inset = 12.0;
     let notch_rect = Rect::from_min_max(
         pos2(screen.right() - total_w - inset, screen.top() + inset),
         pos2(screen.right() - inset, screen.top() + inset + notch_h),
     );
+
+    let light = is_light_theme() && !now_playing_open;
 
     egui::Area::new(Id::new("motly_window_controls"))
         .order(egui::Order::Foreground)
@@ -103,37 +120,78 @@ pub fn render_window_controls(ctx: &egui::Context, frameless: bool, lang: Langua
             ui.set_clip_rect(screen);
             ui.allocate_rect(notch_rect, Sense::hover());
             let p = ui.painter();
-            p.rect_filled(
-                notch_rect,
-                CornerRadius {
-                    nw: 0,
-                    ne: 20,
-                    sw: 14,
-                    se: 0,
-                },
-                glass(0.05),
-            );
-
-            let start_x = notch_rect.right() - 6.0 - (3.0 * BTN_W + 2.0 * BTN_GAP);
-            let top_y = notch_rect.top() + 4.0;
-            let specs = [
-                (BtnKind::Minimize, s.win_minimize),
-                if maximized {
-                    (BtnKind::Restore, s.win_restore)
+            let pill_cr = CornerRadius::same(18);
+            if !now_playing_open {
+                if light {
+                    soft_shadow(p, notch_rect, 18.0, 10.0, 0.10);
+                    p.rect_filled(
+                        notch_rect,
+                        pill_cr,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 234),
+                    );
+                    p.rect_stroke(
+                        notch_rect,
+                        pill_cr,
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(18, 22, 34, 24)),
+                        StrokeKind::Inside,
+                    );
                 } else {
-                    (BtnKind::Maximize, s.win_maximize)
-                },
-                (BtnKind::Close, s.win_close),
-            ];
+                    p.rect_filled(
+                        notch_rect,
+                        pill_cr,
+                        Color32::from_rgba_unmultiplied(24, 26, 36, 176),
+                    );
+                    p.rect_stroke(
+                        notch_rect,
+                        pill_cr,
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+
+            let start_x = notch_rect.left() + 7.0;
+            let top_y = notch_rect.top() + 4.0;
+            let mini_tip = crate::i18n::keys(match lang {
+                Language::Vietnamese => "Chế độ Miniplayer (Ctrl+M)",
+                Language::German => "Miniplayer (Ctrl+M)",
+                Language::Russian => "Мини-плеер (Ctrl+M)",
+                Language::Spanish => "Minireproductor (Ctrl+M)",
+                Language::ChineseSimplified => "迷你播放器 (Ctrl+M)",
+                Language::English => "Miniplayer (Ctrl+M)",
+            });
+
+            let mut specs: Vec<(BtnKind, &str)> = Vec::with_capacity(4);
+            if show_mini {
+                specs.push((BtnKind::Miniplayer, mini_tip.as_ref()));
+            }
+            specs.push((BtnKind::Minimize, s.win_minimize));
+            specs.push(if maximized {
+                (BtnKind::Restore, s.win_restore)
+            } else {
+                (BtnKind::Maximize, s.win_maximize)
+            });
+            specs.push((BtnKind::Close, s.win_close));
+
+            let base_fg = if now_playing_open {
+                TEXT_SECONDARY
+            } else {
+                ui_text_secondary()
+            };
+            let active_fg = if now_playing_open {
+                Color32::WHITE
+            } else {
+                ui_text_primary()
+            };
 
             for (idx, (kind, tip)) in specs.into_iter().enumerate() {
                 let r = Rect::from_min_size(
                     pos2(start_x + idx as f32 * (BTN_W + BTN_GAP), top_y),
                     vec2(BTN_W, BTN_H),
                 );
-                let hit = r;
                 let resp = ui
-                    .interact(hit, Id::new(("motly_win_btn", idx)), Sense::click())
+                    .interact(r, Id::new(("motly_win_btn", kind as u8)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(tip);
                 let h = anim_bool(ctx, resp.id.with("h"), resp.hovered(), 0.10);
                 let down = resp.is_pointer_button_down_on();
@@ -145,18 +203,24 @@ pub fn render_window_controls(ctx: &egui::Context, frameless: bool, lang: Langua
                         Color32::from_rgb(0xE8, 0x11, 0x23)
                     };
                     if h > 0.01 {
-                        p.rect_filled(r, CornerRadius::same(7), red.gamma_multiply(h));
+                        p.rect_filled(r, CornerRadius::same(12), red.gamma_multiply(h));
                     }
-                    lerp_color(TEXT_SECONDARY, Color32::WHITE, h)
+                    lerp_color(base_fg, Color32::WHITE, h)
                 } else {
                     if h > 0.01 {
-                        p.rect_filled(
-                            r,
-                            CornerRadius::same(7),
-                            glass(if down { 0.18 } else { 0.12 } * h),
-                        );
+                        let hover_bg = if now_playing_open {
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                (if down { 42.0 } else { 28.0 } * h) as u8,
+                            )
+                        } else {
+                            glass(if down { 0.16 } else { 0.10 } * h)
+                        };
+                        p.rect_filled(r, CornerRadius::same(12), hover_bg);
                     }
-                    lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, h)
+                    lerp_color(base_fg, active_fg, h)
                 };
 
                 let px = 1.0 / ctx.pixels_per_point();
@@ -167,8 +231,11 @@ pub fn render_window_controls(ctx: &egui::Context, frameless: bool, lang: Langua
                     )
                 };
                 let c = snap(r.center());
-                let stroke = Stroke::new(1.1_f32, fg);
+                let stroke = Stroke::new(1.15_f32, fg);
                 match kind {
+                    BtnKind::Miniplayer => {
+                        paint_lucide(ctx, p, LUCIDE_PIP, r.center(), 14.0, fg);
+                    }
                     BtnKind::Minimize => {
                         p.line_segment([c + vec2(-5.0, 0.5), c + vec2(5.0, 0.5)], stroke);
                     }
@@ -205,6 +272,7 @@ pub fn render_window_controls(ctx: &egui::Context, frameless: bool, lang: Langua
 
                 if resp.clicked() {
                     match kind {
+                        BtnKind::Miniplayer => toggle_miniplayer = true,
                         BtnKind::Minimize => {
                             ctx.send_viewport_cmd(ViewportCommand::Minimized(true))
                         }
@@ -219,6 +287,8 @@ pub fn render_window_controls(ctx: &egui::Context, frameless: bool, lang: Langua
                 }
             }
         });
+
+    toggle_miniplayer
 }
 
 /// Invisible 8-way resize hit borders around a frameless window (disabled when maximized).
@@ -287,9 +357,11 @@ pub fn handle_resize_edges(ctx: &egui::Context, frameless: bool) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum BtnKind {
-    Minimize,
-    Maximize,
-    Restore,
-    Close,
+    Miniplayer = 0,
+    Minimize = 1,
+    Maximize = 2,
+    Restore = 3,
+    Close = 4,
 }

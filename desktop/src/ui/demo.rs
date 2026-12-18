@@ -598,41 +598,53 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
             LyricLine {
                 time_secs: 50.76,
                 text: "Tell me what you hate about me".to_string(),
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 54.06,
                 text: "Whatever it is, I'm sorry".to_string(),
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 64.02,
                 text: "I know I can be dramatic".to_string(),
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 67.29,
                 text: "But everybody said we had it".to_string(),
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 76.44,
                 text: "I'm coming to terms with a broken heart".to_string(),
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 79.48,
                 text: "I guess that sometimes good things fall apart".to_string(),
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 89.43,
                 text: "When you said it was real, guess I really did believe you".to_string(),
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 92.82,
                 text: "Did you fake how you feel when we parked down by the river?".to_string(),
+                words: Vec::new(),
             },
         ],
         plain: None,
         instrumental: false,
+        source: Some("LRCLib".to_string()),
     });
 
     let theme_preset = match std::env::var("MOTLY_DEMO_THEME").ok().as_deref() {
+        Some("pearl") | Some("light") => ThemePreset::ApplePearlLight,
+        Some("apple") => ThemePreset::AppleMusicDark,
+        Some("deezer") => ThemePreset::DeezerDark,
         Some("oled") => ThemePreset::OledBlack,
         Some("midnight") => ThemePreset::MidnightBlue,
         Some("nord") => ThemePreset::NordDark,
@@ -642,6 +654,8 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
     };
     let backdrop_style = if theme_preset == ThemePreset::OledBlack {
         BackdropStyle::Oled
+    } else if theme_preset == ThemePreset::DeezerDark {
+        BackdropStyle::SolidDark
     } else {
         BackdropStyle::Kawarp
     };

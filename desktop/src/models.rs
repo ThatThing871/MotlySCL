@@ -511,5 +511,14 @@ pub enum AppEvent {
     },
     CastFirewallHint,
     WrappedExported(Result<std::path::PathBuf, String>),
+    OutputDevicesLoaded {
+        gen: u64,
+        devices: Vec<String>,
+    },
+    CacheStatsLoaded {
+        gen: u64,
+        bytes: u64,
+        tracks: usize,
+    },
     AudioEnded,
 }

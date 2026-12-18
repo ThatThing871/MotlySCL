@@ -1047,6 +1047,7 @@ impl MotlyApp {
                         self.lyrics_error = None;
                         self.lyrics_busy = false;
                         self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
+                        crate::ui::lyrics_view::clear_lyrics_cache(&self.egui_ctx);
                         if self.config.enable_lyrics && self.show_lyrics {
                             self.trigger_lyrics();
                         }
@@ -1189,6 +1190,17 @@ impl MotlyApp {
                             let msg = wrapped_export_failed_toast(self.config.language, &err);
                             self.show_toast(ctx, ToastKind::Error, msg);
                         }
+                    }
+                }
+                AppEvent::OutputDevicesLoaded { gen, devices } => {
+                    if gen == self.output_devices_gen && self.active_tab == NavTab::Settings {
+                        self.output_devices = devices;
+                    }
+                }
+                AppEvent::CacheStatsLoaded { gen, bytes, tracks } => {
+                    if gen == self.cache_stats_gen {
+                        self.cache_bytes = bytes;
+                        self.cache_tracks = tracks;
                     }
                 }
                 AppEvent::AudioEnded => {

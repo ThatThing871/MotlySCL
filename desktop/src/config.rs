@@ -137,9 +137,9 @@ impl ArtworkMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackLayout {
-    #[default]
     List,
     Grid,
+    #[default]
     Wave,
 }
 
@@ -154,11 +154,17 @@ pub enum ThemePreset {
     NordDark,
     RosePine,
     FlatMinimal,
+    DeezerDark,
+    ApplePearlLight,
+    AppleMusicDark,
 }
 
 impl ThemePreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::LiquidGlass,
+        Self::ApplePearlLight,
+        Self::AppleMusicDark,
+        Self::DeezerDark,
         Self::OledBlack,
         Self::MidnightBlue,
         Self::NordDark,
@@ -174,6 +180,9 @@ impl ThemePreset {
             Self::NordDark => 3,
             Self::RosePine => 4,
             Self::FlatMinimal => 5,
+            Self::DeezerDark => 6,
+            Self::ApplePearlLight => 7,
+            Self::AppleMusicDark => 8,
         }
     }
 
@@ -184,31 +193,46 @@ impl ThemePreset {
             3 => Self::NordDark,
             4 => Self::RosePine,
             5 => Self::FlatMinimal,
+            6 => Self::DeezerDark,
+            7 => Self::ApplePearlLight,
+            8 => Self::AppleMusicDark,
             _ => Self::LiquidGlass,
         }
     }
 
     pub fn label(self, lang: Language) -> &'static str {
         match (lang, self) {
-            (Language::Vietnamese, Self::LiquidGlass) => "Kính mờ (Mặc định)",
+            (Language::Vietnamese, Self::LiquidGlass) => "Kính lỏng Tối (Mặc định)",
+            (Language::Vietnamese, Self::ApplePearlLight) => "Apple Pearl Sáng (PureTune)",
+            (Language::Vietnamese, Self::AppleMusicDark) => "Apple Music Nhung tối",
+            (Language::Vietnamese, Self::DeezerDark) => "Deezer Đậm sắc nét",
             (Language::Vietnamese, Self::OledBlack) => "OLED Đen sâu",
             (Language::Vietnamese, Self::MidnightBlue) => "Xanh đêm Midnight",
             (Language::Vietnamese, Self::NordDark) => "Xám lạnh Nord",
             (Language::Vietnamese, Self::RosePine) => "Tím trầm Rosé Pine",
             (Language::Vietnamese, Self::FlatMinimal) => "Phẳng tối giản",
+            (Language::German, Self::ApplePearlLight) => "Apple Pearl Hell",
             (Language::German, Self::OledBlack) => "OLED Tiefschwarz",
             (Language::German, Self::FlatMinimal) => "Flach Minimal",
+            (Language::Russian, Self::ApplePearlLight) => "Apple Pearl Светлая",
             (Language::Russian, Self::OledBlack) => "OLED Чёрный",
             (Language::Russian, Self::FlatMinimal) => "Плоский минимализм",
+            (Language::Spanish, Self::ApplePearlLight) => "Apple Pearl Claro",
             (Language::Spanish, Self::OledBlack) => "OLED Negro puro",
             (Language::Spanish, Self::FlatMinimal) => "Plano minimalista",
-            (Language::ChineseSimplified, Self::LiquidGlass) => "液态玻璃",
+            (Language::ChineseSimplified, Self::LiquidGlass) => "液态玻璃 · 暗色",
+            (Language::ChineseSimplified, Self::ApplePearlLight) => "液态玻璃 · 浅色 (PureTune)",
+            (Language::ChineseSimplified, Self::AppleMusicDark) => "Apple Music 深绒",
+            (Language::ChineseSimplified, Self::DeezerDark) => "Deezer 深邃暗黑",
             (Language::ChineseSimplified, Self::OledBlack) => "OLED 纯黑",
             (Language::ChineseSimplified, Self::MidnightBlue) => "午夜深蓝",
             (Language::ChineseSimplified, Self::NordDark) => "北欧极寒 Nord",
             (Language::ChineseSimplified, Self::RosePine) => "玫瑰松 Rosé Pine",
             (Language::ChineseSimplified, Self::FlatMinimal) => "极简扁平",
-            (_, Self::LiquidGlass) => "Liquid Glass",
+            (_, Self::LiquidGlass) => "Liquid Glass Dark",
+            (_, Self::ApplePearlLight) => "Apple Pearl Light",
+            (_, Self::AppleMusicDark) => "Apple Music Velvet",
+            (_, Self::DeezerDark) => "Deezer Dark",
             (_, Self::OledBlack) => "OLED Pitch Black",
             (_, Self::MidnightBlue) => "Midnight Navy",
             (_, Self::NordDark) => "Nord Arctic",
@@ -410,6 +434,8 @@ pub struct AppConfig {
     pub normalize_volume: bool,
     #[serde(default)]
     pub show_remaining_time: bool,
+    #[serde(default = "default_true")]
+    pub karaoke_lyrics: bool,
 
     // Appearance & Language
     #[serde(default)]
@@ -438,10 +464,19 @@ pub struct AppConfig {
     pub check_updates_on_startup: bool,
     #[serde(default)]
     pub dismissed_update_tag: Option<String>,
+    /// Show the zero-RAM What's New / Changelog comparison modal once after updating.
+    #[serde(default = "default_true")]
+    pub show_changelog_on_update: bool,
+    /// Last seen release stamp (`<pkg>@<changelog_head>`) so What's New appears once per update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_version: Option<String>,
 
     // Modular Performance & Feature Toggles (all default ON; disabled features stay OFF across restarts)
     #[serde(default = "default_true")]
     pub enable_backdrop_effects: bool,
+    /// Real OpenGL Apple HIG Liquid Glass backdrop refraction shader (<= 2.6 MiB VRAM; freed on Tray/OFF).
+    #[serde(default = "default_true")]
+    pub enable_liquid_glass_shader: bool,
     #[serde(default)]
     pub artwork_mode: ArtworkMode,
     #[serde(default = "default_true")]
@@ -480,9 +515,14 @@ pub struct AppConfig {
     // Discord Rich Presence
     #[serde(default)]
     pub discord_client_id: Option<String>,
+
+    /// Per-track manual lyrics sync offsets in seconds (LRU-capped at 128 tracks, ~2 KB max).
+    /// Positive shifts lyrics earlier (when lyrics lag behind vocals); negative shifts later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lyrics_offsets: Vec<(u64, f32)>,
 }
 
-pub const PERF_FEATURE_COUNT: usize = 17;
+pub const PERF_FEATURE_COUNT: usize = 18;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -502,6 +542,7 @@ struct LegacyFeatureFlags {
 impl AppConfig {
     pub fn apply_ultra_lite(&mut self) {
         self.enable_backdrop_effects = false;
+        self.enable_liquid_glass_shader = false;
         self.artwork_mode = ArtworkMode::NowPlayingOnly;
         self.enable_cjk_fonts = false;
         self.enable_eq = false;
@@ -522,6 +563,7 @@ impl AppConfig {
 
     pub fn restore_all_features(&mut self) {
         self.enable_backdrop_effects = true;
+        self.enable_liquid_glass_shader = true;
         self.artwork_mode = ArtworkMode::Full;
         self.enable_cjk_fonts = true;
         self.enable_eq = true;
@@ -543,6 +585,7 @@ impl AppConfig {
     pub fn disabled_feature_count(&self) -> usize {
         [
             !self.enable_backdrop_effects,
+            !self.enable_liquid_glass_shader,
             self.artwork_mode != ArtworkMode::Full,
             !self.enable_cjk_fonts,
             !self.enable_eq,
@@ -567,6 +610,32 @@ impl AppConfig {
 
     pub fn is_ultra_lite(&self) -> bool {
         self.disabled_feature_count() == PERF_FEATURE_COUNT
+    }
+
+    pub fn lyrics_offset_for(&self, track_id: u64) -> f32 {
+        self.lyrics_offsets
+            .iter()
+            .rev()
+            .find(|&&(id, _)| id == track_id)
+            .map(|&(_, off)| off.clamp(-30.0, 30.0))
+            .unwrap_or(0.0)
+    }
+
+    pub fn set_lyrics_offset(&mut self, track_id: u64, offset_secs: f32) {
+        self.lyrics_offsets.retain(|&(id, _)| id != track_id);
+        let clean = if offset_secs.is_finite() {
+            (offset_secs.clamp(-30.0, 30.0) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        if clean.abs() >= 0.01 {
+            self.lyrics_offsets.push((track_id, clean));
+            const MAX_OFFSETS: usize = 128;
+            if self.lyrics_offsets.len() > MAX_OFFSETS {
+                let excess = self.lyrics_offsets.len() - MAX_OFFSETS;
+                self.lyrics_offsets.drain(0..excess);
+            }
+        }
     }
 }
 
@@ -593,21 +662,25 @@ impl Default for AppConfig {
             transition_secs: 5.0,
             normalize_volume: false,
             show_remaining_time: false,
+            karaoke_lyrics: true,
             language: Language::default(),
             theme_preset: ThemePreset::LiquidGlass,
             backdrop_style: BackdropStyle::Kawarp,
             bg_brightness: 1.0,
             accent_mode: AccentMode::Dynamic,
             compact_rows: false,
-            track_layout: TrackLayout::List,
+            track_layout: TrackLayout::Wave,
             frameless_titlebar: default_frameless(),
             close_to_tray: default_close_to_tray(),
-            sidebar_collapsed: false,
+            sidebar_collapsed: true,
             window_size: None,
             window_maximized: false,
             check_updates_on_startup: true,
             dismissed_update_tag: None,
+            show_changelog_on_update: true,
+            last_seen_version: None,
             enable_backdrop_effects: true,
+            enable_liquid_glass_shader: true,
             artwork_mode: ArtworkMode::Full,
             enable_cjk_fonts: true,
             enable_eq: true,
@@ -625,6 +698,7 @@ impl Default for AppConfig {
             enable_playback_progress: true,
             enable_bookmarks: true,
             discord_client_id: None,
+            lyrics_offsets: Vec::new(),
         }
     }
 }
@@ -1785,6 +1859,7 @@ mod tests {
         assert_eq!(recovered.oauth_session_id, None);
         // Existing legacy configs default to all features enabled
         assert!(recovered.enable_backdrop_effects);
+        assert!(recovered.enable_liquid_glass_shader);
         assert_eq!(recovered.artwork_mode, ArtworkMode::Full);
         assert!(recovered.enable_cjk_fonts);
         assert!(recovered.enable_eq);
@@ -1822,6 +1897,7 @@ mod tests {
 
         let reloaded = AppConfig::load_from(&path);
         assert!(!reloaded.enable_backdrop_effects);
+        assert!(!reloaded.enable_liquid_glass_shader);
         assert_eq!(reloaded.artwork_mode, ArtworkMode::Off);
         assert!(!reloaded.enable_cjk_fonts);
         assert!(!reloaded.enable_eq);
@@ -1954,10 +2030,10 @@ mod tests {
     }
 
     #[test]
-    fn track_layout_defaults_to_list_and_round_trips_grid_and_wave() {
+    fn track_layout_defaults_to_wave_and_round_trips_list_and_grid() {
         let mut cfg = AppConfig::default();
-        assert_eq!(cfg.track_layout, TrackLayout::List);
-        for layout in [TrackLayout::Grid, TrackLayout::Wave] {
+        assert_eq!(cfg.track_layout, TrackLayout::Wave);
+        for layout in [TrackLayout::List, TrackLayout::Grid] {
             cfg.track_layout = layout;
             let json = serde_json::to_string(&cfg).unwrap();
             let parsed = AppConfig::parse_from_str(&json).unwrap();
@@ -2166,5 +2242,25 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lyrics_offsets_clamps_clears_zero_and_caps_lru() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.lyrics_offset_for(42), 0.0);
+
+        cfg.set_lyrics_offset(42, 1.75);
+        assert!((cfg.lyrics_offset_for(42) - 1.75).abs() < 1e-4);
+
+        cfg.set_lyrics_offset(42, 0.0);
+        assert_eq!(cfg.lyrics_offset_for(42), 0.0);
+        assert!(cfg.lyrics_offsets.is_empty());
+
+        for id in 1..=140u64 {
+            cfg.set_lyrics_offset(id, 0.5);
+        }
+        assert_eq!(cfg.lyrics_offsets.len(), 128);
+        assert_eq!(cfg.lyrics_offset_for(1), 0.0);
+        assert!((cfg.lyrics_offset_for(140) - 0.5).abs() < 1e-4);
     }
 }
