@@ -112,22 +112,24 @@ irm https://motlysuana.org/install.ps1 | iex
 ## Screenshots
 
 <p align="center">
-  <img src="docs/showcase-features.png" alt="MotlySCL views: Library, Discover, Playlist Importer, Synced Lyrics, Artist Profile, Equalizer" width="100%" />
+  <img src="docs/showcase-features.png" alt="MotlySCL feature showcase: Apple Pearl Light, Cover Focus Living Light, 9 Themes GLSL, Wave Stream, 10-Band EQ, Up Next AutoMix, Discord Rich Presence, In-App Changelog Compare, and Floating Miniplayer" width="100%" />
 </p>
 
 <details>
-<summary>Full-resolution screenshots (10 views)</summary>
+<summary>Full-resolution screenshots (12 views)</summary>
 
-- **Liked Tracks & Waveform Seekbar:** [docs/preview-library.png](docs/preview-library.png)
-- **Discover Charts & Recommended Playlists:** [docs/preview-discover.png](docs/preview-discover.png)
-- **Playlists & Playlist Importer:** [docs/preview-import.png](docs/preview-import.png)
-- **Now Playing & Queue:** [docs/preview-nowplaying.png](docs/preview-nowplaying.png)
-- **Synced Lyrics (`LRCLib`):** [docs/preview-lyrics.png](docs/preview-lyrics.png)
-- **Quick Audio Controls:** [docs/preview-overlays.png](docs/preview-overlays.png)
-- **Queue & Recently Played Drawer:** [docs/preview-queue.png](docs/preview-queue.png)
-- **Artist Profile:** [docs/preview-profile.png](docs/preview-profile.png)
-- **10-Band Equalizer:** [docs/preview-equalizer.png](docs/preview-equalizer.png)
-- **Performance & Ultra-Lite Toggles:** [docs/preview-performance.png](docs/preview-performance.png)
+- **Discover & Liquid Glass Home:** [docs/preview-discover.png](docs/preview-discover.png)
+- **Now Playing — Giant Karaoke Lyrics (`32×32` Living Light):** [docs/preview-lyrics.png](docs/preview-lyrics.png)
+- **Now Playing — Cover Focus (`32×32` Living Light):** [docs/preview-nowplaying.png](docs/preview-nowplaying.png)
+- **Liked Tracks (Wave Layout & Infinite Scroll):** [docs/preview-library.png](docs/preview-library.png)
+- **Artist Profile (`Apple Pearl Light`):** [docs/preview-profile.png](docs/preview-profile.png)
+- **9 Native Themes & Liquid Glass Optical Shader:** [docs/preview-appearance.png](docs/preview-appearance.png)
+- **10-Band RBJ Equalizer:** [docs/preview-equalizer.png](docs/preview-equalizer.png)
+- **Up Next Queue & AutoMix:** [docs/preview-queue.png](docs/preview-queue.png)
+- **Quick Audio Controls Popover:** [docs/preview-overlays.png](docs/preview-overlays.png)
+- **Playlists & Multi-Platform Importer:** [docs/preview-import.png](docs/preview-import.png)
+- **Performance & 18 Ultra-Lite Toggles:** [docs/preview-performance.png](docs/preview-performance.png)
+- **In-App What's New & Version Comparison:** [docs/preview-changelog.png](docs/preview-changelog.png)
 
 </details>
 

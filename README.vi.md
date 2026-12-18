@@ -112,22 +112,24 @@ irm https://motlysuana.org/install.ps1 | iex
 ## Hình ảnh giao diện
 
 <p align="center">
-  <img src="docs/showcase-features.png" alt="Các màn hình MotlySCL: Thư viện, Khám phá, Nhập Playlist, Lời bài hát, Trang nghệ sĩ, Equalizer" width="100%" />
+  <img src="docs/showcase-features.png" alt="Tổng hợp tính năng MotlySCL: Apple Pearl Sáng, Cover Focus Living Light, 9 Theme GLSL, Sóng nhạc Wave, Equalizer 10 dải, Hàng đợi AutoMix, Discord Rich Presence, So sánh Changelog và Miniplayer nổi" width="100%" />
 </p>
 
 <details>
-<summary>Ảnh chụp độ phân giải gốc (10 màn hình)</summary>
+<summary>Ảnh chụp độ phân giải gốc (12 màn hình)</summary>
 
-- **Bài hát đã thích & Thanh sóng âm:** [docs/preview-library.png](docs/preview-library.png)
-- **Bảng xếp hạng Discover & Playlist gợi ý:** [docs/preview-discover.png](docs/preview-discover.png)
-- **Playlist & Trình nhập Playlist:** [docs/preview-import.png](docs/preview-import.png)
-- **Màn hình Đang phát & Hàng đợi:** [docs/preview-nowplaying.png](docs/preview-nowplaying.png)
-- **Lời bài hát đồng bộ (`LRCLib`):** [docs/preview-lyrics.png](docs/preview-lyrics.png)
-- **Bảng điều chỉnh âm thanh nhanh:** [docs/preview-overlays.png](docs/preview-overlays.png)
-- **Ngăn Hàng đợi & Nghe gần đây:** [docs/preview-queue.png](docs/preview-queue.png)
-- **Trang nghệ sĩ:** [docs/preview-profile.png](docs/preview-profile.png)
-- **Equalizer 10 dải tần:** [docs/preview-equalizer.png](docs/preview-equalizer.png)
-- **Cài đặt Hiệu năng & Chế độ Siêu nhẹ:** [docs/preview-performance.png](docs/preview-performance.png)
+- **Trang chủ Discover & Kính lỏng Liquid Glass:** [docs/preview-discover.png](docs/preview-discover.png)
+- **Now Playing — Lời Karaoke phóng lớn (`Living Light 32×32`):** [docs/preview-lyrics.png](docs/preview-lyrics.png)
+- **Now Playing — Cover Focus (`Living Light 32×32`):** [docs/preview-nowplaying.png](docs/preview-nowplaying.png)
+- **Bài hát đã thích (Chế độ Wave & Cuộn vô hạn):** [docs/preview-library.png](docs/preview-library.png)
+- **Trang nghệ sĩ (`Apple Pearl Light`):** [docs/preview-profile.png](docs/preview-profile.png)
+- **9 Chủ đề & Shader Kính lỏng quang học (GLSL):** [docs/preview-appearance.png](docs/preview-appearance.png)
+- **Equalizer 10 dải tần (RBJ):** [docs/preview-equalizer.png](docs/preview-equalizer.png)
+- **Hàng đợi Up Next & AutoMix BPM:** [docs/preview-queue.png](docs/preview-queue.png)
+- **Bảng điều chỉnh âm thanh nhanh (Quick Audio):** [docs/preview-overlays.png](docs/preview-overlays.png)
+- **Playlist & Trình nhập Playlist đa nền tảng:** [docs/preview-import.png](docs/preview-import.png)
+- **Cài đặt Hiệu năng & 18 công tắc Siêu nhẹ:** [docs/preview-performance.png](docs/preview-performance.png)
+- **Hộp thoại Có gì mới & So sánh Bản cũ vs Bản mới:** [docs/preview-changelog.png](docs/preview-changelog.png)
 
 </details>
 
