@@ -1237,37 +1237,15 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                         };
 
                         if let Some((tip_str, raw_x, alpha_k)) = tip_data {
-                            let g = ui.painter().layout_no_wrap(
+                            paint_seek_hover_pill(
+                                &over,
                                 tip_str,
-                                semibold(11.5),
-                                Color32::WHITE,
+                                raw_x,
+                                dock.top() - 12.0,
+                                seek_left,
+                                seek_right,
+                                alpha_k * bar_alpha,
                             );
-                            let tip_w = g.size().x + 16.0;
-                            let tip_h = g.size().y + 8.0;
-                            let min_x = seek_left + tip_w * 0.5;
-                            let max_x = seek_right - tip_w * 0.5;
-                            let tip_x = if min_x <= max_x {
-                                raw_x.clamp(min_x, max_x)
-                            } else {
-                                (seek_left + seek_right) * 0.5
-                            };
-                            let bg = Rect::from_center_size(
-                                pos2(tip_x, dock.top() - 12.0),
-                                vec2(tip_w, tip_h),
-                            );
-                            soft_shadow(&over, bg, 8.0, 12.0, 0.36 * alpha_k * bar_alpha);
-                            over.rect_filled(
-                                bg,
-                                CornerRadius::same(8),
-                                with_alpha(GLASS_MODAL, 0.94 * alpha_k * bar_alpha),
-                            );
-                            over.rect_stroke(
-                                bg,
-                                CornerRadius::same(8),
-                                Stroke::new(1.0_f32, glass(0.18 * alpha_k * bar_alpha)),
-                                StrokeKind::Inside,
-                            );
-                            over.galley(bg.center() - g.size() * 0.5, g, Color32::WHITE);
                         }
                     }
                 } else {
@@ -1285,6 +1263,46 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
         });
 
     action
+}
+
+/// Draws a floating seek-bar timestamp pill clamped horizontally within
+/// `[clamp_left, clamp_right]`.
+pub(crate) fn paint_seek_hover_pill(
+    painter: &egui::Painter,
+    tip_str: String,
+    raw_x: f32,
+    center_y: f32,
+    clamp_left: f32,
+    clamp_right: f32,
+    alpha: f32,
+) {
+    if alpha <= 0.001 {
+        return;
+    }
+    let g = painter.layout_no_wrap(tip_str, semibold(11.5), Color32::WHITE);
+    let tip_w = g.size().x + 16.0;
+    let tip_h = g.size().y + 8.0;
+    let min_x = clamp_left + tip_w * 0.5;
+    let max_x = clamp_right - tip_w * 0.5;
+    let tip_x = if min_x <= max_x {
+        raw_x.clamp(min_x, max_x)
+    } else {
+        (clamp_left + clamp_right) * 0.5
+    };
+    let bg = Rect::from_center_size(pos2(tip_x, center_y), vec2(tip_w, tip_h));
+    soft_shadow(painter, bg, 8.0, 12.0, 0.36 * alpha);
+    painter.rect_filled(
+        bg,
+        CornerRadius::same(8),
+        with_alpha(GLASS_MODAL, 0.94 * alpha),
+    );
+    painter.rect_stroke(
+        bg,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, glass(0.18 * alpha)),
+        StrokeKind::Inside,
+    );
+    painter.galley(bg.center() - g.size() * 0.5, g, Color32::WHITE);
 }
 
 #[allow(clippy::too_many_arguments)]

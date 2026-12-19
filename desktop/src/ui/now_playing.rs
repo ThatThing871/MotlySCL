@@ -28,6 +28,7 @@ use crate::ui::icons::{
     LUCIDE_TRASH, LUCIDE_VOLUME_HIGH, LUCIDE_VOLUME_LOW, LUCIDE_VOLUME_MUTE,
 };
 use crate::ui::lyrics_view::{render_lyrics_column, LyricsColumnProps};
+use crate::ui::player_bar::paint_seek_hover_pill;
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, format_duration_secs, glass, lerp_color, regular, semibold,
     spring_scale, with_alpha, with_dark_surface, AMBER_PREVIEW, TEXT_MUTED, TEXT_PRIMARY,
@@ -1255,7 +1256,7 @@ fn paint_np_scrubber(
             .circle_filled(pos2(bar_r.left() + fill_w, bar_y), 5.5 * sh, Color32::WHITE);
     }
 
-    if duration > 0.0 {
+    if duration > 0.0 && rect.width() > 0.0 {
         if let Some(p) = resp.interact_pointer_pos() {
             let t = ((p.x - bar_r.left()) / rect.width()).clamp(0.0, 1.0) as f64 * duration;
             if resp.dragged_by(egui::PointerButton::Primary) {
@@ -1264,6 +1265,30 @@ fn paint_np_scrubber(
             if resp.drag_stopped_by(egui::PointerButton::Primary) || resp.clicked() {
                 *props.drag_seek = None;
                 action.seek_secs = Some(t);
+            }
+        }
+        if sh > 0.02 {
+            let ptr_pos = if resp.dragged_by(egui::PointerButton::Primary) {
+                resp.interact_pointer_pos()
+            } else {
+                resp.hover_pos()
+            };
+            if let Some(hp) = ptr_pos {
+                let hover_t =
+                    ((hp.x - bar_r.left()) / rect.width()).clamp(0.0, 1.0) as f64 * duration;
+                let over = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    Id::new("motly_np_seek_over"),
+                ));
+                paint_seek_hover_pill(
+                    &over,
+                    format_duration_secs(hover_t),
+                    hp.x,
+                    bar_r.top() - 16.0,
+                    bar_r.left(),
+                    bar_r.right(),
+                    sh,
+                );
             }
         }
     }
