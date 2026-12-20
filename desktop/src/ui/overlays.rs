@@ -11,14 +11,18 @@ use egui::{
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
+use crate::audio::bass_boost::BassBoostPreset;
 use crate::audio::eq::PRESETS;
+use crate::audio::space_reverb::SpaceReverbPreset;
 use crate::audio::SleepTimerStatus;
 use crate::bookmarks::{
     active_bookmark_at, format_bookmark_span, format_timestamp_ms, TrackBookmark,
 };
 use crate::cast::{CastConnectionState, CastDevice};
 use crate::config::{AppConfig, TransitionMode};
-use crate::i18n::{eq_preset_label, sleep_remaining_label, tr, Language};
+use crate::i18n::{
+    bass_preset_label, eq_preset_label, reverb_preset_label, sleep_remaining_label, tr, Language,
+};
 use crate::models::Track;
 use crate::ui::icons::{
     paint_lucide, LUCIDE_BOOKMARK, LUCIDE_CAST, LUCIDE_CHECK, LUCIDE_COPY, LUCIDE_EDIT,
@@ -40,6 +44,8 @@ use crate::ui::widgets::{
 pub struct QuickAudioAction {
     pub close: bool,
     pub eq_changed: bool,
+    pub bass_boost_changed: bool,
+    pub space_reverb_changed: bool,
     pub speed_changed: Option<f32>,
     pub transition_changed: bool,
     pub normalize_changed: Option<bool>,
@@ -242,6 +248,96 @@ pub fn render_quick_audio_popover(
                                         props.config.eq_gains = preset_gains;
                                         props.config.eq_enabled = preset_name != "Flat";
                                         act.eq_changed = true;
+                                        act.config_changed = true;
+                                    }
+                                }
+                            });
+                            drew_audio_section = true;
+                        }
+
+                        if props.config.enable_bass_boost {
+                            if drew_audio_section {
+                                card_divider(ui);
+                            }
+                            ui.label(
+                                egui::RichText::new("Punchy Bass")
+                                    .font(semibold(12.5))
+                                    .color(ui_text_secondary()),
+                            );
+                            ui.add_space(4.0);
+                            let cur_bass = props.config.bass_boost.matching_preset();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                                for preset in BassBoostPreset::ALL {
+                                    let active = cur_bass == Some(preset);
+                                    if chip_toggle(
+                                        ui,
+                                        bass_preset_label(lang, preset),
+                                        active,
+                                        props.accent,
+                                    )
+                                    .clicked()
+                                    {
+                                        props.config.bass_boost = preset.default_config();
+                                        act.bass_boost_changed = true;
+                                        act.config_changed = true;
+                                    }
+                                }
+                            });
+                            drew_audio_section = true;
+                        }
+
+                        if props.config.enable_space_reverb {
+                            if drew_audio_section {
+                                card_divider(ui);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Space Reverb")
+                                        .font(semibold(12.5))
+                                        .color(ui_text_secondary()),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let can_freeze =
+                                            props.config.space_reverb.is_effectively_active();
+                                        ui.add_enabled_ui(can_freeze, |ui| {
+                                            if chip_toggle(
+                                                ui,
+                                                "❄ Freeze",
+                                                props.config.space_reverb.freeze,
+                                                props.accent,
+                                            )
+                                            .clicked()
+                                            {
+                                                props.config.space_reverb.freeze =
+                                                    !props.config.space_reverb.freeze;
+                                                act.space_reverb_changed = true;
+                                            }
+                                        });
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            let cur_rev = props.config.space_reverb.matching_preset();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                                for preset in SpaceReverbPreset::QUICK_PRESETS {
+                                    let active = cur_rev == Some(preset);
+                                    if chip_toggle(
+                                        ui,
+                                        reverb_preset_label(lang, preset),
+                                        active,
+                                        props.accent,
+                                    )
+                                    .clicked()
+                                    {
+                                        let keep_freeze = preset != SpaceReverbPreset::Off
+                                            && props.config.space_reverb.freeze;
+                                        props.config.space_reverb = preset.default_config();
+                                        props.config.space_reverb.freeze = keep_freeze;
+                                        act.space_reverb_changed = true;
                                         act.config_changed = true;
                                     }
                                 }

@@ -24,6 +24,7 @@ use crate::i18n::{
 };
 use crate::models::{LoginBrowserTab, SettingsTab, User};
 use crate::presence::discord::DEFAULT_DISCORD_APP_ID;
+use crate::ui::audio_fx_view::{render_bass_boost_card, render_space_reverb_card};
 use crate::ui::icons::{
     paint_brand_mark, paint_lucide, LUCIDE_AUDIO_LINES, LUCIDE_COMPASS, LUCIDE_LAYOUT_GRID,
     LUCIDE_PLAYLISTS, LUCIDE_REFRESH, LUCIDE_SLIDERS, LUCIDE_SPEAKER, LUCIDE_USER,
@@ -73,6 +74,8 @@ pub struct SettingsAction {
     pub config_changed: bool,
     pub language_changed: bool,
     pub eq_changed: bool,
+    pub bass_boost_changed: bool,
+    pub space_reverb_changed: bool,
     pub speed_changed: Option<f32>,
     pub pitch_changed: Option<f32>,
     pub transition_changed: bool,
@@ -112,7 +115,10 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
     let lang = props.config.language;
     let s = tr(lang);
 
-    if *props.active_tab == SettingsTab::Equalizer && !props.config.enable_eq {
+    let any_audio_fx_enabled = props.config.enable_eq
+        || props.config.enable_bass_boost
+        || props.config.enable_space_reverb;
+    if *props.active_tab == SettingsTab::Equalizer && !any_audio_fx_enabled {
         *props.active_tab = SettingsTab::Audio;
     }
 
@@ -124,7 +130,7 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
         LUCIDE_SPEAKER,
         Color32::from_rgb(255, 55, 95),
     ));
-    if props.config.enable_eq {
+    if any_audio_fx_enabled {
         categories.push((
             SettingsTab::Equalizer,
             s.tab_equalizer,
@@ -446,7 +452,10 @@ fn render_settings_detail_scroll(
                     props.accent,
                 ),
                 SettingsTab::Equalizer => {
-                    if props.config.enable_eq {
+                    if props.config.enable_eq
+                        || props.config.enable_bass_boost
+                        || props.config.enable_space_reverb
+                    {
                         render_equalizer_tab(
                             ui,
                             action,
@@ -1201,6 +1210,7 @@ fn render_equalizer_tab(
     let s = tr(lang);
 
     // ── 10-Band Graphic Equalizer ────────────────────────────────────────────
+    if config.enable_eq {
     section_card(ui, s.eq_title, s.eq_sub, |ui| {
         if setting_toggle_row(ui, "eq_enabled", s.eq_enable, "", &mut config.eq_enabled, accent) {
             action.eq_changed = true;
@@ -1525,6 +1535,15 @@ fn render_equalizer_tab(
             paint_bands(ui);
         }
     });
+    }
+
+    if config.enable_bass_boost {
+        render_bass_boost_card(ui, action, config, accent);
+    }
+
+    if config.enable_space_reverb {
+        render_space_reverb_card(ui, action, config, accent);
+    }
 }
 
 fn render_appearance_tab(

@@ -6,12 +6,17 @@
 //! Keeps tracks on SoundCloud at consistent perceived loudness (-14 dBFS RMS target)
 //! without modifying samples when disabled (`enabled == false` = bit-exact passthrough, 0% overhead).
 
+#[cfg(test)]
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
+#[cfg(test)]
 use rodio::source::SeekError;
+#[cfg(test)]
 use rodio::Source;
 
 const TARGET_RMS: f32 = 0.20;
@@ -36,49 +41,59 @@ impl LoudnessParams {
     }
 }
 
-/// Real-time RMS automatic gain control + soft peak ceiling wrapping any `rodio::Source`.
-pub struct LoudnessSource<S: Source> {
-    inner: S,
-    params: Arc<LoudnessParams>,
-    channels: usize,
-    sample_rate: u32,
+/// Shared per-sample RMS automatic gain controller core reused by both `LoudnessSource`
+/// and the unified `MasterFxSource` pipeline.
+pub(crate) struct LoudnessAgc {
     rms_sq: f32,
     gain: f32,
     env_alpha: f32,
     attack_alpha: f32,
     release_alpha: f32,
-    cached_enabled: bool,
-    check_counter: u8,
 }
 
-impl<S: Source> LoudnessSource<S> {
-    pub fn new(inner: S, params: Arc<LoudnessParams>) -> Self {
-        let channels = inner.channels().get().max(1) as usize;
-        let sample_rate = inner.sample_rate().get().max(8_000);
-        let rate_samples = (sample_rate as usize * channels) as f32;
+impl LoudnessAgc {
+    pub(crate) fn new(sample_rate: u32, channels: usize) -> Self {
+        let rate_samples = (sample_rate.max(8_000) as usize * channels.max(1)) as f32;
         // ~300 ms RMS integration window, ~40 ms attack (duck fast), ~1200 ms release (gentle boost)
         let env_alpha = (1.0 / (0.30 * rate_samples)).clamp(1e-5, 0.01);
         let attack_alpha = (1.0 / (0.04 * rate_samples)).clamp(1e-5, 0.02);
         let release_alpha = (1.0 / (1.20 * rate_samples)).clamp(1e-6, 0.005);
-        let cached_enabled = params.is_enabled();
-
         Self {
-            inner,
-            params,
-            channels,
-            sample_rate,
             rms_sq: TARGET_RMS * TARGET_RMS,
             gain: 1.0,
             env_alpha,
             attack_alpha,
             release_alpha,
-            cached_enabled,
-            check_counter: 0,
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.rms_sq = TARGET_RMS * TARGET_RMS;
+        self.gain = 1.0;
+    }
+
     #[inline]
-    fn soft_limit(x: f32) -> f32 {
+    pub(crate) fn process_sample(&mut self, s: f32) -> f32 {
+        self.rms_sq += self.env_alpha * (s * s - self.rms_sq);
+        let rms = self.rms_sq.max(0.0).sqrt();
+
+        let target_gain = if rms > MIN_SIGNAL_RMS {
+            (TARGET_RMS / rms).clamp(MIN_GAIN, MAX_GAIN)
+        } else {
+            1.0
+        };
+
+        let alpha = if target_gain < self.gain {
+            self.attack_alpha
+        } else {
+            self.release_alpha
+        };
+        self.gain += alpha * (target_gain - self.gain);
+        s * self.gain
+    }
+
+    #[inline]
+    pub(crate) fn soft_limit(x: f32) -> f32 {
         let ax = x.abs();
         if ax <= CEILING {
             x
@@ -91,6 +106,38 @@ impl<S: Source> LoudnessSource<S> {
     }
 }
 
+/// Real-time RMS automatic gain control + soft peak ceiling wrapping any `rodio::Source`.
+#[cfg(test)]
+pub struct LoudnessSource<S: Source> {
+    inner: S,
+    params: Arc<LoudnessParams>,
+    channels: usize,
+    sample_rate: u32,
+    agc: LoudnessAgc,
+    cached_enabled: bool,
+    check_counter: u8,
+}
+
+#[cfg(test)]
+impl<S: Source> LoudnessSource<S> {
+    pub fn new(inner: S, params: Arc<LoudnessParams>) -> Self {
+        let channels = inner.channels().get().max(1) as usize;
+        let sample_rate = inner.sample_rate().get().max(8_000);
+        let cached_enabled = params.is_enabled();
+
+        Self {
+            inner,
+            params,
+            channels,
+            sample_rate,
+            agc: LoudnessAgc::new(sample_rate, channels),
+            cached_enabled,
+            check_counter: 0,
+        }
+    }
+}
+
+#[cfg(test)]
 impl<S: Source> Iterator for LoudnessSource<S> {
     type Item = f32;
 
@@ -111,26 +158,11 @@ impl<S: Source> Iterator for LoudnessSource<S> {
             return Some(s);
         }
 
-        self.rms_sq += self.env_alpha * (s * s - self.rms_sq);
-        let rms = self.rms_sq.max(0.0).sqrt();
-
-        let target_gain = if rms > MIN_SIGNAL_RMS {
-            (TARGET_RMS / rms).clamp(MIN_GAIN, MAX_GAIN)
-        } else {
-            1.0
-        };
-
-        let alpha = if target_gain < self.gain {
-            self.attack_alpha
-        } else {
-            self.release_alpha
-        };
-        self.gain += alpha * (target_gain - self.gain);
-
-        Some(Self::soft_limit(s * self.gain))
+        Some(LoudnessAgc::soft_limit(self.agc.process_sample(s)))
     }
 }
 
+#[cfg(test)]
 impl<S: Source> Source for LoudnessSource<S> {
     fn current_span_len(&self) -> Option<usize> {
         self.inner.current_span_len()
@@ -149,8 +181,7 @@ impl<S: Source> Source for LoudnessSource<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.rms_sq = TARGET_RMS * TARGET_RMS;
-        self.gain = 1.0;
+        self.agc.reset();
         self.check_counter = 0;
         self.inner.try_seek(pos)
     }

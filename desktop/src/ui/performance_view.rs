@@ -90,6 +90,8 @@ fn is_balanced_profile(config: &AppConfig) -> bool {
         && !config.enable_wifi_cast
         && !config.enable_discord_rpc
         && config.enable_eq
+        && config.enable_bass_boost
+        && config.enable_space_reverb
         && config.enable_transitions
         && config.enable_lyrics
         && config.enable_discover
@@ -402,6 +404,34 @@ pub fn render_performance_tab(
                 "CPU · ~0 MB",
                 ImpactTier::CpuOnly,
                 &mut config.enable_eq,
+                accent,
+            );
+
+            card_divider(ui);
+
+            badged_feature_switch_row(
+                ui,
+                action,
+                "perf_bass_boost",
+                s.perf_bass_boost_title,
+                s.perf_bass_boost_sub,
+                "CPU · 0 B",
+                ImpactTier::CpuOnly,
+                &mut config.enable_bass_boost,
+                accent,
+            );
+
+            card_divider(ui);
+
+            badged_feature_switch_row(
+                ui,
+                action,
+                "perf_space_reverb",
+                s.perf_space_reverb_title,
+                s.perf_space_reverb_sub,
+                "~0.4 MB / 0 B",
+                ImpactTier::Minimal,
+                &mut config.enable_space_reverb,
                 accent,
             );
 

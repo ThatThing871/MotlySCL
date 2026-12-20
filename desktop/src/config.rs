@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
+use crate::audio::{BassBoostConfig, SpaceReverbConfig};
 use crate::i18n::Language;
 
 const DEFAULT_VOLUME: f32 = 0.75;
@@ -515,6 +516,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub normalize_volume: bool,
     #[serde(default)]
+    pub bass_boost: BassBoostConfig,
+    #[serde(default)]
+    pub space_reverb: SpaceReverbConfig,
+    #[serde(default)]
     pub show_remaining_time: bool,
     #[serde(default = "default_true")]
     pub karaoke_lyrics: bool,
@@ -566,6 +571,10 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub enable_eq: bool,
     #[serde(default = "default_true")]
+    pub enable_bass_boost: bool,
+    #[serde(default = "default_true")]
+    pub enable_space_reverb: bool,
+    #[serde(default = "default_true")]
     pub enable_speed_pitch: bool,
     #[serde(default = "default_true")]
     pub enable_transitions: bool,
@@ -604,7 +613,7 @@ pub struct AppConfig {
     pub lyrics_offsets: Vec<(u64, f32)>,
 }
 
-pub const PERF_FEATURE_COUNT: usize = 18;
+pub const PERF_FEATURE_COUNT: usize = 20;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -613,6 +622,8 @@ struct LegacyFeatureFlags {
     enable_miniplayer_and_import: Option<bool>,
     enable_discover: Option<bool>,
     enable_eq: Option<bool>,
+    enable_bass_boost: Option<bool>,
+    enable_space_reverb: Option<bool>,
     enable_speed_pitch: Option<bool>,
     enable_transitions: Option<bool>,
     enable_normalization: Option<bool>,
@@ -628,6 +639,8 @@ impl AppConfig {
         self.artwork_mode = ArtworkMode::NowPlayingOnly;
         self.enable_cjk_fonts = false;
         self.enable_eq = false;
+        self.enable_bass_boost = false;
+        self.enable_space_reverb = false;
         self.enable_speed_pitch = false;
         self.enable_transitions = false;
         self.enable_normalization = false;
@@ -649,6 +662,8 @@ impl AppConfig {
         self.artwork_mode = ArtworkMode::Full;
         self.enable_cjk_fonts = true;
         self.enable_eq = true;
+        self.enable_bass_boost = true;
+        self.enable_space_reverb = true;
         self.enable_speed_pitch = true;
         self.enable_transitions = true;
         self.enable_normalization = true;
@@ -671,6 +686,8 @@ impl AppConfig {
             self.artwork_mode != ArtworkMode::Full,
             !self.enable_cjk_fonts,
             !self.enable_eq,
+            !self.enable_bass_boost,
+            !self.enable_space_reverb,
             !self.enable_speed_pitch,
             !self.enable_transitions,
             !self.enable_normalization,
@@ -745,6 +762,8 @@ impl Default for AppConfig {
             transition_mode: TransitionMode::AutoMix,
             transition_secs: 5.0,
             normalize_volume: false,
+            bass_boost: BassBoostConfig::default(),
+            space_reverb: SpaceReverbConfig::default(),
             show_remaining_time: false,
             karaoke_lyrics: true,
             language: Language::default(),
@@ -768,6 +787,8 @@ impl Default for AppConfig {
             artwork_mode: ArtworkMode::Full,
             enable_cjk_fonts: true,
             enable_eq: true,
+            enable_bass_boost: true,
+            enable_space_reverb: true,
             enable_speed_pitch: true,
             enable_transitions: true,
             enable_normalization: true,
@@ -1275,6 +1296,12 @@ impl AppConfig {
                 if legacy.enable_eq.is_none() {
                     cfg.enable_eq = false;
                 }
+                if legacy.enable_bass_boost.is_none() {
+                    cfg.enable_bass_boost = false;
+                }
+                if legacy.enable_space_reverb.is_none() {
+                    cfg.enable_space_reverb = false;
+                }
                 if legacy.enable_speed_pitch.is_none() {
                     cfg.enable_speed_pitch = false;
                 }
@@ -1415,6 +1442,9 @@ impl AppConfig {
         } else {
             5.0
         };
+        cfg.bass_boost = cfg.bass_boost.sanitized();
+        cfg.space_reverb = cfg.space_reverb.sanitized();
+        cfg.space_reverb.freeze = false;
         for g in &mut cfg.eq_gains {
             *g = if g.is_finite() {
                 g.clamp(-12.0, 12.0)
@@ -2104,6 +2134,8 @@ mod tests {
         assert_eq!(reloaded.artwork_mode, ArtworkMode::Off);
         assert!(!reloaded.enable_cjk_fonts);
         assert!(!reloaded.enable_eq);
+        assert!(!reloaded.enable_bass_boost);
+        assert!(!reloaded.enable_space_reverb);
         assert!(!reloaded.enable_speed_pitch);
         assert!(!reloaded.enable_transitions);
         assert!(!reloaded.enable_normalization);
@@ -2141,6 +2173,8 @@ mod tests {
         }"#;
         let cfg = AppConfig::parse_from_str(json).expect("legacy JSON must parse");
         assert!(!cfg.enable_eq);
+        assert!(!cfg.enable_bass_boost);
+        assert!(!cfg.enable_space_reverb);
         assert!(!cfg.enable_speed_pitch);
         assert!(cfg.enable_transitions, "explicit granular flag overrides legacy enable_dsp");
         assert!(!cfg.enable_normalization);
@@ -2208,7 +2242,57 @@ mod tests {
         cfg.restore_all_features();
         assert!(cfg.enable_playback_progress);
         assert!(cfg.enable_bookmarks);
+        assert!(cfg.enable_bass_boost);
+        assert!(cfg.enable_space_reverb);
         assert_eq!(cfg.disabled_feature_count(), 0);
+    }
+
+    #[test]
+    fn bass_boost_and_space_reverb_config_roundtrip_sanitizes_and_resets_freeze() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.bass_boost.enabled);
+        assert!(!cfg.space_reverb.enabled);
+        assert!(cfg.enable_bass_boost);
+        assert!(cfg.enable_space_reverb);
+
+        cfg.bass_boost = crate::audio::BassBoostPreset::Club.default_config();
+        cfg.space_reverb = crate::audio::SpaceReverbPreset::VocalPlate.default_config();
+        cfg.space_reverb.freeze = true;
+        cfg.enable_eq = true;
+        cfg.enable_space_reverb = false;
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed = AppConfig::parse_from_str(&json).unwrap();
+        assert!(parsed.bass_boost.enabled);
+        assert!((parsed.bass_boost.intensity - 0.75).abs() < 1e-4);
+        assert!(parsed.space_reverb.enabled);
+        assert!(!parsed.space_reverb.freeze, "freeze must never persist enabled on disk");
+        assert!(parsed.enable_eq);
+        assert!(parsed.enable_bass_boost);
+        assert!(!parsed.enable_space_reverb);
+
+        // Legacy config missing bass_boost / space_reverb deserializes cleanly to Off.
+        let legacy = AppConfig::parse_from_str(r#"{"volume": 0.5}"#).unwrap();
+        assert!(!legacy.bass_boost.enabled);
+        assert!(!legacy.space_reverb.enabled);
+        assert!(legacy.enable_bass_boost);
+        assert!(legacy.enable_space_reverb);
+
+        // Out-of-range values clamp cleanly when sanitized.
+        let dirty_bass = BassBoostConfig {
+            enabled: true,
+            intensity: 9.0,
+            freq_hz: 10.0,
+            punch: -5.0,
+            warmth: f32::NAN,
+            mono_bass: f32::INFINITY,
+        }
+        .sanitized();
+        assert!((dirty_bass.intensity - 1.0).abs() < 1e-6);
+        assert!((dirty_bass.freq_hz - 50.0).abs() < 1e-6);
+        assert!(dirty_bass.punch.abs() < 1e-6);
+        assert!(dirty_bass.warmth.abs() < 1e-6);
+        assert!(dirty_bass.mono_bass.abs() < 1e-6);
     }
 
     #[test]

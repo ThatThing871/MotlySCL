@@ -17,7 +17,7 @@ use rodio::source::SeekError;
 use rodio::{Decoder, Player, Source};
 
 use crate::audio::eq::{EqParams, EqSource};
-use crate::audio::loudness::{LoudnessParams, LoudnessSource};
+use crate::audio::fx_chain::{MasterFxHandles, MasterFxSource};
 use crate::audio::pitch::{TimePitchParams, TimePitchSource};
 
 const READ_BUF_CAPACITY: usize = 32 * 1024;
@@ -413,7 +413,7 @@ fn attach_source_to_player<S>(
     rate_nudge_bits: Option<Arc<AtomicU32>>,
     eq_params: Arc<EqParams>,
     time_pitch: Arc<TimePitchParams>,
-    loudness: Arc<LoudnessParams>,
+    fx_handles: MasterFxHandles,
     start_paused: bool,
 ) -> Player
 where
@@ -429,7 +429,7 @@ where
         Some(nudge) => TimePitchSource::with_nudge(eq_src, time_pitch, Some(nudge)),
         None => TimePitchSource::new(eq_src, time_pitch),
     };
-    player.append(LoudnessSource::new(pitch_src, loudness));
+    player.append(MasterFxSource::new(pitch_src, fx_handles));
     player
 }
 
@@ -475,7 +475,7 @@ pub fn create_player_from_reader<R>(
     initial_seek_secs: f64,
     eq_params: Arc<EqParams>,
     time_pitch: Arc<TimePitchParams>,
-    loudness: Arc<LoudnessParams>,
+    fx_handles: MasterFxHandles,
     start_paused: bool,
 ) -> Result<(Player, Option<f64>, f64), String>
 where
@@ -492,7 +492,7 @@ where
             rate_nudge_bits,
             eq_params,
             time_pitch,
-            loudness,
+            fx_handles,
             start_paused,
         );
         Ok((player, dur, applied_seek))
@@ -507,7 +507,7 @@ where
             rate_nudge_bits,
             eq_params,
             time_pitch,
-            loudness,
+            fx_handles,
             start_paused,
         );
         Ok((player, dur, applied_seek))
@@ -543,7 +543,7 @@ mod tests {
         let mixer = test_mixer();
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
-        let loud = Arc::new(LoudnessParams::default());
+        let loud = MasterFxHandles::default();
         let res = create_player_from_reader(
             Cursor::new(ftyp),
             0,
@@ -569,7 +569,7 @@ mod tests {
         let mixer = test_mixer();
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
-        let loud = Arc::new(LoudnessParams::default());
+        let loud = MasterFxHandles::default();
         let junk = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03];
         let res = create_player_from_reader(
             Cursor::new(junk),
@@ -600,7 +600,7 @@ mod tests {
         let mixer = test_mixer();
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
-        let loud = Arc::new(LoudnessParams::default());
+        let loud = MasterFxHandles::default();
         let len = mp3.len() as u64;
         let (player, dur, applied_seek) = create_player_from_reader(
             Cursor::new(mp3),
@@ -633,7 +633,7 @@ mod tests {
         let mixer = test_mixer();
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
-        let loud = Arc::new(LoudnessParams::default());
+        let loud = MasterFxHandles::default();
         let (player, _dur, applied_seek) = create_player_from_reader(
             Cursor::new(mp3),
             0,
@@ -758,7 +758,7 @@ mod tests {
         .unwrap();
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
-        let loud = Arc::new(LoudnessParams::default());
+        let fx = MasterFxHandles::default();
         let player = attach_source_to_player(
             safe,
             &mixer,
@@ -766,7 +766,7 @@ mod tests {
             None,
             eq,
             tp.clone(),
-            loud,
+            fx,
             false,
         );
 

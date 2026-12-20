@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 pub mod ambient_gl;
+pub mod audio_fx_view;
 mod auth_actions;
 pub mod backdrop;
 pub mod changelog_modal;
@@ -479,6 +480,16 @@ impl MotlyApp {
             audio.set_transition_config(TransitionMode::Off, config.transition_secs);
         }
         audio.set_normalize_volume(config.enable_normalization && config.normalize_volume);
+        if config.enable_bass_boost {
+            audio.set_bass_boost(&config.bass_boost);
+        } else {
+            audio.disable_bass_boost();
+        }
+        if config.enable_space_reverb {
+            audio.set_space_reverb(&config.space_reverb);
+        } else {
+            audio.disable_space_reverb();
+        }
         // Share SoundCloudClient's standalone media client (avoids duplicate TLS cert stores
         // and keeps SoundCloud Origin/Referer headers off third-party hosts).
         let mut artwork = ArtworkCache::new(
@@ -1568,9 +1579,28 @@ impl MotlyApp {
         } else {
             let flat = [0.0f32; 10];
             self.audio.set_eq(false, &flat, false);
-            if self.active_tab == NavTab::Settings && self.settings_tab == SettingsTab::Equalizer {
-                self.settings_tab = SettingsTab::Audio;
-            }
+        }
+
+        if self.config.enable_bass_boost {
+            self.audio.set_bass_boost(&self.config.bass_boost);
+        } else {
+            self.audio.disable_bass_boost();
+        }
+
+        if self.config.enable_space_reverb {
+            self.audio.set_space_reverb(&self.config.space_reverb);
+        } else {
+            self.config.space_reverb.freeze = false;
+            self.audio.disable_space_reverb();
+        }
+
+        if !self.config.enable_eq
+            && !self.config.enable_bass_boost
+            && !self.config.enable_space_reverb
+            && self.active_tab == NavTab::Settings
+            && self.settings_tab == SettingsTab::Equalizer
+        {
+            self.settings_tab = SettingsTab::Audio;
         }
 
         if self.config.enable_speed_pitch {
@@ -2230,6 +2260,8 @@ impl NativeApp for MotlyApp {
 
         // ── 2. Floating Pill Liquid Glass Player Dock (Bottom) ───────────────
         let eq_or_speed = (self.config.enable_eq && self.audio.eq_active())
+            || (self.config.enable_bass_boost && self.audio.bass_boost_active())
+            || (self.config.enable_space_reverb && self.audio.space_reverb_active())
             || (self.config.enable_normalization && self.config.normalize_volume)
             || (self.config.enable_speed_pitch
                 && ((self.config.playback_speed - 1.0).abs() > 0.01
@@ -3035,6 +3067,12 @@ impl NativeApp for MotlyApp {
                 self.config.eq_no_clip,
             );
         }
+        if st.bass_boost_changed && self.config.enable_bass_boost {
+            self.audio.set_bass_boost(&self.config.bass_boost);
+        }
+        if st.space_reverb_changed && self.config.enable_space_reverb {
+            self.audio.set_space_reverb(&self.config.space_reverb);
+        }
         if let Some(spd) = st.speed_changed {
             if self.config.enable_speed_pitch {
                 self.audio.set_speed(spd);
@@ -3268,6 +3306,12 @@ impl NativeApp for MotlyApp {
                     self.config.eq_no_clip,
                 );
             }
+            if qa.bass_boost_changed && self.config.enable_bass_boost {
+                self.audio.set_bass_boost(&self.config.bass_boost);
+            }
+            if qa.space_reverb_changed && self.config.enable_space_reverb {
+                self.audio.set_space_reverb(&self.config.space_reverb);
+            }
             if let Some(spd) = qa.speed_changed {
                 if self.config.enable_speed_pitch {
                     self.audio.set_speed(spd);
@@ -3302,7 +3346,10 @@ impl NativeApp for MotlyApp {
             }
             if qa.open_full_settings {
                 self.quick_audio_open = false;
-                let target_tab = if self.config.enable_eq {
+                let target_tab = if self.config.enable_eq
+                    || self.config.enable_bass_boost
+                    || self.config.enable_space_reverb
+                {
                     SettingsTab::Equalizer
                 } else {
                     SettingsTab::Audio
