@@ -207,11 +207,11 @@ impl DynamicBackdrop {
         if self.pixels.len() != TEX_W * TEX_H {
             self.pixels.resize(TEX_W * TEX_H, Color32::BLACK);
         }
-        // Irrational drift periods (~15.5s, 19.2s, 13.7s) keep color motion gentle and legible
-        // without phase jumps when `boost` interpolates between Library (0.0) and Now Playing (1.0).
-        let w1 = t * (std::f32::consts::TAU / 15.5);
-        let w2 = t * (std::f32::consts::TAU / 19.2);
-        let w3 = t * (std::f32::consts::TAU / 13.7);
+        // Calm irrational drift periods (~20.5s, 25.2s, 18.4s) keep color motion gentle and
+        // unhurried without phase jumps when `boost` interpolates between Library and Now Playing.
+        let w1 = t * (std::f32::consts::TAU / 20.5);
+        let w2 = t * (std::f32::consts::TAU / 25.2);
+        let w3 = t * (std::f32::consts::TAU / 18.4);
         let amp = 1.0 + 1.15 * boost;
 
         let c1x = 0.24 + (0.11 * amp) * w1.sin();
@@ -226,7 +226,7 @@ impl DynamicBackdrop {
         let c3y = 0.46 + (0.13 * amp) * (w3 * 0.87 + 1.1).sin();
         let r3 = 0.74 + 0.06 * w3.sin();
 
-        let energy = brightness * (0.56 + 0.18 * boost);
+        let energy = brightness * (0.48 + 0.12 * boost);
         let d1 = self.cur[0].0;
         let d2 = self.cur[1].0;
         let d3 = self.cur[2].0;
@@ -243,18 +243,18 @@ impl DynamicBackdrop {
                 let w_3 = blob_weight(u - c3x, (v - c3y) * 0.90, r3);
 
                 // Vignette toward rich midnight obsidian so edges stay velvety without crushing glow
-                let vig = (1.0 - (du * du + dv * dv) * (0.44 - 0.10 * boost)).clamp(0.40, 1.0);
+                let vig = (1.0 - (du * du + dv * dv) * (0.44 - 0.04 * boost)).clamp(0.36, 1.0);
                 // Fast deterministic blue-noise-like dither (±0.6/255) kills 8-bit dark banding
                 let hash = (((x * 73856093) ^ (y * 19349663)) & 0xff) as f32 / 255.0 - 0.5;
 
                 let dark_r =
-                    (7.0 + energy * (w_1 * d1[0] * 0.92 + w_2 * d2[0] * 0.74 + w_3 * d3[0] * 0.56))
+                    (6.0 + energy * (w_1 * d1[0] * 0.92 + w_2 * d2[0] * 0.74 + w_3 * d3[0] * 0.56))
                         * vig;
                 let dark_g =
-                    (7.5 + energy * (w_1 * d1[1] * 0.92 + w_2 * d2[1] * 0.74 + w_3 * d3[1] * 0.56))
+                    (6.5 + energy * (w_1 * d1[1] * 0.92 + w_2 * d2[1] * 0.74 + w_3 * d3[1] * 0.56))
                         * vig;
                 let dark_b =
-                    (11.0 + energy * (w_1 * d1[2] * 0.92 + w_2 * d2[2] * 0.74 + w_3 * d3[2] * 0.56))
+                    (9.0 + energy * (w_1 * d1[2] * 0.92 + w_2 * d2[2] * 0.74 + w_3 * d3[2] * 0.56))
                         * vig;
 
                 let (r_f, g_f, b_f) = if light_k > 0.005 {

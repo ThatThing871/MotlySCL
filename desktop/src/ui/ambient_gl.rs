@@ -203,9 +203,9 @@ fn pack_ambient_grid(
         // Rich saturation lift + velvet studio floor preserves bright/dark color pocket contrast.
         let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
         let sat = 1.32_f32;
-        let r = (lum + (rgb[0] - lum) * sat).clamp(8.0, 255.0) as u8;
-        let g = (lum + (rgb[1] - lum) * sat).clamp(9.0, 255.0) as u8;
-        let b = (lum + (rgb[2] - lum) * sat).clamp(16.0, 255.0) as u8;
+        let r = (lum + (rgb[0] - lum) * sat).clamp(4.0, 255.0) as u8;
+        let g = (lum + (rgb[1] - lum) * sat).clamp(4.0, 255.0) as u8;
+        let b = (lum + (rgb[2] - lum) * sat).clamp(6.0, 255.0) as u8;
         let base = i * 4;
         out[base] = r;
         out[base + 1] = g;
@@ -769,77 +769,80 @@ void main() {
     float bright = u_params.z;
     float alpha = u_params.w;
 
-    // Two-stage organic fluid domain warp (irrational periods: visibly flowing, never repetitive).
+    // Two-stage organic fluid domain warp (calm irrational periods: visibly drifting, never rushed).
     vec2 warp1 = vec2(
-        sin(p.y * 2.25 + t * 0.62) * 0.16 + cos(p.x * 1.85 - t * 0.48) * 0.11,
-        cos(p.x * 2.15 + t * 0.54) * 0.16 + sin(p.y * 1.95 + t * 0.43) * 0.11
+        sin(p.y * 2.25 + t * 0.42) * 0.16 + cos(p.x * 1.85 - t * 0.33) * 0.11,
+        cos(p.x * 2.15 + t * 0.37) * 0.16 + sin(p.y * 1.95 + t * 0.29) * 0.11
     );
     vec2 warp = warp1 + vec2(
-        sin((p.y + warp1.y) * 2.75 - t * 0.71) * 0.075,
-        cos((p.x + warp1.x) * 2.55 + t * 0.65) * 0.075
+        sin((p.y + warp1.y) * 2.75 - t * 0.48) * 0.075,
+        cos((p.x + warp1.x) * 2.55 + t * 0.44) * 0.075
     );
 
     // Layer A & B: 2 zoomed, counter-rotating cover currents preserving real artwork hues.
-    vec2 uv1 = rot2(p * 0.56 + warp * 0.80, t * 0.32)
-        + vec2(0.5 + 0.22 * sin(t * 0.41), 0.5 + 0.19 * cos(t * 0.35));
+    vec2 uv1 = rot2(p * 0.56 + warp * 0.80, t * 0.22)
+        + vec2(0.5 + 0.21 * sin(t * 0.28), 0.5 + 0.18 * cos(t * 0.24));
     vec3 c1 = sample_cover(uv1, mix_t);
 
-    vec2 uv2 = rot2(p * 0.76 - warp * 1.25, -t * 0.44 + 1.2)
-        + vec2(0.5 - 0.24 * cos(t * 0.47), 0.5 + 0.21 * sin(t * 0.39));
+    vec2 uv2 = rot2(p * 0.76 - warp * 1.25, -t * 0.30 + 1.2)
+        + vec2(0.5 - 0.22 * cos(t * 0.32), 0.5 + 0.19 * sin(t * 0.27));
     vec3 c2 = sample_cover(uv2, mix_t);
 
-    float wave = 0.5 + 0.5 * sin(p.x * 2.2 - p.y * 1.7 + t * 0.58 + warp.x * 2.8);
+    float wave = 0.5 + 0.5 * sin(p.x * 2.2 - p.y * 1.7 + t * 0.39 + warp.x * 2.8);
     vec3 cover_flow = mix(c1, c2, 0.25 + 0.55 * wave);
 
-    // Hybrid Living Mesh: 3 wide-sweeping ArtworkPalette clouds (~10-15s Lissajous orbits)
-    // deformed by the fluid warp so distinct color ribbons visibly glide across the stage.
+    // Hybrid Living Mesh: 3 wide-sweeping ArtworkPalette clouds (~15-22s calm Lissajous orbits)
+    // deformed by the fluid warp so distinct color ribbons glide smoothly without rushing.
     vec2 pw = p + warp * 0.38;
-    vec2 orb0 = vec2(0.44 * cos(t * 0.52 + 0.3), 0.36 * sin(t * 0.41 + 1.1));
-    vec2 orb1 = vec2(-0.46 * sin(t * 0.46 + 1.9), 0.38 * cos(t * 0.57 + 0.5));
-    vec2 orb2 = vec2(0.40 * sin(t * 0.61 + 3.1), -0.36 * cos(t * 0.49 + 2.2));
+    vec2 orb0 = vec2(0.43 * cos(t * 0.35 + 0.3), 0.35 * sin(t * 0.28 + 1.1));
+    vec2 orb1 = vec2(-0.44 * sin(t * 0.31 + 1.9), 0.36 * cos(t * 0.39 + 0.5));
+    vec2 orb2 = vec2(0.39 * sin(t * 0.41 + 3.1), -0.35 * cos(t * 0.33 + 2.2));
 
     float m0 = exp(-dot(pw - orb0, pw - orb0) * 2.35);
     float m1 = exp(-dot(pw - orb1, pw - orb1) * 2.55);
     float m2 = exp(-dot(pw - orb2, pw - orb2) * 2.75);
 
-    // Counter-drifting velvet shadow trough adds gentle depth contrast without harsh glare.
-    vec2 dark_orb = vec2(-0.34 * cos(t * 0.39 + 2.6), 0.30 * sin(t * 0.44 + 0.8));
-    float trough = 1.0 - 0.34 * exp(-dot(p - dark_orb, p - dark_orb) * 2.4);
+    // Counter-drifting velvet shadow trough creates rich light/shadow depth at lower brightness.
+    vec2 dark_orb = vec2(-0.34 * cos(t * 0.27 + 2.6), 0.30 * sin(t * 0.30 + 0.8));
+    float trough = 1.0 - 0.44 * exp(-dot(p - dark_orb, p - dark_orb) * 2.4);
 
     float w_sum = m0 + m1 + m2 + 0.42;
     vec3 pal_mesh = (u_pal0 * m0 * 1.05 + u_pal1 * m1 * 0.98 + u_pal2 * m2 * 0.94) / w_sum;
 
-    vec3 col = mix(cover_flow, pal_mesh, 0.56);
-    float overlap = clamp((m0 * m1 + m1 * m2 + m2 * m0) * 1.15, 0.0, 0.45);
-    vec3 bloom_tint = (u_pal0 * m0 + u_pal1 * m1 + u_pal2 * m2) / max(m0 + m1 + m2, 0.001);
-    col = mix(col, 1.0 - (1.0 - col) * (1.0 - bloom_tint * 0.42), overlap);
+    // Cover-luminance-adaptive coupling: keep pure black / ultra-dark covers faithfully velvety
+    // dark instead of over-illuminating them with fallback or lifted palette hues.
+    float cover_lum = dot(cover_flow, vec3(0.2126, 0.7152, 0.0722));
+    float dark_k = smoothstep(0.025, 0.24, cover_lum);
+    float pal_scale = 0.04 + 0.84 * dark_k;
+    float pal_mix = 0.08 + 0.38 * dark_k;
+    vec3 col = mix(cover_flow, pal_mesh * pal_scale, pal_mix);
 
-    float light_field = (0.58 + 0.34 * clamp(m0 + m1 * 0.85 + m2 * 0.80, 0.0, 1.45)) * trough;
+    float light_field = (0.38 + 0.48 * clamp(m0 + m1 * 0.85 + m2 * 0.80, 0.0, 1.35)) * trough;
     col *= light_field;
 
-    // Gentle vibrancy lift + soft S-curve keeps colors lush and soothing rather than neon.
+    // Gentle vibrancy lift + soft S-curve keeps colors lush and soothing rather than glaring.
     float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    col = clamp(mix(vec3(lum), col, 1.34), 0.0, 1.0);
+    col = clamp(mix(vec3(lum), col, 1.32), 0.0, 1.0);
     vec3 sc = col * col * (3.0 - 2.0 * col);
-    col = mix(col, sc, 0.22);
+    col = mix(col, sc, 0.24);
 
-    // Smooth luminance ceiling preserves comfortable viewing & high contrast on bright covers.
+    // True soft luminance ceiling (gain <= 1.0 everywhere, never amplifies dark covers).
     float lyrics_k = clamp(u_lyrics_focus, 0.0, 1.0);
-    col *= bright * mix(0.86, 0.74, lyrics_k);
+    col *= bright * mix(0.74, 0.60, lyrics_k);
     float cur_lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    float max_lum = mix(0.48, 0.38, lyrics_k);
+    float max_lum = mix(0.34, 0.26, lyrics_k);
     if (cur_lum > 1e-4) {
-        float mapped = (cur_lum * max_lum) / (cur_lum + max_lum * 0.62);
+        float mapped = (cur_lum * max_lum) / (cur_lum + max_lum);
         col *= mapped / cur_lum;
     }
 
-    // Velvety studio base + open edge vignette + subtle readability floors (bottom controls & Lyrics).
+    // Velvety obsidian base + edge vignette + subtle readability floors (bottom controls & Lyrics).
     // Note: in OpenGL NDC (`FULLSCREEN_VERT_BODY`), `uv.y == 0.0` is screen bottom.
     vec2 dv = (uv - 0.5) * 1.08;
-    float vig = clamp(1.0 - dot(dv, dv) * 0.32, 0.54, 1.0);
+    float vig = clamp(1.0 - dot(dv, dv) * 0.38, 0.46, 1.0);
     float lyrics_scrim = 1.0 - lyrics_k * smoothstep(0.32, 0.78, uv.x) * 0.20;
     float bottom_readability = 1.0 - (1.0 - smoothstep(0.04, 0.42, uv.y)) * 0.16;
-    vec3 deep_base = vec3(0.024, 0.024, 0.042);
+    vec3 deep_base = vec3(0.010, 0.011, 0.016);
     col = deep_base + col * vig * lyrics_scrim * bottom_readability;
 
     // Triangular GPU dither (+/-0.75/255) eliminates 8-bit dark banding cleanly.
@@ -899,12 +902,25 @@ mod tests {
     }
 
     #[test]
+    fn ambient_cover_32_keeps_black_artwork_deep_without_blue_lift() {
+        let black = ColorImage::new([32, 32], vec![Color32::from_rgb(0, 0, 0); 32 * 32]);
+        let buf = build_ambient_cover_32(&black);
+        assert_eq!(buf.len(), AMBIENT_RGBA_LEN);
+        assert!(buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[0] <= 4 && px[1] <= 4 && px[2] <= 6 && px[3] == 255));
+    }
+
+    #[test]
     fn ambient_shader_has_no_pre_330_layout_qualifiers_or_pow() {
         assert!(!AMBIENT_FRAG_BODY.contains("layout("));
         assert!(!AMBIENT_FRAG_BODY.contains("pow("));
         assert!(AMBIENT_FRAG_BODY.contains("uniform vec3 u_pal0;"));
         assert!(AMBIENT_FRAG_BODY.contains("uniform vec3 u_pal1;"));
         assert!(AMBIENT_FRAG_BODY.contains("uniform vec3 u_pal2;"));
+        assert!(AMBIENT_FRAG_BODY.contains("(cur_lum + max_lum)"));
     }
 
     #[test]
