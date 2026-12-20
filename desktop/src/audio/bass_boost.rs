@@ -1,37 +1,46 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Pure-Rust, zero-heap **Punchy Bass Boost** DSP processor.
+//! Pure-Rust, zero-heap **Punchy Bass Boost** DSP processor with **Low-Band Dynamic Kick Punch**.
 //!
 //! Architecture:
 //! - Splits incoming stereo frames with a phase-aligned 4th-order Linkwitz-Riley (LR4)
-//!   crossover (`LP + HP` sums to a flat unity allpass across 20 Hz–20 kHz) so vocals,
-//!   guitars, and treble pass untouched with zero comb filtering.
+//!   crossover (`LP + HP` sums to a flat unity allpass across 20 Hz–20 kHz, default `120–135 Hz`)
+//!   so vocals, guitars, and treble pass untouched (`0.0 dB`) with zero comb filtering.
 //! - Processes ONLY the low band through:
-//!   1. 24 Hz Butterworth subsonic high-pass (removes inaudible rumble that wastes headroom),
-//!   2. Sub-bass shelf/peak boost (`0.65 × freq_hz`, up to `+10 dB`),
-//!   3. Kick punch resonant bell (`1.18 × freq_hz`, tight `Q = 1.45` transient impact),
-//!   4. Optional harmonic warmth soft-saturation followed by a 360 Hz low-pass filter so
-//!      even/odd harmonics add perceived weight on small speakers without spilling buzz
-//!      into the vocal midrange,
-//!   5. Optional **Mono Bass** Mid/Side collapse on the low band for club-tight imaging.
+//!   1. `30 Hz` Butterworth subsonic high-pass (protects desktop 2.1 subwoofer excursion and
+//!      removes inaudible mud while preserving deep headphone sub-bass),
+//!   2. Restrained sub-bass bell (`50–68 Hz`, `Q = 1.15`, up to `+4.5 dB`) that returns cleanly
+//!      to unity before the crossover so sustained notes never boom or smear,
+//!   3. **Dual-Envelope Low-Band Kick Transient Shaper** (`8 ms` peak-hold eliminating `60 Hz`
+//!      envelope ripple, fast `0.8 ms / 25 ms` vs. slow `70 ms / 220 ms` envelopes, log-domain
+//!      onset boost + `80–115 Hz` dynamic chest-thump resonator + fast return & sustain tightening)
+//!      so every kick/bass hit snaps loudly ("bup-bup-bup") and immediately pulls back cleanly,
+//!   4. Optional parallel low-band harmonic warmth (`300 Hz` LP + DC-blocked) adding punchy weight
+//!      without compressing transient peaks or clouding vocals,
+//!   5. Optional **Mono Bass** Mid/Side collapse on the low band for centered club-tight imaging,
+//!   6. **Vocal-Priority Piecewise Soft-Knee Low Clipper** + **Phase-Zero Harmonic Delta LP**
+//!      (`260 Hz` LP applied strictly to `clipped - low`, preserving `0°` LR4 crossover alignment
+//!      while keeping low-band saturation harmonics `~-39 dB` out of the vocal band and preventing
+//!      loud kicks from driving the downstream master limiter to pump vocals).
 //! - Zero heap allocations (`0 B` heap when Off or On), bit-exact bypass when disabled,
 //!   64-frame block parameter gliding + per-sample wet crossfade (no zipper/click noise),
 //!   and portable anti-denormal + `NaN`/`Inf` protection.
 
-use std::f64::consts::{PI, SQRT_2};
+use std::f64::consts::{LN_10, PI, SQRT_2};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 pub const BASS_FREQ_MIN_HZ: f32 = 50.0;
-pub const BASS_FREQ_MAX_HZ: f32 = 160.0;
+pub const BASS_FREQ_MAX_HZ: f32 = 180.0;
 
 const BLOCK_FRAMES: u32 = 64;
 const PARAM_GLIDE: f32 = 0.10;
 const MIX_GLIDE_SECS: f32 = 0.025;
 const DENORMAL_GUARD: f64 = 1e-20;
+const DB_TO_LN: f64 = LN_10 / 20.0;
 
 /// Built-in Punchy Bass Boost presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +66,7 @@ impl BassBoostPreset {
             Self::Off => BassBoostConfig {
                 enabled: false,
                 intensity: 0.0,
-                freq_hz: 95.0,
+                freq_hz: 125.0,
                 punch: 0.0,
                 warmth: 0.0,
                 mono_bass: 0.0,
@@ -65,33 +74,33 @@ impl BassBoostPreset {
             Self::Subtle => BassBoostConfig {
                 enabled: true,
                 intensity: 0.30,
-                freq_hz: 90.0,
-                punch: 0.25,
+                freq_hz: 120.0,
+                punch: 0.35,
                 warmth: 0.15,
                 mono_bass: 0.50,
             },
             Self::Punchy => BassBoostConfig {
                 enabled: true,
-                intensity: 0.55,
-                freq_hz: 100.0,
-                punch: 0.60,
-                warmth: 0.30,
+                intensity: 0.50,
+                freq_hz: 128.0,
+                punch: 0.65,
+                warmth: 0.25,
                 mono_bass: 0.75,
             },
             Self::Club => BassBoostConfig {
                 enabled: true,
-                intensity: 0.75,
-                freq_hz: 85.0,
-                punch: 0.70,
-                warmth: 0.45,
+                intensity: 0.70,
+                freq_hz: 132.0,
+                punch: 0.80,
+                warmth: 0.35,
                 mono_bass: 0.90,
             },
             Self::Basshead => BassBoostConfig {
                 enabled: true,
-                intensity: 0.95,
-                freq_hz: 80.0,
-                punch: 0.80,
-                warmth: 0.60,
+                intensity: 0.90,
+                freq_hz: 135.0,
+                punch: 0.95,
+                warmth: 0.45,
                 mono_bass: 1.00,
             },
         }
@@ -103,13 +112,13 @@ impl BassBoostPreset {
 #[serde(default)]
 pub struct BassBoostConfig {
     pub enabled: bool,
-    /// Sub-bass & overall bass boost intensity (`0.0..=1.0`).
+    /// Sub-bass body & overall bass boost intensity (`0.0..=1.0`).
     pub intensity: f32,
-    /// LR4 crossover frequency splitting low vs. untouched vocal/high band (`50..=160 Hz`).
+    /// LR4 crossover frequency splitting low vs. untouched vocal/high band (`50..=180 Hz`).
     pub freq_hz: f32,
-    /// Tight kick-drum punch resonance around `1.18 × freq_hz` (`0.0..=1.0`).
+    /// Dynamic kick transient impact & tail tightness (`0.0..=1.0`).
     pub punch: f32,
-    /// Soft harmonic saturation warmth strictly on the low band (`0.0..=1.0`).
+    /// Parallel low-band harmonic warmth (`0.0..=1.0`).
     pub warmth: f32,
     /// Low-band stereo collapse toward mono (`0.0..=1.0`).
     pub mono_bass: f32,
@@ -127,7 +136,7 @@ impl BassBoostConfig {
         let freq = if self.freq_hz.is_finite() {
             self.freq_hz.clamp(BASS_FREQ_MIN_HZ, BASS_FREQ_MAX_HZ)
         } else {
-            95.0
+            125.0
         };
         Self {
             enabled: self.enabled,
@@ -337,6 +346,27 @@ fn design_peaking(freq_hz: f64, q: f64, gain_db: f64, rate: f64) -> BiquadCoefs 
     }
 }
 
+/// Constant-0-dB-peak 2nd-order bandpass isolating the `72–118 Hz` kick chest-thump zone.
+fn design_bandpass_peak(freq_hz: f64, q: f64, rate: f64) -> BiquadCoefs {
+    let fc = freq_hz.clamp(35.0, rate * 0.25);
+    let w0 = 2.0 * PI * fc / rate;
+    let (sin, cos) = w0.sin_cos();
+    let alpha = sin / (2.0 * q);
+    let a0 = 1.0 + alpha;
+    BiquadCoefs {
+        b0: alpha / a0,
+        b1: 0.0,
+        b2: -alpha / a0,
+        a1: (-2.0 * cos) / a0,
+        a2: (1.0 - alpha) / a0,
+    }
+}
+
+#[inline]
+fn one_pole_coeff(time_secs: f64, rate: f64) -> f64 {
+    (1.0 - (-1.0 / (time_secs * rate).max(1.0)).exp()).clamp(1e-6, 1.0)
+}
+
 #[derive(Clone, Copy, Default)]
 struct ChannelState {
     lp1: BiquadState,
@@ -345,8 +375,9 @@ struct ChannelState {
     hp2: BiquadState,
     subsonic: BiquadState,
     sub_peak: BiquadState,
-    kick_peak: BiquadState,
+    kick_bp: BiquadState,
     warmth_lp: BiquadState,
+    clip_lp: BiquadState,
     warmth_dc_x: f64,
     warmth_dc_y: f64,
 }
@@ -363,14 +394,159 @@ impl ChannelState {
         self.hp2.flush_denormals();
         self.subsonic.flush_denormals();
         self.sub_peak.flush_denormals();
-        self.kick_peak.flush_denormals();
+        self.kick_bp.flush_denormals();
         self.warmth_lp.flush_denormals();
+        self.clip_lp.flush_denormals();
         if self.warmth_dc_x.abs() < DENORMAL_GUARD {
             self.warmth_dc_x = 0.0;
         }
         if self.warmth_dc_y.abs() < DENORMAL_GUARD {
             self.warmth_dc_y = 0.0;
         }
+    }
+}
+
+/// Stereo-linked dual-envelope kick transient detector + vocal-priority headroom tracker.
+struct TransientTracker {
+    hold_samples: u32,
+    hold_counter: u32,
+    peak_held: f64,
+    fast_env: f64,
+    slow_env: f64,
+    dyn_gain: f64,
+    atk_amt: f64,
+    high_env: f64,
+    fast_atk_a: f64,
+    fast_rel_a: f64,
+    slow_atk_a: f64,
+    slow_rel_a: f64,
+    gain_atk_a: f64,
+    gain_rel_a: f64,
+    high_atk_a: f64,
+    high_rel_a: f64,
+}
+
+impl TransientTracker {
+    fn new(rate: f64) -> Self {
+        Self {
+            // 8 ms peak-hold spans half a 62 Hz cycle, eliminating 60–80 Hz envelope ripple.
+            hold_samples: (0.008 * rate).round().max(1.0) as u32,
+            hold_counter: 0,
+            peak_held: 0.0,
+            fast_env: 0.0,
+            slow_env: 0.0,
+            dyn_gain: 1.0,
+            atk_amt: 0.0,
+            high_env: 0.0,
+            fast_atk_a: one_pole_coeff(0.0008, rate),
+            fast_rel_a: one_pole_coeff(0.025, rate),
+            slow_atk_a: one_pole_coeff(0.070, rate),
+            slow_rel_a: one_pole_coeff(0.220, rate),
+            gain_atk_a: one_pole_coeff(0.0010, rate),
+            gain_rel_a: one_pole_coeff(0.022, rate),
+            high_atk_a: one_pole_coeff(0.0008, rate),
+            high_rel_a: one_pole_coeff(0.045, rate),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.hold_counter = 0;
+        self.peak_held = 0.0;
+        self.fast_env = 0.0;
+        self.slow_env = 0.0;
+        self.dyn_gain = 1.0;
+        self.atk_amt = 0.0;
+        self.high_env = 0.0;
+    }
+
+    fn flush_denormals(&mut self) {
+        for v in [
+            &mut self.peak_held,
+            &mut self.fast_env,
+            &mut self.slow_env,
+            &mut self.atk_amt,
+            &mut self.high_env,
+        ] {
+            if v.abs() < DENORMAL_GUARD {
+                *v = 0.0;
+            }
+        }
+    }
+
+    /// Updates dual envelopes and returns `(low_dyn_gain, kick_thump_mix, low_clip_ceiling)`.
+    #[inline]
+    fn step(&mut self, low_peak: f64, high_peak: f64, punch_drive: f64) -> (f64, f64, f64) {
+        if low_peak >= self.peak_held {
+            self.peak_held = low_peak;
+            self.hold_counter = self.hold_samples;
+        } else if self.hold_counter > 0 {
+            self.hold_counter -= 1;
+        } else {
+            self.peak_held += self.fast_rel_a * (low_peak - self.peak_held);
+        }
+
+        let a_fast = if self.peak_held > self.fast_env {
+            self.fast_atk_a
+        } else {
+            self.fast_rel_a
+        };
+        self.fast_env += a_fast * (self.peak_held - self.fast_env);
+
+        let a_slow = if self.peak_held > self.slow_env {
+            self.slow_atk_a
+        } else {
+            self.slow_rel_a
+        };
+        self.slow_env += a_slow * (self.peak_held - self.slow_env);
+
+        const FLOOR: f64 = 0.004;
+        let (tgt_gain, tgt_atk) = if self.fast_env > FLOOR && punch_drive > 0.003 {
+            let ratio = (self.fast_env / (self.slow_env + FLOOR)).max(0.25);
+            let delta_db = 20.0 * ratio.log10();
+
+            // Sharp kick onset (> +1 dB above slow low-band background) snaps upward fast.
+            let atk_raw = ((delta_db - 1.0) / 5.5).max(0.0);
+            let atk_norm = (atk_raw / (0.65 + 0.35 * atk_raw)).min(1.0);
+            let atk_db = atk_norm * punch_drive * 10.5;
+
+            // Once fast_env settles back toward slow_env, tighten lingering sub boom cleanly.
+            let sus_norm = if self.slow_env > 0.025 {
+                ((0.6 - delta_db) / 3.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let sus_db = -sus_norm * punch_drive * 3.0;
+
+            let tgt_db = (atk_db + sus_db).clamp(-3.2, 10.5);
+            ((tgt_db * DB_TO_LN).exp(), atk_norm * punch_drive)
+        } else {
+            (1.0, 0.0)
+        };
+
+        let a_g = if tgt_gain > self.dyn_gain {
+            self.gain_atk_a
+        } else {
+            self.gain_rel_a
+        };
+        self.dyn_gain += a_g * (tgt_gain - self.dyn_gain);
+
+        let a_a = if tgt_atk > self.atk_amt {
+            self.gain_atk_a
+        } else {
+            self.gain_rel_a
+        };
+        self.atk_amt += a_a * (tgt_atk - self.atk_amt);
+
+        // Smooth vocal/high-band peak envelope for vocal-priority low-band headroom ceiling.
+        let a_h = if high_peak > self.high_env {
+            self.high_atk_a
+        } else {
+            self.high_rel_a
+        };
+        self.high_env += a_h * (high_peak - self.high_env);
+        let low_ceil = (0.94 - self.high_env * 0.45).clamp(0.48, 0.92);
+
+        (self.dyn_gain, self.atk_amt, low_ceil)
     }
 }
 
@@ -388,10 +564,12 @@ pub struct PunchyBassProcessor {
     hp_coef: BiquadCoefs,
     subsonic_coef: BiquadCoefs,
     sub_peak_coef: BiquadCoefs,
-    kick_peak_coef: BiquadCoefs,
+    kick_bp_coef: BiquadCoefs,
     warmth_lp_coef: BiquadCoefs,
+    clip_lp_coef: BiquadCoefs,
     dc_r: f64,
     ch: [ChannelState; 2],
+    tracker: TransientTracker,
     frame: u32,
     anti_denormal_sign: f64,
     active: bool,
@@ -404,6 +582,7 @@ impl PunchyBassProcessor {
         let on = cfg.is_effectively_active();
         let mix_step = (1.0 / (MIX_GLIDE_SECS * rate as f32)).clamp(1e-5, 0.05);
         let dc_r = 1.0 - (2.0 * PI * 14.0 / rate).clamp(1e-5, 0.05);
+        let bw_q = 1.0 / SQRT_2;
         let mut proc = Self {
             params,
             rate,
@@ -415,12 +594,14 @@ impl PunchyBassProcessor {
             target_mix: if on { 1.0 } else { 0.0 },
             lp_coef: IDENTITY,
             hp_coef: IDENTITY,
-            subsonic_coef: design_highpass(24.0, 1.0 / SQRT_2, rate),
+            subsonic_coef: design_highpass(30.0, bw_q, rate),
             sub_peak_coef: IDENTITY,
-            kick_peak_coef: IDENTITY,
-            warmth_lp_coef: design_lowpass(360.0, 1.0 / SQRT_2, rate),
+            kick_bp_coef: IDENTITY,
+            warmth_lp_coef: design_lowpass(300.0, bw_q, rate),
+            clip_lp_coef: design_lowpass(260.0, bw_q, rate),
             dc_r,
             ch: [ChannelState::default(); 2],
+            tracker: TransientTracker::new(rate),
             frame: 0,
             anti_denormal_sign: DENORMAL_GUARD,
             active: on,
@@ -436,6 +617,7 @@ impl PunchyBassProcessor {
     pub fn reset(&mut self) {
         self.ch[0].reset();
         self.ch[1].reset();
+        self.tracker.reset();
         self.frame = 0;
     }
 
@@ -445,15 +627,14 @@ impl PunchyBassProcessor {
         self.lp_coef = design_lowpass(fc, bw_q, self.rate);
         self.hp_coef = design_highpass(fc, bw_q, self.rate);
 
-        // Sub-bass body centered below crossover (~0.65 * fc, up to +9.5 dB).
-        let sub_db = self.cur.intensity as f64 * 9.5;
-        let sub_fc = (fc * 0.65).clamp(32.0, 110.0);
-        self.sub_peak_coef = design_peaking(sub_fc, 0.85, sub_db, self.rate);
+        // Restrained sub-bass bell returning to unity before crossover (prevents 2.1 boom).
+        let sub_db = self.cur.intensity as f64 * 4.5;
+        let sub_fc = (fc * 0.50).clamp(48.0, 68.0);
+        self.sub_peak_coef = design_peaking(sub_fc, 1.15, sub_db, self.rate);
 
-        // Tight kick-drum punch centered at crossover (`fc`, Q = 1.45, up to +5.5 dB).
-        let kick_db = self.cur.punch as f64 * (0.45 + 0.55 * self.cur.intensity as f64) * 5.5;
-        let kick_fc = fc.clamp(50.0, 160.0);
-        self.kick_peak_coef = design_peaking(kick_fc, 1.45, kick_db, self.rate);
+        // Dynamic chest-thump resonator centered inside the low band (`72–118 Hz`).
+        let kick_fc = (fc * 0.80).clamp(72.0, 118.0);
+        self.kick_bp_coef = design_bandpass_peak(kick_fc, 1.15, self.rate);
     }
 
     fn update_block(&mut self) {
@@ -470,6 +651,7 @@ impl PunchyBassProcessor {
                 self.recompute_coefs();
                 self.ch[0].reset();
                 self.ch[1].reset();
+                self.tracker.reset();
                 self.active = true;
             }
         }
@@ -507,31 +689,46 @@ impl PunchyBassProcessor {
 
         self.ch[0].flush_denormals();
         self.ch[1].flush_denormals();
+        self.tracker.flush_denormals();
         if !moved && self.target_mix <= 0.0 && self.wet_mix <= 0.0 {
             self.active = false;
             self.ch[0].reset();
             self.ch[1].reset();
+            self.tracker.reset();
         }
     }
 
+    /// Parallel low-band harmonic warmth enhancer: preserves transient peak height while adding
+    /// band-limited `<= 300 Hz` harmonic body that reads clearly on compact subwoofers.
     #[inline]
     fn shape_warmth(x: f64, warmth: f64, ch: &mut ChannelState, dc_r: f64, lp: &BiquadCoefs) -> f64 {
         if warmth <= 0.002 {
             return x;
         }
-        // Subtle 2nd + 3rd harmonic warmth strictly on the low band, then DC-blocked and
-        // low-passed at 360 Hz so overtones never cloud vocals or upper mids.
-        let drive = 1.0 + warmth * 2.4;
-        let asym = 0.08 * warmth;
-        let driven = (x + asym * x * x) * drive;
-        let norm = drive.tanh().max(1e-6);
-        let sat = driven.tanh() / norm;
-        let dc_free = sat - ch.warmth_dc_x + dc_r * ch.warmth_dc_y;
-        ch.warmth_dc_x = sat;
+        let drive = 1.0 + 1.4 * warmth;
+        let asym = 0.14 * warmth;
+        let sat = ((x + asym * x * x) * drive).tanh() / drive;
+        let harm = sat - x;
+        let dc_free = harm - ch.warmth_dc_x + dc_r * ch.warmth_dc_y;
+        ch.warmth_dc_x = harm;
         ch.warmth_dc_y = dc_free;
-        let filtered = ch.warmth_lp.process(dc_free, lp);
-        // Blend shaped harmonic body cleanly with fundamental low band.
-        x + (filtered - x) * (warmth * 0.72)
+        x + ch.warmth_lp.process(dc_free, lp) * (warmth * 0.55)
+    }
+
+    /// Piecewise soft-knee clipper: strictly linear below `0.72 * ceiling`, smooth hyperbolic knee
+    /// above, ensuring zero distortion on normal bass while protecting vocal headroom on hot kicks.
+    #[inline]
+    fn soft_knee_clip(x: f64, ceiling: f64) -> f64 {
+        let ax = x.abs();
+        let knee = ceiling * 0.72;
+        if ax <= knee {
+            x
+        } else {
+            let head = (ceiling - knee).max(0.02);
+            let over = ax - knee;
+            let y = knee + head * (over / (over + head));
+            y.copysign(x)
+        }
     }
 
     #[inline]
@@ -562,7 +759,7 @@ impl PunchyBassProcessor {
         let xl = in_l as f64 + guard;
         let xr = in_r as f64 - guard;
 
-        // LR4 crossover: LP (2x Butterworth) + HP (2x Butterworth) sum to unity allpass.
+        // 1. LR4 crossover: LP (2x Butterworth) + HP (2x Butterworth) sum to unity allpass.
         let mut low_l = self.ch[0].lp2.process(
             self.ch[0].lp1.process(xl, &self.lp_coef),
             &self.lp_coef,
@@ -581,20 +778,33 @@ impl PunchyBassProcessor {
             &self.hp_coef,
         );
 
-        // Clean subsonic floor + sub-bass boost + tight kick punch strictly on low band.
+        // 2. Clean 30 Hz subsonic floor before envelope detection.
         low_l = self.ch[0].subsonic.process(low_l, &self.subsonic_coef);
-        low_l = self.ch[0].sub_peak.process(low_l, &self.sub_peak_coef);
-        low_l = self.ch[0].kick_peak.process(low_l, &self.kick_peak_coef);
-
         low_r = self.ch[1].subsonic.process(low_r, &self.subsonic_coef);
-        low_r = self.ch[1].sub_peak.process(low_r, &self.sub_peak_coef);
-        low_r = self.ch[1].kick_peak.process(low_r, &self.kick_peak_coef);
 
+        // 3. Stereo-linked dual-envelope kick transient shaper + vocal-priority headroom ceiling.
+        let punch_drive =
+            self.cur.punch as f64 * (0.55 + 0.45 * self.cur.intensity as f64);
+        let (dyn_gain, atk_amt, low_ceil) = self.tracker.step(
+            low_l.abs().max(low_r.abs()),
+            high_l.abs().max(high_r.abs()),
+            punch_drive,
+        );
+
+        // 4. Restrained sub-bass body + dynamic transient boost + 80–115 Hz kick-onset thump.
+        let kick_l = self.ch[0].kick_bp.process(low_l, &self.kick_bp_coef);
+        let kick_r = self.ch[1].kick_bp.process(low_r, &self.kick_bp_coef);
+        low_l = self.ch[0].sub_peak.process(low_l, &self.sub_peak_coef) * dyn_gain
+            + kick_l * (atk_amt * 1.15);
+        low_r = self.ch[1].sub_peak.process(low_r, &self.sub_peak_coef) * dyn_gain
+            + kick_r * (atk_amt * 1.15);
+
+        // 5. Optional parallel low-band harmonic warmth.
         let warmth = self.cur.warmth as f64;
         low_l = Self::shape_warmth(low_l, warmth, &mut self.ch[0], self.dc_r, &self.warmth_lp_coef);
         low_r = Self::shape_warmth(low_r, warmth, &mut self.ch[1], self.dc_r, &self.warmth_lp_coef);
 
-        // Optional Mono Bass M/S collapse on low band only (upper stereo field stays wide).
+        // 6. Optional Mono Bass M/S collapse on low band only (upper stereo field stays wide).
         let mono = self.cur.mono_bass as f64;
         if mono > 0.002 {
             let mid = 0.5 * (low_l + low_r);
@@ -602,6 +812,14 @@ impl PunchyBassProcessor {
             low_l = mid + side;
             low_r = mid - side;
         }
+
+        // 7. Vocal-priority piecewise soft-knee low clipper with phase-zero harmonic delta LP:
+        //    leaves sub-knee low band phase-untouched (0° LR4 shift) while keeping clipping
+        //    overtones out of the vocal band and preventing master-limiter vocal pumping.
+        let delta_l = Self::soft_knee_clip(low_l, low_ceil) - low_l;
+        let delta_r = Self::soft_knee_clip(low_r, low_ceil) - low_r;
+        low_l += self.ch[0].clip_lp.process(delta_l, &self.clip_lp_coef);
+        low_r += self.ch[1].clip_lp.process(delta_r, &self.clip_lp_coef);
 
         let wet_l = (high_l + low_l) as f32;
         let wet_r = (high_r + low_r) as f32;
@@ -628,7 +846,7 @@ mod tests {
         let mut in_sq = 0.0_f64;
         let mut out_sq = 0.0_f64;
         for k in 0..total {
-            let s = (2.0 * PI * freq_hz * k as f64 / rate).sin() as f32 * 0.20;
+            let s = (2.0 * PI * freq_hz * k as f64 / rate).sin() as f32 * 0.18;
             let (l, _) = proc.process_stereo(s, s);
             if k > total / 2 {
                 in_sq += (s as f64) * (s as f64);
@@ -637,6 +855,19 @@ mod tests {
         }
         let ratio = (out_sq / in_sq.max(1e-24)).sqrt();
         20.0 * ratio.max(1e-12).log10()
+    }
+
+    fn band_rms(buf: &[f64], start: usize, end: usize, coef: &BiquadCoefs) -> f64 {
+        let mut b1 = BiquadState::default();
+        let mut b2 = BiquadState::default();
+        let mut sq = 0.0_f64;
+        for (k, &x) in buf.iter().enumerate() {
+            let y = b2.process(b1.process(x, coef), coef);
+            if k >= start && k < end {
+                sq += y * y;
+            }
+        }
+        (sq / (end - start).max(1) as f64).sqrt()
     }
 
     #[test]
@@ -659,9 +890,9 @@ mod tests {
     fn lr4_crossover_sums_flat_across_spectrum_at_44k_and_48k() {
         for &rate in &[44_100.0_f64, 48_000.0_f64] {
             let bw_q = 1.0 / SQRT_2;
-            let lp = design_lowpass(100.0, bw_q, rate);
-            let hp = design_highpass(100.0, bw_q, rate);
-            for &freq in &[40.0, 100.0, 300.0, 1_500.0, 8_000.0] {
+            let lp = design_lowpass(128.0, bw_q, rate);
+            let hp = design_highpass(128.0, bw_q, rate);
+            for &freq in &[40.0, 128.0, 300.0, 1_500.0, 8_000.0] {
                 let mut lp1 = BiquadState::default();
                 let mut lp2 = BiquadState::default();
                 let mut hp1 = BiquadState::default();
@@ -689,26 +920,97 @@ mod tests {
     }
 
     #[test]
-    fn punchy_preset_boosts_bass_while_keeping_vocal_range_transparent() {
+    fn punchy_preset_boosts_bass_cleanly_while_keeping_vocal_range_transparent() {
         let params = Arc::new(BassBoostParams::default());
         params.set(&BassBoostPreset::Punchy.default_config());
         let mut proc = PunchyBassProcessor::new(params, 48_000);
 
-        let bass_db = measure_tone_gain_db(&mut proc, 68.0, 48_000.0);
+        let bass_db = measure_tone_gain_db(&mut proc, 64.0, 48_000.0);
         proc.reset();
         let vocal_1k = measure_tone_gain_db(&mut proc, 1_000.0, 48_000.0);
         proc.reset();
         let vocal_4k = measure_tone_gain_db(&mut proc, 4_000.0, 48_000.0);
 
-        assert!(bass_db > 3.5, "expected clear sub-bass boost, got {bass_db:.2} dB");
         assert!(
-            vocal_1k.abs() < 0.5,
+            bass_db > 1.2 && bass_db < 4.5,
+            "steady sub-bass must stay tight and non-boomy, got {bass_db:.2} dB"
+        );
+        assert!(
+            vocal_1k.abs() < 0.25,
             "1 kHz vocal band must stay transparent, got {vocal_1k:.2} dB"
         );
         assert!(
-            vocal_4k.abs() < 0.5,
+            vocal_4k.abs() < 0.25,
             "4 kHz clarity band must stay transparent, got {vocal_4k:.2} dB"
         );
+    }
+
+    #[test]
+    fn dynamic_kick_transient_punches_hard_and_recovers_fast_without_vocal_pumping() {
+        let rate = 48_000.0_f64;
+        let n = (rate * 2.0) as usize;
+        let mut sig = Vec::with_capacity(n);
+        for k in 0..n {
+            let t = k as f64 / rate;
+            let bt = t % 0.5;
+            let kick_env = (-bt / 0.042).exp() * (1.0 - (-bt / 0.0015).exp());
+            let kick = 0.36
+                * kick_env
+                * (2.0 * PI * (55.0 * bt + 75.0 * 0.018 * (1.0 - (-bt / 0.018).exp()))).sin();
+            let sub_sus = 0.12 * (2.0 * PI * 55.0 * t).sin();
+            let vocal = 0.35 * (2.0 * PI * 1_000.0 * t).sin();
+            sig.push(kick + sub_sus + vocal);
+        }
+
+        let bw_q = 1.0 / SQRT_2;
+        let low_probe = design_lowpass(220.0, bw_q, rate);
+        let high_probe = design_highpass(400.0, bw_q, rate);
+        let k0 = 48_000usize;
+        let k1 = k0 + 1_920; // 0..40 ms kick hit window
+        let t0 = k0 + 7_200; // 150..300 ms sustained tail window
+        let t1 = k0 + 14_400;
+
+        let dry_kick = band_rms(&sig, k0, k1, &low_probe);
+        let dry_tail = band_rms(&sig, t0, t1, &low_probe);
+        let dry_vocal = band_rms(&sig, k0, k1, &high_probe);
+
+        for &(preset, min_kick_db, min_contrast_db) in &[
+            (BassBoostPreset::Punchy, 3.5_f64, 3.0_f64),
+            (BassBoostPreset::Basshead, 6.0_f64, 5.5_f64),
+        ] {
+            let params = Arc::new(BassBoostParams::default());
+            params.set(&preset.default_config());
+            let mut proc = PunchyBassProcessor::new(params, 48_000);
+
+            let wet: Vec<f64> = sig
+                .iter()
+                .map(|&x| proc.process_stereo(x as f32, x as f32).0 as f64)
+                .collect();
+
+            let wet_kick = band_rms(&wet, k0, k1, &low_probe);
+            let wet_tail = band_rms(&wet, t0, t1, &low_probe);
+            let wet_vocal_hit = band_rms(&wet, k0, k1, &high_probe);
+            let wet_vocal_tail = band_rms(&wet, t0, t1, &high_probe);
+
+            let kick_db = 20.0 * (wet_kick / dry_kick).log10();
+            let tail_db = 20.0 * (wet_tail / dry_tail).log10();
+            let contrast_db = kick_db - tail_db;
+            let vocal_shift_db = 20.0 * (wet_vocal_hit / dry_vocal).log10();
+            let vocal_pump_db = 20.0 * (wet_vocal_hit / wet_vocal_tail).log10();
+
+            assert!(
+                kick_db >= min_kick_db,
+                "{preset:?} expected strong kick hit >= {min_kick_db} dB, got {kick_db:.2} dB"
+            );
+            assert!(
+                contrast_db >= min_contrast_db,
+                "{preset:?} expected fast kick-vs-tail contrast >= {min_contrast_db} dB (anti-boom), got {contrast_db:.2} dB (tail={tail_db:.2} dB)"
+            );
+            assert!(
+                vocal_shift_db.abs() < 0.2 && vocal_pump_db.abs() < 0.2,
+                "{preset:?} vocal must remain untouched without pumping: shift={vocal_shift_db:.2} dB, pump={vocal_pump_db:.2} dB"
+            );
+        }
     }
 
     #[test]
@@ -717,7 +1019,7 @@ mod tests {
         params.set(&BassBoostConfig {
             enabled: true,
             intensity: 0.4,
-            freq_hz: 100.0,
+            freq_hz: 120.0,
             punch: 0.2,
             warmth: 0.0,
             mono_bass: 1.0,
@@ -776,7 +1078,10 @@ mod tests {
             }
         }
         let dc_avg = (sum / 24_000.0).abs();
-        assert!(dc_avg < 0.01, "DC offset after warmth must stay negligible, got {dc_avg}");
+        assert!(
+            dc_avg < 0.01,
+            "DC offset after warmth must stay negligible, got {dc_avg}"
+        );
     }
 
     #[test]
@@ -791,7 +1096,7 @@ mod tests {
         }
         assert!(proc.is_active());
 
-        // Disable while continuous signal keeps flowing: wet ramp finishes in ~15 ms,
+        // Disable while continuous signal keeps flowing: wet ramp finishes in ~25 ms,
         // after which processor must deactivate and return bit-exact bypass.
         params.set_disabled();
         for k in 4_800..12_000 {

@@ -2255,7 +2255,8 @@ mod tests {
         assert!(cfg.enable_bass_boost);
         assert!(cfg.enable_space_reverb);
 
-        cfg.bass_boost = crate::audio::BassBoostPreset::Club.default_config();
+        let expected_club = crate::audio::BassBoostPreset::Club.default_config();
+        cfg.bass_boost = expected_club;
         cfg.space_reverb = crate::audio::SpaceReverbPreset::VocalPlate.default_config();
         cfg.space_reverb.freeze = true;
         cfg.enable_eq = true;
@@ -2264,7 +2265,7 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed = AppConfig::parse_from_str(&json).unwrap();
         assert!(parsed.bass_boost.enabled);
-        assert!((parsed.bass_boost.intensity - 0.75).abs() < 1e-4);
+        assert!((parsed.bass_boost.intensity - expected_club.intensity).abs() < 1e-4);
         assert!(parsed.space_reverb.enabled);
         assert!(!parsed.space_reverb.freeze, "freeze must never persist enabled on disk");
         assert!(parsed.enable_eq);
