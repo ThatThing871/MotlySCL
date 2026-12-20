@@ -111,13 +111,44 @@ pub fn extract_client_id_from_js(js: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
+const SCRAPE_CLIENT_ID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const HOMEPAGE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const JS_CANDIDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_JS_CANDIDATES: usize = 6;
+const MAX_CONCURRENT_JS_FETCHES: usize = 2;
+
 pub async fn scrape_client_id(client: &Client) -> Result<String, String> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        scrape_client_id_inner(client),
-    )
-    .await
-    .map_err(|_| "Timed out scraping SoundCloud client_id".to_string())?
+    tokio::time::timeout(SCRAPE_CLIENT_ID_TIMEOUT, scrape_client_id_inner(client))
+        .await
+        .map_err(|_| "Timed out scraping SoundCloud client_id".to_string())?
+}
+
+async fn race_client_id_candidates<F, Fut>(
+    urls: impl IntoIterator<Item = String>,
+    max_concurrent: usize,
+    candidate_timeout: std::time::Duration,
+    mut fetch_one: F,
+) -> Option<String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let mut script_iter = urls.into_iter().take(MAX_JS_CANDIDATES);
+    let mut fetches = FuturesUnordered::new();
+    for _ in 0..max_concurrent.max(1) {
+        if let Some(url) = script_iter.next() {
+            fetches.push(tokio::time::timeout(candidate_timeout, fetch_one(url)));
+        }
+    }
+    while let Some(res) = fetches.next().await {
+        if let Ok(Some(cid)) = res {
+            return Some(cid);
+        }
+        if let Some(url) = script_iter.next() {
+            fetches.push(tokio::time::timeout(candidate_timeout, fetch_one(url)));
+        }
+    }
+    None
 }
 
 async fn scrape_client_id_inner(client: &Client) -> Result<String, String> {
@@ -126,59 +157,53 @@ async fn scrape_client_id_inner(client: &Client) -> Result<String, String> {
     const MAX_HOMEPAGE_HTML_BYTES: usize = 6 * 1024 * 1024;
     const MAX_JS_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
 
-    let resp = client
-        .get(SC_BASE_URL)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to reach soundcloud.com: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("soundcloud.com returned HTTP {}", resp.status()));
-    }
-    let html_bytes = super::read_bounded_bytes(resp, MAX_HOMEPAGE_HTML_BYTES)
-        .await
-        .map_err(|e| format!("Failed to read soundcloud.com body: {e}"))?;
+    let html_bytes = tokio::time::timeout(HOMEPAGE_FETCH_TIMEOUT, async {
+        let resp = client
+            .get(SC_BASE_URL)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach soundcloud.com: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("soundcloud.com returned HTTP {}", resp.status()));
+        }
+        super::read_bounded_bytes(resp, MAX_HOMEPAGE_HTML_BYTES)
+            .await
+            .map_err(|e| format!("Failed to read soundcloud.com body: {e}"))
+    })
+    .await
+    .map_err(|_| "Timed out fetching soundcloud.com homepage".to_string())??;
     let html = String::from_utf8_lossy(&html_bytes);
 
     if let Some(cid) = extract_client_id_from_hydration(&html) {
         return Ok(cid);
     }
 
-    // Fetch up to 6 candidate JS bundles concurrently, stopping immediately on the first match
-    // (dropping `FuturesUnordered` cancels remaining downloads) and capping each bundle at 4 MiB.
     let scripts = extract_asset_script_urls(&html);
-    let mut fetches: FuturesUnordered<_> = scripts
-        .into_iter()
-        .rev()
-        .take(6)
-        .map(|script_url| {
+    // Fetch up to 6 candidate JS bundles with concurrency capped at 2 (bounding transient
+    // peak RAM to <= 8 MiB instead of 24 MiB) and a single 5s total budget per candidate
+    // (3 waves x 5s + <= 5s homepage == 20s overall deadline), stopping immediately on match.
+    let found = race_client_id_candidates(
+        scripts.into_iter().rev(),
+        MAX_CONCURRENT_JS_FETCHES,
+        JS_CANDIDATE_TIMEOUT,
+        |script_url| {
             let client = client.clone();
             async move {
-                let resp = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    client.get(&script_url).send(),
-                )
-                .await
-                .ok()?
-                .ok()?;
+                let resp = client.get(&script_url).send().await.ok()?;
                 if !resp.status().is_success() {
                     return None;
                 }
-                let buf = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    super::read_bounded_bytes(resp, MAX_JS_BUNDLE_BYTES),
-                )
-                .await
-                .ok()?
-                .ok()?;
+                let buf = super::read_bounded_bytes(resp, MAX_JS_BUNDLE_BYTES)
+                    .await
+                    .ok()?;
                 let js = String::from_utf8_lossy(&buf);
                 extract_client_id_from_js(&js)
             }
-        })
-        .collect();
-    while let Some(found) = fetches.next().await {
-        if let Some(cid) = found {
-            return Ok(cid);
-        }
+        },
+    )
+    .await;
+    if let Some(cid) = found {
+        return Ok(cid);
     }
 
     Err("Could not extract SoundCloud client_id from homepage".to_string())
@@ -436,5 +461,63 @@ mod tests {
         assert!(!is_unauthorized_auth_error("HTTP 429 Too Many Requests"));
         assert!(!is_unauthorized_auth_error("HTTP 403 Forbidden"));
         assert!(!is_unauthorized_auth_error("OAuth API unreachable"));
+    }
+
+    #[test]
+    fn scrape_timeout_budget_fits_all_candidate_waves_within_deadline() {
+        let waves = MAX_JS_CANDIDATES.div_ceil(MAX_CONCURRENT_JS_FETCHES) as u32;
+        assert_eq!(waves, 3);
+        assert!(
+            HOMEPAGE_FETCH_TIMEOUT + JS_CANDIDATE_TIMEOUT * waves <= SCRAPE_CLIENT_ID_TIMEOUT,
+            "all 6 JS candidates (3 waves of 2) plus homepage fetch must fit inside the 20s deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn rolling_fetch_pool_reaches_fifth_candidate_while_capping_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let urls: Vec<String> = (1..=6).map(|i| format!("https://a-v2.sndcdn.com/assets/{i}.js")).collect();
+
+        let active_c = active.clone();
+        let max_c = max_seen.clone();
+        let found = race_client_id_candidates(
+            urls,
+            MAX_CONCURRENT_JS_FETCHES,
+            std::time::Duration::from_millis(45),
+            move |url| {
+                let active_c = active_c.clone();
+                let max_c = max_c.clone();
+                async move {
+                    let cur = active_c.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_c.fetch_max(cur, Ordering::AcqRel);
+                    struct Guard(Arc<AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _guard = Guard(active_c);
+
+                    if url.ends_with("/5.js") {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        return Some("clientIdFromFifthCandidate001".to_string());
+                    }
+                    // Candidates 1..=4 stall past the per-candidate timeout.
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    None
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(found.as_deref(), Some("clientIdFromFifthCandidate001"));
+        assert!(
+            max_seen.load(Ordering::Acquire) <= MAX_CONCURRENT_JS_FETCHES,
+            "concurrency must stay capped at MAX_CONCURRENT_JS_FETCHES"
+        );
     }
 }

@@ -55,7 +55,7 @@ use crate::api::made_for_you::DiscoverShelf;
 use crate::api::oauth_login::run_browser_oauth_flow;
 use crate::api::{SoundCloudClient, MOTLY_AUTH_API_HOST};
 use crate::artwork::{ArtworkCache, ArtworkPalette, THUMB_SIZE_GRID_PX, THUMB_SIZE_LIST_PX};
-use crate::audio::headless::compute_next_track_hint;
+use crate::audio::headless::{compute_next_track_hint, BgAction};
 use crate::audio::{
     list_output_devices, AudioEngine, EqParams, HeadlessController, MediaAction, MediaController,
     PlayTrackRequest,
@@ -240,6 +240,7 @@ pub struct MotlyApp {
 
     playlists: Vec<Playlist>,
     imported_playlists: Vec<Playlist>,
+    imported_playlists_read_only: bool,
     selected_playlist_id: Option<u64>,
     pending_play_playlist_id: Option<u64>,
     pending_playlist_removed: Option<(u64, Vec<u64>)>,
@@ -402,7 +403,7 @@ impl MotlyApp {
         egui_ctx: &egui::Context,
         window: &Window,
         window_hidden: Arc<AtomicBool>,
-        wake_tray: Arc<dyn Fn() + Send + Sync>,
+        wake_tray: crate::platform::TrayWakeFn,
         sync_tray: crate::platform::TraySyncFn,
         rt: tokio::runtime::Handle,
         cfg_path: PathBuf,
@@ -582,7 +583,11 @@ impl MotlyApp {
         let initial_accent = resolve_accent(config.accent_mode, None);
         set_backdrop_effects_enabled(config.enable_backdrop_effects);
         glass_gl::set_shader_enabled(config.enable_liquid_glass_shader);
-        let imported_playlists = load_imported_playlists(&cfg_path);
+        let (imported_playlists, imported_playlists_read_only) =
+            match load_imported_playlists(&cfg_path) {
+                Ok(list) => (list, false),
+                Err(_) => (Vec::new(), true),
+            };
         let cached_library = if has_saved_token {
             load_library_cache(&cfg_path)
         } else {
@@ -715,6 +720,7 @@ impl MotlyApp {
             likes_error: None,
             playlists: initial_playlists,
             imported_playlists,
+            imported_playlists_read_only,
             selected_playlist_id: None,
             pending_play_playlist_id: None,
             pending_playlist_removed: None,
@@ -978,6 +984,12 @@ impl MotlyApp {
 
     pub(super) fn cleanup_on_tab_leave(&mut self, prev_tab: NavTab, next_tab: NavTab) -> bool {
         let mut freed_heavy = false;
+        if prev_tab != next_tab {
+            // Bound `egui::AnimationManager` growth across scrolled virtualized track lists
+            // without ever clearing animations mid-frame (which would jitter hover transitions).
+            // Deliberately preserves `search_results` across short-term tab switches.
+            self.egui_ctx.clear_animations();
+        }
         if prev_tab == NavTab::Discover && next_tab != NavTab::Discover {
             self.clear_discover_state();
             freed_heavy = true;
@@ -1128,6 +1140,7 @@ impl MotlyApp {
         lyrics_view::clear_lyrics_cache(ctx);
         ctx.clear_animations();
         reset_fonts_for_sleep(ctx, &mut self.loaded_script_fonts);
+        crate::platform::secrets::release_cached_store();
         if !self.profile_view_open {
             self.clear_profile_state();
         }
@@ -1773,6 +1786,9 @@ impl NativeApp for MotlyApp {
     }
 
     fn on_hide_to_tray(&mut self, ctx: &egui::Context, _window: &Window) {
+        if forward_pending_tray_playback_actions(&self.tray_rx, &self.headless.tx) {
+            self.explicit_quit = true;
+        }
         let snap = self.audio.snapshot();
         if snap.has_track {
             self.persist_current_progress(
@@ -1972,13 +1988,15 @@ impl NativeApp for MotlyApp {
         // Windows/Linux, Command on macOS. Using it keeps the Windows/Linux bindings
         // byte-for-byte identical while making every shortcut a ⌘-shortcut on macOS.
         set_active_theme(self.config.theme_preset);
-        sync_egui_theme(
-            ctx,
-            if self.now_playing_open || self.miniplayer_mode {
-                crate::config::ThemePreset::AppleMusicDark
-            } else {
-                self.config.theme_preset
-            },
+        let effective_theme = if self.now_playing_open || self.miniplayer_mode {
+            crate::config::ThemePreset::AppleMusicDark
+        } else {
+            self.config.theme_preset
+        };
+        sync_egui_theme(ctx, effective_theme);
+        #[cfg(target_os = "macos")]
+        crate::platform::macos_app::set_light_appearance(
+            effective_theme == crate::config::ThemePreset::ApplePearlLight,
         );
         set_backdrop_effects_enabled(self.config.enable_backdrop_effects);
         glass_gl::set_shader_enabled(self.config.enable_liquid_glass_shader);
@@ -2185,15 +2203,6 @@ impl NativeApp for MotlyApp {
         );
         let now_playing_t = np_raw.clamp(0.0, 1.0);
         let sheet_animating = now_playing_t > 0.01 && now_playing_t < 0.99;
-
-        // Keep native VSync cadence strictly while the visible Lyrics tab is playing so
-        // animations never stutter when the mouse stops or another window (e.g. Task Manager)
-        // opens/closes without returning focus. `runner.rs` automatically pauses GPU work when
-        // minimized, hidden in System Tray, or fully covered by a maximized/fullscreen window.
-        self.lyrics_smooth_pacing = self.now_playing_open
-            && self.show_lyrics
-            && self.config.enable_lyrics
-            && snap.is_playing;
 
         // ── 1. Moving Cover-Color Backdrop (64×48 CPU plasma, zero GLSL bloat) ─
         let crossfading = self.paint_backdrop(
@@ -2847,20 +2856,30 @@ impl NativeApp for MotlyApp {
             }
         }
         if let Some(pid) = main_action.delete_imported_playlist {
-            self.imported_playlists.retain(|p| p.id != pid);
-            self.playlists.retain(|p| p.id != pid);
-            if self.selected_playlist_id == Some(pid) {
-                self.selected_playlist_id = None;
-            }
-            if let Err(e) = save_imported_playlists(&self.cfg_path, &self.imported_playlists) {
+            if self.imported_playlists_read_only {
                 let warn = format!(
-                    "{} ({e})",
+                    "{} (existing imported_playlists.json exceeds safety cap or could not be parsed; preserved on disk)",
                     tr(self.config.language).toast_import_save_failed
                 );
                 self.show_toast(ctx, ToastKind::Error, warn);
             } else {
-                let msg = tr(self.config.language).toast_playlist_deleted;
-                self.show_toast(ctx, ToastKind::Info, msg);
+                let prev_imported = self.imported_playlists.clone();
+                self.imported_playlists.retain(|p| p.id != pid);
+                if let Err(e) = save_imported_playlists(&self.cfg_path, &self.imported_playlists) {
+                    self.imported_playlists = prev_imported;
+                    let warn = format!(
+                        "{} ({e})",
+                        tr(self.config.language).toast_import_save_failed
+                    );
+                    self.show_toast(ctx, ToastKind::Error, warn);
+                } else {
+                    self.playlists.retain(|p| p.id != pid);
+                    if self.selected_playlist_id == Some(pid) {
+                        self.selected_playlist_id = None;
+                    }
+                    let msg = tr(self.config.language).toast_playlist_deleted;
+                    self.show_toast(ctx, ToastKind::Info, msg);
+                }
             }
         }
         if main_action.close_playlist {
@@ -3573,6 +3592,8 @@ impl NativeApp for MotlyApp {
             .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()));
         let lyrics_active =
             self.now_playing_open && self.show_lyrics && self.config.enable_lyrics;
+        let synced_lyrics_active =
+            lyrics_active && self.lyrics.as_ref().is_some_and(|l| !l.synced.is_empty());
         if lyrics_active {
             self.lyrics_session_rendered = true;
         } else if !self.now_playing_open && now_playing_t <= 0.01 {
@@ -3604,7 +3625,8 @@ impl NativeApp for MotlyApp {
 
         // ── 6. Ultra-Low-CPU Frame Pacing ────────────────────────────────────
         // Never uses ControlFlow::Poll; idles at 0.0% CPU when paused or in System Tray.
-        self.lyrics_smooth_pacing = lyrics_active && snap.is_playing;
+        // Only engage native VSync smooth pacing when synced lyrics lines actually exist.
+        self.lyrics_smooth_pacing = synced_lyrics_active && snap.is_playing;
         let visible_spinner = self.any_visible_spinner();
         let animating_ui = crossfading || accent_shifting || sheet_animating;
         if let Some(delay) = compute_repaint_delay(FramePacingInput {
@@ -3615,8 +3637,8 @@ impl NativeApp for MotlyApp {
             animating_ui,
             kawarp_backdrop: self.config.enable_backdrop_effects
                 && self.config.backdrop_style == BackdropStyle::Kawarp,
-            now_playing_active: self.now_playing_open && !lyrics_active,
-            synced_lyrics_active: lyrics_active,
+            now_playing_active: self.now_playing_open && !synced_lyrics_active,
+            synced_lyrics_active,
         }) {
             ctx.request_repaint_after(delay);
         }
@@ -3748,6 +3770,35 @@ impl MotlyApp {
 fn should_fetch_search_tab(active_query: &str, loaded_tab_query: &str) -> bool {
     let trimmed = active_query.trim();
     !trimmed.is_empty() && trimmed != loaded_tab_query.trim()
+}
+
+/// Forwards any queued tray playback actions (`PlayPause`/`Next`/`Previous`) directly to
+/// `HeadlessController` when hiding to Tray arrives before the next UI redraw, so user
+/// tray clicks are executed immediately instead of sitting in `tray_rx` until next Show.
+/// Returns `true` if a `TrayAction::Quit` was observed while draining.
+fn forward_pending_tray_playback_actions(
+    tray_rx: &Receiver<TrayAction>,
+    headless_tx: &Sender<BgAction>,
+) -> bool {
+    let mut saw_quit = false;
+    while let Ok(action) = tray_rx.try_recv() {
+        match action {
+            TrayAction::PlayPause => {
+                let _ = headless_tx.send(BgAction::Toggle);
+            }
+            TrayAction::Next => {
+                let _ = headless_tx.send(BgAction::Next);
+            }
+            TrayAction::Previous => {
+                let _ = headless_tx.send(BgAction::Previous);
+            }
+            TrayAction::Quit => {
+                saw_quit = true;
+            }
+            TrayAction::ShowRequested => {}
+        }
+    }
+    saw_quit
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3909,5 +3960,69 @@ mod tests {
             synced_lyrics_active: false,
         });
         assert_eq!(library_unfocused, Some(Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn frame_pacing_throttles_plain_or_missing_lyrics_instead_of_vsync_loop() {
+        // When Lyrics tab is open without synced timestamps, `synced_lyrics_active` is false
+        // and `now_playing_active` stays true -> ~30fps focused (or 500ms without Kawarp),
+        // and 1 Hz unfocused, never `Duration::ZERO`.
+        let plain_focused_kawarp = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: true,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(plain_focused_kawarp, Some(Duration::from_millis(33)));
+
+        let plain_focused_static = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: false,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(plain_focused_static, Some(Duration::from_millis(500)));
+
+        let plain_unfocused = compute_repaint_delay(FramePacingInput {
+            window_focused: false,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: true,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(plain_unfocused, Some(Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn hide_to_tray_forwards_queued_playback_actions_to_headless_and_tracks_quit() {
+        let (tray_tx, tray_rx) = crossbeam_channel::unbounded();
+        let (bg_tx, bg_rx) = crossbeam_channel::unbounded();
+
+        tray_tx.send(TrayAction::PlayPause).unwrap();
+        tray_tx.send(TrayAction::ShowRequested).unwrap();
+        tray_tx.send(TrayAction::Next).unwrap();
+        tray_tx.send(TrayAction::Previous).unwrap();
+
+        assert!(!forward_pending_tray_playback_actions(&tray_rx, &bg_tx));
+        assert!(matches!(bg_rx.try_recv(), Ok(BgAction::Toggle)));
+        assert!(matches!(bg_rx.try_recv(), Ok(BgAction::Next)));
+        assert!(matches!(bg_rx.try_recv(), Ok(BgAction::Previous)));
+        assert!(bg_rx.try_recv().is_err());
+        assert!(tray_rx.try_recv().is_err());
+
+        tray_tx.send(TrayAction::Quit).unwrap();
+        assert!(forward_pending_tray_playback_actions(&tray_rx, &bg_tx));
+        assert!(bg_rx.try_recv().is_err());
     }
 }

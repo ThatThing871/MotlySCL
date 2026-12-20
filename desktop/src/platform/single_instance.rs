@@ -160,19 +160,25 @@ mod imp {
                 return Ok(p);
             }
         }
-        if let Ok(meta) = fs::metadata("/proc/self") {
-            let uid_dir = PathBuf::from(format!("/run/user/{}", meta.uid()));
+        let proc_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
+        if let Some(uid) = proc_uid {
+            let uid_dir = PathBuf::from(format!("/run/user/{uid}"));
             if uid_dir.is_dir() {
                 return Ok(uid_dir);
             }
         }
+        let uid = proc_uid.ok_or_else(|| "cannot resolve user uid for runtime dir".to_string())?;
         if let Some(parent) = cfg_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|e| format!("create runtime dir: {e}"))?;
-            return Ok(parent.to_path_buf());
+            let candidate = parent.join("runtime");
+            if candidate
+                .join("motly-scl-0123456789abcdef.sock")
+                .as_os_str()
+                .len()
+                < 104
+            {
+                return ensure_private_runtime_dir(candidate, uid);
+            }
         }
-        let uid = fs::metadata("/proc/self")
-            .map_err(|e| format!("cannot resolve user uid for runtime dir: {e}"))?
-            .uid();
         let fallback = std::env::temp_dir().join(format!("motly-scl-uid-{uid}"));
         ensure_private_runtime_dir(fallback, uid)
     }
@@ -351,6 +357,7 @@ mod imp {
     impl Drop for InstanceGuard {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::Release);
+            let mut woke = false;
             for _ in 0..5 {
                 let wake = unsafe {
                     CreateFileW(
@@ -367,6 +374,7 @@ mod imp {
                     unsafe {
                         let _ = CloseHandle(wake);
                     }
+                    woke = true;
                     break;
                 }
                 if unsafe { GetLastError() } == ERROR_PIPE_BUSY {
@@ -378,7 +386,9 @@ mod imp {
                 }
             }
             if let Some(h) = self.thread.take() {
-                let _ = h.join();
+                if woke || h.is_finished() {
+                    let _ = h.join();
+                }
             }
             unsafe {
                 if self.mutex.0 != 0 {

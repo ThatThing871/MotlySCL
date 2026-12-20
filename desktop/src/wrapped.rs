@@ -84,7 +84,10 @@ pub fn wrapped_stats_path(cfg_path: &Path) -> PathBuf {
 
 fn load_wrapped_stats_unlocked(cfg_path: &Path) -> Result<WrappedStats, String> {
     let path = wrapped_stats_path(cfg_path);
-    let raw = match fs::read_to_string(&path) {
+    let raw = match crate::config::read_file_to_string_bounded(
+        &path,
+        crate::config::MAX_SMALL_JSON_BYTES,
+    ) {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(WrappedStats::default()),
         Err(e) => return Err(format!("Failed to read {}: {e}", path.display())),

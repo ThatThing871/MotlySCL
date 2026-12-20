@@ -160,12 +160,12 @@ for req in \
   libX11-xcb.so.1 \
   libwayland-cursor.so.0 \
   libwayland-egl.so.1; do
-  test -f "verify-extract/squashfs-root/usr/lib/$req" || {
+  [[ -f "verify-extract/squashfs-root/usr/lib/$req" ]] || {
     echo "ERROR: Missing required bundled library $req"
     exit 1
   }
 done
-test -x verify-extract/squashfs-root/AppRun
+[[ -x verify-extract/squashfs-root/AppRun ]]
 desktop-file-validate verify-extract/squashfs-root/motly-scl.desktop
 appstreamcli validate-tree --no-net verify-extract/squashfs-root
 

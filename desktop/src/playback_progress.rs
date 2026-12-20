@@ -8,7 +8,6 @@
 //! - Coalesced async background writer (`ProgressDiskSaver`) ensures at most one disk write in
 //!   flight at a time, never stalls the UI thread, and avoids forced `fsync` on sparse checkpoints.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -85,7 +84,10 @@ impl PlaybackProgressStore {
     /// Loads progress records from `<cfg_dir>/playback_progress.json`, enforcing strict bounds.
     pub fn load(cfg_path: &Path) -> Self {
         let path = progress_path(cfg_path);
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = crate::config::read_file_to_string_bounded(
+            &path,
+            crate::config::MAX_SMALL_JSON_BYTES,
+        ) else {
             return Self::default();
         };
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -507,6 +509,6 @@ mod tests {
         assert_eq!(sess.track.id, 42);
         assert!((sess.position_secs - 203.0).abs() < 0.01);
 
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

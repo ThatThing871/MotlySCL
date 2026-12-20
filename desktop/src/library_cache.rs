@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::write_atomic_private_opts;
+use crate::config::{
+    read_file_to_string_bounded, write_atomic_private_opts, MAX_LARGE_JSON_BYTES,
+};
 use crate::models::{Playlist, Track, User};
 
 pub const MAX_CACHED_LIKES: usize = 200;
@@ -39,7 +41,7 @@ pub fn library_cache_path(cfg_path: &Path) -> PathBuf {
 /// Loads the last cached signed-in library snapshot (if present and valid JSON).
 pub fn load_library_cache(cfg_path: &Path) -> Option<CachedLibrary> {
     let path = library_cache_path(cfg_path);
-    let raw = fs::read_to_string(&path).ok()?;
+    let raw = read_file_to_string_bounded(&path, MAX_LARGE_JSON_BYTES).ok()?;
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let mut cached = serde_json::from_str::<CachedLibrary>(raw).ok()?;
     cached.likes_tracks.truncate(MAX_CACHED_LIKES);

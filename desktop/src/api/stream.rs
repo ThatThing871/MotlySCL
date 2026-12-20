@@ -855,6 +855,7 @@ async fn stream_hls_from_offset_inner(
     let is_complete = start_idx == 0;
 
     // Validate encryption method up front so Widevine/FairPlay CENC falls back immediately.
+    const MAX_HLS_DISTINCT_KEYS: usize = 32;
     let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
     match &playlist.init_key {
         HlsKeyDirective::UnsupportedDrm(m) => {
@@ -872,6 +873,9 @@ async fn stream_hls_from_offset_inner(
                 return Err(format!("Unsupported HLS DRM method: {m}"));
             }
             HlsKeyDirective::Aes128 { uri, .. } if !key_cache.contains_key(uri) => {
+                if key_cache.len() >= MAX_HLS_DISTINCT_KEYS {
+                    return Err("HLS playlist exceeded distinct AES-128 key limit".to_string());
+                }
                 let key = fetch_hls_aes_key(sc, uri).await?;
                 key_cache.insert(uri.clone(), key);
             }
@@ -1005,9 +1009,8 @@ impl SoundCloudClient {
             .await
             .map_err(|e| format!("Transcoding resolve error: {e}"))?;
         if resp.status().is_success() {
-            let resolved: TranscodingResolveResponse = resp
-                .json()
-                .await
+            let body = super::read_bounded_json_bytes(resp).await?;
+            let resolved: TranscodingResolveResponse = serde_json::from_slice(&body)
                 .map_err(|e| format!("Transcoding JSON decode: {e}"))?;
             return Ok(resolved.url);
         }
@@ -1031,9 +1034,8 @@ impl SoundCloudClient {
                         .await
                         .map_err(|e| format!("Transcoding retry error: {e}"))?;
                     if retry_resp.status().is_success() {
-                        let resolved: TranscodingResolveResponse = retry_resp
-                            .json()
-                            .await
+                        let body = super::read_bounded_json_bytes(retry_resp).await?;
+                        let resolved: TranscodingResolveResponse = serde_json::from_slice(&body)
                             .map_err(|e| format!("Transcoding JSON decode: {e}"))?;
                         return Ok(resolved.url);
                     }
@@ -1053,9 +1055,8 @@ impl SoundCloudClient {
             .await
             .map_err(|e| format!("Anonymous track lookup error: {e}"))?;
         if resp.status().is_success() {
-            return resp
-                .json::<ResolvedTrackDto>()
-                .await
+            let body = super::read_bounded_json_bytes(resp).await?;
+            return serde_json::from_slice::<ResolvedTrackDto>(&body)
                 .map_err(|e| format!("Anonymous track JSON decode: {e}"));
         }
         let status = resp.status();
@@ -1068,9 +1069,8 @@ impl SoundCloudClient {
                         .await
                         .map_err(|e| format!("Anonymous track retry error: {e}"))?;
                     if retry.status().is_success() {
-                        return retry
-                            .json::<ResolvedTrackDto>()
-                            .await
+                        let body = super::read_bounded_json_bytes(retry).await?;
+                        return serde_json::from_slice::<ResolvedTrackDto>(&body)
                             .map_err(|e| format!("Anonymous track JSON decode: {e}"));
                     }
                 }

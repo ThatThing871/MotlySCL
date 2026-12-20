@@ -16,7 +16,7 @@ pub mod win_taskbar;
 
 pub use runner::{run_native_app, HiddenTrimFn, NativeApp, NativeWindowConfig, TraySyncFn};
 pub use single_instance::{acquire_or_activate, ActivateSlot, InstanceOutcome};
-pub use tray::{TrayAction, TrayController};
+pub use tray::{TrayAction, TrayController, TrayWakeFn};
 
 /// Advises the OS allocator to release unused heap pages back to the kernel
 /// when idling in tray/menu bar, minimizing to taskbar/Dock, or unloading heavy features.

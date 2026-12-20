@@ -460,13 +460,25 @@ impl CastManager {
                 duration_secs: dur_secs,
             };
 
-            // 1. Fast path: already cached on disk.
-            if let Some(cached_path) = cache.resolve_valid_cached(req.track_id) {
-                if !still_active() {
-                    return;
-                }
+            // 1. Fast path: already cached on disk (run sync FS probe off the 1-worker async thread).
+            let probe_cache = cache.clone();
+            let probe_track_id = req.track_id;
+            let cached_probe = tokio::task::spawn_blocking(move || {
+                let cached_path = probe_cache.resolve_valid_cached(probe_track_id)?;
                 let fmt = sniff_file_format(&cached_path);
                 let len = fs::metadata(&cached_path).ok().map(|m| m.len());
+                let quality = probe_cache.read_quality(probe_track_id);
+                Some((cached_path, fmt, len, quality))
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if !still_active() {
+                return;
+            }
+
+            if let Some((cached_path, fmt, len, quality)) = cached_probe {
                 let rel_path = relay.set_entry(RelayEntry {
                     gen,
                     track_id: req.track_id,
@@ -485,7 +497,7 @@ impl CastManager {
                 });
                 let _ = event_tx.send(AppEvent::TrackLoadReady {
                     generation: gen,
-                    quality: cache.read_quality(req.track_id),
+                    quality,
                 });
                 (repaint)();
                 return;
@@ -555,24 +567,33 @@ impl CastManager {
                 }
             });
 
-            if !still_active() {
+            let registered = if still_active() {
+                let mut slot = lock_unpoisoned(&active_load);
+                // Re-check atomic generation & cancel under `active_load` so an older
+                // task can never race past and abort a newer track's active download.
+                if !cancel.load(Ordering::Acquire) && load_gen.load(Ordering::Acquire) == gen {
+                    if let Some(prev) = slot.replace(ActiveCastLoad {
+                        gen,
+                        live: live.clone(),
+                        abort_handle: dl_handle.abort_handle(),
+                    }) {
+                        prev.live.abort();
+                        prev.abort_handle.abort();
+                        tokio::spawn(remove_part_with_retry(prev.live.part_path.clone()));
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !registered {
                 cancel.store(true, Ordering::Release);
                 live.abort();
                 dl_handle.abort();
                 remove_part_with_retry(part_path).await;
                 return;
-            }
-            {
-                let mut slot = lock_unpoisoned(&active_load);
-                if let Some(prev) = slot.replace(ActiveCastLoad {
-                    gen,
-                    live: live.clone(),
-                    abort_handle: dl_handle.abort_handle(),
-                }) {
-                    prev.live.abort();
-                    prev.abort_handle.abort();
-                    tokio::spawn(remove_part_with_retry(prev.live.part_path.clone()));
-                }
             }
 
             // Wait until initial audio header bytes hit disk (`>= 16 KiB` or download finished).
@@ -612,10 +633,28 @@ impl CastManager {
                         (repaint)();
                     }
                 }
+                let mut slot = lock_unpoisoned(&active_load);
+                if slot.as_ref().is_some_and(|cur| cur.gen == gen) {
+                    slot.take();
+                }
                 return;
             }
 
-            let fmt = sniff_file_format(&part_path);
+            let sniff_path = part_path.clone();
+            let fmt = tokio::task::spawn_blocking(move || sniff_file_format(&sniff_path))
+                .await
+                .unwrap_or_else(|_| sniff_audio_format(&[]));
+            if !still_active() {
+                cancel.store(true, Ordering::Release);
+                live.abort();
+                dl_handle.abort();
+                remove_part_with_retry(part_path).await;
+                let mut slot = lock_unpoisoned(&active_load);
+                if slot.as_ref().is_some_and(|cur| cur.gen == gen) {
+                    slot.take();
+                }
+                return;
+            }
             let known_len = {
                 let t = live.total();
                 (t > 0).then_some(t)
@@ -664,17 +703,38 @@ impl CastManager {
                             && !cancel.load(Ordering::Acquire)
                         {
                             let final_path = dl_cache.track_path(dl_track_id);
-                            if sink.finalize_to(&final_path).is_ok() {
-                                // Promote the relay entry immediately before running disk-cache
-                                // eviction so an active speaker GET/Range never hits a TOCTOU gap.
-                                if still_active() {
-                                    let final_len = fs::metadata(&final_path).ok().map(|m| m.len());
-                                    relay.promote_completed_path(gen, final_path, final_len);
+                            let fin_path_clone = final_path.clone();
+                            let fin_cancel = cancel.clone();
+                            let finalized = tokio::task::spawn_blocking(move || {
+                                if fin_cancel.load(Ordering::Acquire) {
+                                    return None;
                                 }
-                                dl_cache.write_quality(dl_track_id, quality);
-                                dl_cache.enforce_limit(dl_limit, Some(dl_track_id));
-                            } else {
-                                drop(sink);
+                                sink.publish_to_keeping_part(&fin_path_clone).ok()
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(final_len) = finalized {
+                                // Publish the completed cache path to the relay BEFORE removing
+                                // `.part` or running cache eviction so speaker GET/Range requests
+                                // never see a missing-file window during finalization.
+                                if still_active() {
+                                    relay.promote_completed_path(
+                                        gen,
+                                        final_path,
+                                        Some(final_len),
+                                    );
+                                }
+                                remove_part_with_retry(part_path).await;
+                                let evict_cache = dl_cache.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    evict_cache.write_quality(dl_track_id, quality);
+                                    evict_cache.enforce_limit(dl_limit, Some(dl_track_id));
+                                });
+                            } else if should_remove_part_after_failed_publish(
+                                still_active(),
+                                cancel.load(Ordering::Acquire),
+                            ) {
                                 remove_part_with_retry(part_path).await;
                             }
                         } else if cancel.load(Ordering::Acquire) {
@@ -1308,6 +1368,7 @@ async fn run_dlna_session(
     let mut firewall_deadline: Option<Instant> = None;
     let mut poll_interval = tokio::time::interval(Duration::from_millis(1200));
     poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut paused_poll_skip: u8 = 0;
     let mut disconnect_reason: Option<String> = None;
 
     loop {
@@ -1365,18 +1426,23 @@ async fn run_dlna_session(
                         }
                         let _ = event_tx.send(AppEvent::TrackBuffering { generation: gen, buffering: false });
                         (repaint)();
+                        paused_poll_skip = 0;
                         firewall_deadline = Some(Instant::now() + FIREWALL_HINT_DELAY);
                     }
                     CastSessionCmd::Play => {
+                        paused_poll_skip = 0;
                         let _ = dlna.play().await;
                     }
                     CastSessionCmd::Pause => {
+                        paused_poll_skip = 0;
                         let _ = dlna.pause().await;
                     }
                     CastSessionCmd::Stop => {
+                        paused_poll_skip = 0;
                         let _ = dlna.stop().await;
                     }
                     CastSessionCmd::Seek(secs) => {
+                        paused_poll_skip = 0;
                         let _ = dlna.seek(secs).await;
                     }
                     CastSessionCmd::SetVolume(vol) => {
@@ -1385,12 +1451,24 @@ async fn run_dlna_session(
                 }
             }
             _ = poll_interval.tick() => {
-                let should_poll = {
+                let (should_poll, is_playing) = {
                     let st = lock_unpoisoned(&snap);
-                    st.has_track && st.loading_gen == 0
+                    (st.has_track && st.loading_gen == 0, st.is_playing)
                 };
                 if !should_poll {
+                    paused_poll_skip = 0;
                     continue;
+                }
+                if is_playing {
+                    paused_poll_skip = 0;
+                } else {
+                    // While paused or stopped, back off DLNA SOAP polling to every 4th tick (~4.8s)
+                    // instead of polling every 1.2s on an idle speaker.
+                    paused_poll_skip = paused_poll_skip.wrapping_add(1);
+                    if paused_poll_skip < 4 {
+                        continue;
+                    }
+                    paused_poll_skip = 0;
                 }
                 let Ok(t_state) = dlna.get_transport_info().await else {
                     disconnect_reason = Some("DLNA speaker unreachable".to_string());
@@ -1457,6 +1535,10 @@ async fn run_dlna_session(
     }
 }
 
+fn should_remove_part_after_failed_publish(still_active: bool, cancelled: bool) -> bool {
+    cancelled || !still_active
+}
+
 async fn remove_part_with_retry(path: std::path::PathBuf) {
     for _ in 0..6 {
         match tokio::fs::remove_file(&path).await {
@@ -1514,5 +1596,13 @@ mod tests {
                 .abs()
                 < 0.001
         );
+    }
+
+    #[test]
+    fn failed_publish_keeps_part_readable_while_cast_track_is_still_active() {
+        assert!(!should_remove_part_after_failed_publish(true, false));
+        assert!(should_remove_part_after_failed_publish(false, false));
+        assert!(should_remove_part_after_failed_publish(true, true));
+        assert!(should_remove_part_after_failed_publish(false, true));
     }
 }

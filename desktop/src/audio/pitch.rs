@@ -880,6 +880,7 @@ impl<S: Source> Iterator for TimePitchSource<S> {
         if self.step_resampler_frame(self.cached_resample_ratio) {
             self.resamp_out.pop_front()
         } else {
+            self.resamp_ring.clear();
             self.release_resamp_buffers();
             None
         }

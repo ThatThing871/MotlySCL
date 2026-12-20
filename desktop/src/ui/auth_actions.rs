@@ -196,6 +196,7 @@ impl MotlyApp {
         self.web_boost_input.clear();
         self.web_boost_input.shrink_to_fit();
         self.config.web_discover_token = None;
+        self.config.invalidate_secrets_cache();
         crate::platform::secrets::delete_secret("web_discover_token");
         self.save_config();
         let client = self.client.clone();
@@ -234,6 +235,7 @@ impl MotlyApp {
         let prev_host = self.config.oauth_api_host.take();
         self.config.oauth_token = None;
         self.config.web_discover_token = None;
+        self.config.invalidate_secrets_cache();
         self.has_session_auth = false;
         self.token_pending_persist = false;
         self.web_boost_gen = self.web_boost_gen.wrapping_add(1);

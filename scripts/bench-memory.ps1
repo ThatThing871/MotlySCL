@@ -59,15 +59,18 @@ function Get-PrivateWorkingSetMap {
     return $map
 }
 
-function Sample-ProcessGroup {
-    param([string]$ProcessName)
+function Measure-ProcessGroup {
+    param(
+        [string]$ProcessName,
+        [hashtable]$PrivateWorkingSetMap
+    )
 
     $procs = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
     if ($procs.Count -eq 0) {
         return $null
     }
 
-    $pwsMap = Get-PrivateWorkingSetMap
+    $pwsMap = if ($null -ne $PrivateWorkingSetMap) { $PrivateWorkingSetMap } else { Get-PrivateWorkingSetMap }
     $wsBytes = 0.0
     $pwsBytes = 0.0
     $privBytes = 0.0
@@ -152,8 +155,9 @@ for ($run = 1; $run -le $Runs; $run++) {
 
     for ($sample = 1; $sample -le $SamplesPerRun; $sample++) {
         $now = Get-Date
+        $pwsMap = Get-PrivateWorkingSetMap
         foreach ($name in $Targets) {
-            $snap = Sample-ProcessGroup -ProcessName $name
+            $snap = Measure-ProcessGroup -ProcessName $name -PrivateWorkingSetMap $pwsMap
             if ($null -eq $snap) {
                 if ($sample -eq 1) {
                     Write-Warning "Process '$name' is not running during Run $run; skipping."

@@ -283,11 +283,13 @@ fn main() -> Result<(), String> {
 
     let cfg = config::AppConfig::load_from(&cfg_path);
 
-    // Compact Tokio pool (1 async worker + max 2 blocking threads, 512 KB stacks)
-    // minimizes idle OS thread & work-stealing queue RAM overhead.
+    // Compact Tokio pool (1 async worker + up to 4 short-lived blocking threads with 5s
+    // keep-alive and 512 KB stacks) avoids blocking-pool starvation on disk/IPC/decode ops
+    // while retiring idle threads promptly for minimal Tray RAM.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
-        .max_blocking_threads(2)
+        .max_blocking_threads(4)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
         .thread_stack_size(512 * 1024)
         .enable_all()
         .build()

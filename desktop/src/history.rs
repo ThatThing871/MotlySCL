@@ -3,10 +3,11 @@
 
 //! Persistent ultra-lightweight Recently Played history (strictly capped at 50 tracks).
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::write_atomic_private_opts;
+use crate::config::{
+    read_file_to_string_bounded, write_atomic_private_opts, MAX_SMALL_JSON_BYTES,
+};
 use crate::models::Track;
 
 pub const MAX_RECENT_TRACKS: usize = 50;
@@ -21,7 +22,7 @@ pub fn recent_history_path(cfg_path: &Path) -> PathBuf {
 /// Loads previously played tracks from `<cfg_dir>/recent_history.json`, capped at 50 entries.
 pub fn load_recent_history(cfg_path: &Path) -> Vec<Track> {
     let path = recent_history_path(cfg_path);
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(raw) = read_file_to_string_bounded(&path, MAX_SMALL_JSON_BYTES) else {
         return Vec::new();
     };
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -122,7 +123,7 @@ mod tests {
         assert_eq!(loaded[0].id, 101);
         assert_eq!(loaded[1].id, 202);
 
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

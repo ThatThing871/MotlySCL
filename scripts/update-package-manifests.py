@@ -43,20 +43,50 @@ def render_scoop_manifest(template_path: Path, version: str, portable_sha256: st
     return json.dumps(data, indent=4) + "\n"
 
 
+def replace_yaml_scalar_field(
+    text: str, field: str, new_value: str, *, allow_indent: bool = True
+) -> tuple[str, int]:
+    """Replace `field: <value>` lines in O(n) without backtracking regexes."""
+    prefix = f"{field}:"
+    count = 0
+    out: list[str] = []
+    for raw_line in text.splitlines(keepends=True):
+        if raw_line.endswith("\r\n"):
+            body, eol = raw_line[:-2], "\r\n"
+        elif raw_line.endswith("\n"):
+            body, eol = raw_line[:-1], "\n"
+        else:
+            body, eol = raw_line, ""
+
+        if allow_indent:
+            stripped = body.lstrip(" \t")
+            indent = body[: len(body) - len(stripped)]
+        else:
+            stripped = body
+            indent = ""
+
+        if stripped.startswith(prefix):
+            after_colon = stripped[len(prefix) :]
+            if after_colon == "" or after_colon[0] in (" ", "\t"):
+                ws_len = len(after_colon) - len(after_colon.lstrip(" \t"))
+                spacing = after_colon[:ws_len] if ws_len > 0 else " "
+                out.append(f"{indent}{prefix}{spacing}{new_value}{eol}")
+                count += 1
+                continue
+        out.append(raw_line)
+    return "".join(out), count
+
+
 def render_winget_file(template_path: Path, version: str, installer_sha256: str | None) -> str:
     text = template_path.read_text(encoding="utf-8")
-    text, ver_count = re.subn(
-        r"(?m)^(PackageVersion:\s*).*$",
-        rf"\g<1>{version}",
-        text,
+    text, ver_count = replace_yaml_scalar_field(
+        text, "PackageVersion", version, allow_indent=False
     )
     if ver_count != 1:
         raise ValueError(f"{template_path.name}: expected 1 PackageVersion field, updated {ver_count}")
 
-    text = re.sub(
-        r"(?m)^(\s*DisplayVersion:\s*).*$",
-        rf"\g<1>{version}",
-        text,
+    text, _ = replace_yaml_scalar_field(
+        text, "DisplayVersion", version, allow_indent=True
     )
     text = re.sub(
         r"(https://github\.com/motly-suana/MotlySCL/releases/tag/)v[0-9]+\.[0-9]+\.[0-9]+",
@@ -69,10 +99,8 @@ def render_winget_file(template_path: Path, version: str, installer_sha256: str 
             rf"\g<1>v{version}\g<2>",
             text,
         )
-        text, sha_count = re.subn(
-            r"(?m)^(\s*InstallerSha256:\s*).*$",
-            rf"\g<1>{installer_sha256.upper()}",
-            text,
+        text, sha_count = replace_yaml_scalar_field(
+            text, "InstallerSha256", installer_sha256.upper(), allow_indent=True
         )
         if url_count != 1 or sha_count != 1:
             raise ValueError(

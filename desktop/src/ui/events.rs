@@ -938,19 +938,28 @@ impl MotlyApp {
                         &playlist.title,
                         playlist.tracks.len(),
                     );
-                    self.imported_playlists.insert(0, playlist.clone());
-                    if let Err(e) =
-                        save_imported_playlists(&self.cfg_path, &self.imported_playlists)
-                    {
+                    if self.imported_playlists_read_only {
                         let warn = format!(
-                            "{} ({e})",
+                            "{} (existing imported_playlists.json exceeds safety cap or could not be parsed; preserved on disk)",
                             tr(self.config.language).toast_import_save_failed
                         );
                         self.show_toast(ctx, ToastKind::Error, warn);
                     } else {
-                        self.show_toast(ctx, ToastKind::Success, msg);
+                        self.imported_playlists.insert(0, playlist.clone());
+                        if let Err(e) =
+                            save_imported_playlists(&self.cfg_path, &self.imported_playlists)
+                        {
+                            self.imported_playlists.remove(0);
+                            let warn = format!(
+                                "{} ({e})",
+                                tr(self.config.language).toast_import_save_failed
+                            );
+                            self.show_toast(ctx, ToastKind::Error, warn);
+                        } else {
+                            self.playlists.insert(0, playlist);
+                            self.show_toast(ctx, ToastKind::Success, msg);
+                        }
                     }
-                    self.playlists.insert(0, playlist);
                 }
                 AppEvent::ImportFailed {
                     auth_gen,
@@ -1245,11 +1254,6 @@ impl MotlyApp {
 
         while let Ok(action) = self.tray_rx.try_recv() {
             match action {
-                TrayAction::HideRequested => {
-                    if self.tray.is_some() {
-                        self.hide_requested = true;
-                    }
-                }
                 TrayAction::ShowRequested => {
                     self.hide_requested = false;
                     if let Some(ref tray) = self.tray {

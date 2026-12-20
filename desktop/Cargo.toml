@@ -155,16 +155,18 @@ assets = [
     { source = "../THIRD_PARTY_NOTICES.md", dest = "/usr/share/licenses/motly-scl/THIRD_PARTY_NOTICES.md", mode = "644", doc = true },
 ]
 
+# Use cross-distro ELF SONAME capabilities instead of Fedora-only package names
+# so the RPM resolves cleanly on Fedora, RHEL/Rocky/Alma, and openSUSE.
 [package.metadata.generate-rpm.requires]
-alsa-lib = "*"
-dbus-libs = "*"
-libxkbcommon = "*"
-libxkbcommon-x11 = "*"
-libXcursor = "*"
-libXi = "*"
-libXrandr = "*"
-libX11-xcb = "*"
-libwayland-cursor = "*"
-libwayland-egl = "*"
-mesa-libGL = "*"
-mesa-libEGL = "*"
+"libasound.so.2()(64bit)" = "*"
+"libdbus-1.so.3()(64bit)" = "*"
+"libxkbcommon.so.0()(64bit)" = "*"
+"libxkbcommon-x11.so.0()(64bit)" = "*"
+"libXcursor.so.1()(64bit)" = "*"
+"libXi.so.6()(64bit)" = "*"
+"libXrandr.so.2()(64bit)" = "*"
+"libX11-xcb.so.1()(64bit)" = "*"
+"libwayland-cursor.so.0()(64bit)" = "*"
+"libwayland-egl.so.1()(64bit)" = "*"
+"libGL.so.1()(64bit)" = "*"
+"libEGL.so.1()(64bit)" = "*"

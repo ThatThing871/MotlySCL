@@ -407,6 +407,15 @@ mod imp {
                     let _ = entry.delete_credential();
                 }
             }
+            release_cached_store();
+        }
+    }
+
+    pub fn release_cached_store() {
+        #[cfg(not(test))]
+        if let Some(cell) = SECRET_SERVICE_STORE.get() {
+            let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = guard.take();
         }
     }
 }
@@ -675,6 +684,13 @@ mod imp {
     }
 
     pub fn delete_secret(_slot: &str) {}
+}
+
+/// Drops any cached OS credential-store handle (on Linux, releases the `zbus`
+/// Secret Service D-Bus connection & reactor threads so Tray idle stays lean).
+pub fn release_cached_store() {
+    #[cfg(target_os = "linux")]
+    imp::release_cached_store();
 }
 
 /// Deletes any stored credential slot on the platform credential store

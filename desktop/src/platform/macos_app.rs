@@ -21,8 +21,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{ProtocolObject, Sel};
 use objc2::sel;
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSMenu,
-    NSMenuItem,
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSApplicationActivationPolicy, NSMenu, NSMenuItem,
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSActivityOptions, NSObjectProtocol, NSProcessInfo, NSString,
@@ -32,6 +32,7 @@ const APP_NAME: &str = "MotlySCL";
 
 static PROCESS_INIT: Once = Once::new();
 static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
+static LIGHT_APPEARANCE: AtomicBool = AtomicBool::new(false);
 
 struct SendActivity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
 // SAFETY: Apple documents `NSProcessInfo` activity tokens (`beginActivityWithOptions:reason:`
@@ -62,6 +63,32 @@ pub fn install() {
             }
             let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
         });
+    });
+}
+
+/// Switches the AppKit window chrome appearance between Light Aqua (for Apple Pearl Light)
+/// and Dark Aqua (for dark themes / Now Playing / Miniplayer). Idempotent and 0-cost when unchanged.
+pub fn set_light_appearance(light: bool) {
+    if LIGHT_APPEARANCE.load(Ordering::Acquire) == light {
+        return;
+    }
+    let Some(mtm) = main_thread() else {
+        return;
+    };
+    objc2::rc::autoreleasepool(|_pool| {
+        let app = NSApplication::sharedApplication(mtm);
+        // SAFETY: Both appearance-name constants are immutable AppKit framework strings.
+        let appearance = unsafe {
+            NSAppearance::appearanceNamed(if light {
+                NSAppearanceNameAqua
+            } else {
+                NSAppearanceNameDarkAqua
+            })
+        };
+        if let Some(appearance) = appearance {
+            app.setAppearance(Some(&appearance));
+            LIGHT_APPEARANCE.store(light, Ordering::Release);
+        }
     });
 }
 

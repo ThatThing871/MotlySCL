@@ -135,6 +135,7 @@ pub struct LiveDownload {
     is_preview: AtomicBool,
     lock: Mutex<()>,
     cv: Condvar,
+    async_notify: tokio::sync::Notify,
 }
 
 impl LiveDownload {
@@ -234,9 +235,14 @@ impl LiveDownload {
         self.wake();
     }
 
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.async_notify.notified()
+    }
+
     fn wake(&self) {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
+        self.async_notify.notify_waiters();
     }
 }
 
@@ -293,6 +299,7 @@ pub fn register_live(track_id: u64, part_path: PathBuf) -> LiveGuard {
         is_preview: AtomicBool::new(false),
         lock: Mutex::new(()),
         cv: Condvar::new(),
+        async_notify: tokio::sync::Notify::new(),
     });
     live_registry()
         .lock()
@@ -469,7 +476,7 @@ impl DiskStreamSink {
         Ok(())
     }
 
-    pub fn finalize_to(&self, final_path: &Path) -> Result<(), String> {
+    fn flush_and_validate_part(&self, remove_on_err: bool) -> Result<u64, String> {
         let tail_flushed = {
             let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((mut w, pending)) = guard.take() {
@@ -486,17 +493,54 @@ impl DiskStreamSink {
             self.live.add_written(tail_flushed);
         }
         if self.live.is_aborted() {
-            let _ = fs::remove_file(&self.part_path);
+            if remove_on_err {
+                let _ = fs::remove_file(&self.part_path);
+            }
             return Err("Stream aborted before finalize".to_string());
         }
         let size = self.written_bytes.load(Ordering::Acquire);
         let sniff = self.sniff.lock().unwrap_or_else(|e| e.into_inner());
         if !is_valid_audio(&sniff.0[..sniff.1], size) {
-            let _ = fs::remove_file(&self.part_path);
+            if remove_on_err {
+                let _ = fs::remove_file(&self.part_path);
+            }
             return Err("Downloaded payload is not valid audio".to_string());
         }
-        drop(sniff);
+        Ok(size)
+    }
 
+    /// Commits the completed `.part` payload to `final_path` WITHOUT removing `part_path` yet,
+    /// using a zero-copy hard link (falling back to staged atomic rename) so concurrent readers
+    /// such as a Cast HTTP relay can keep reading `part_path` until the caller publishes
+    /// `final_path` and then deletes `part_path`.
+    pub fn publish_to_keeping_part(&self, final_path: &Path) -> Result<u64, String> {
+        let size = self.flush_and_validate_part(false)?;
+        if !is_valid_cached_file(final_path) && fs::hard_link(&self.part_path, final_path).is_err()
+        {
+            static COPY_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = final_path.with_extension(format!(
+                "audio.tmp.{}.{}",
+                std::process::id(),
+                seq
+            ));
+            if let Err(e) = fs::hard_link(&self.part_path, &tmp)
+                .or_else(|_| fs::copy(&self.part_path, &tmp).map(|_| ()))
+            {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Failed to stage cached track: {e}"));
+            }
+            if let Err(e) = fs::rename(&tmp, final_path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Failed to commit staged cached track: {e}"));
+            }
+        }
+        mark_used(final_path);
+        Ok(fs::metadata(final_path).map(|m| m.len()).unwrap_or(size))
+    }
+
+    pub fn finalize_to(&self, final_path: &Path) -> Result<(), String> {
+        let _ = self.flush_and_validate_part(true)?;
         if is_valid_cached_file(final_path) {
             let _ = fs::remove_file(&self.part_path);
             return Ok(());

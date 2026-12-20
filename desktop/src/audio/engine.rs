@@ -1321,8 +1321,9 @@ impl AudioEngine {
                     Ok((player, decoded_dur, applied_seek, used_mgen)) => {
                         if is_poisoned_preview_cache(fallback_duration, decoded_dur) {
                             player.stop();
-                            let _ = std::fs::remove_file(&cached);
-                            let _ = std::fs::remove_file(engine.cache.quality_path(req.track_id));
+                            let _ = tokio::fs::remove_file(&cached).await;
+                            let _ = tokio::fs::remove_file(engine.cache.quality_path(req.track_id))
+                                .await;
                         } else {
                             let dur = decoded_dur
                                 .unwrap_or(fallback_duration)
@@ -1362,10 +1363,18 @@ impl AudioEngine {
                         }
                     }
                     Err(_) => {
-                        let _ = std::fs::remove_file(&cached);
-                        let _ = std::fs::remove_file(engine.cache.quality_path(req.track_id));
+                        let _ = tokio::fs::remove_file(&cached).await;
+                        let _ =
+                            tokio::fs::remove_file(engine.cache.quality_path(req.track_id)).await;
                     }
                 }
+            }
+
+            // Recheck generation after any async output-init or cache-cleanup `.await`
+            // so an obsolete request never enters the streaming pipeline and clobbers a
+            // newer request's live registry entry.
+            if engine.load_gen.load(Ordering::Acquire) != generation {
+                return;
             }
 
             // 2. Streaming download from `clean_start` with disk caching.
@@ -1568,6 +1577,9 @@ impl AudioEngine {
         start_paused: bool,
         generation: u64,
     ) {
+        if self.load_gen.load(Ordering::Acquire) != generation {
+            return;
+        }
         let seeking_mid = start_offset_secs > 0.5;
         let part_path = if seeking_mid {
             self.cache.seek_part_path(track_id, generation)
@@ -1607,17 +1619,29 @@ impl AudioEngine {
                 .await;
             match res {
                 Ok(outcome) => {
-                    dl_sink.flush_remaining()?;
-                    live_guard.complete();
-                    if outcome.is_complete_from_zero {
-                        dl_sink.finalize_to(&dl_final)?;
+                    let complete = outcome.is_complete_from_zero;
+                    let final_for_fin = dl_final.clone();
+                    let fin_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        dl_sink.flush_remaining()?;
+                        live_guard.complete();
+                        if complete {
+                            dl_sink.finalize_to(&final_for_fin)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| format!("Audio cache finalize join failed: {e}"))
+                    .and_then(|r| r);
+                    if let Err(err) = fin_res {
+                        let _ = tokio::fs::remove_file(&dl_part).await;
+                        return Err(err);
                     }
                     Ok(outcome)
                 }
                 Err(e) => {
                     drop(dl_sink);
                     drop(live_guard);
-                    let _ = std::fs::remove_file(&dl_part);
+                    let _ = tokio::fs::remove_file(&dl_part).await;
                     Err(e)
                 }
             }
@@ -2519,14 +2543,46 @@ impl AudioEngine {
                             if dl_cancel.load(Ordering::Acquire) {
                                 drop(dl_sink);
                                 drop(live_guard);
-                                let _ = std::fs::remove_file(&dl_part);
+                                let _ = tokio::fs::remove_file(&dl_part).await;
                                 return Err("Prefetch cancelled".to_string());
                             }
-                            dl_sink.flush_remaining()?;
-                            live_guard.complete();
-                            if outcome.is_complete_from_zero {
-                                dl_sink.finalize_to(&dl_final)?;
-                                dl_cache.write_quality(dl_track_id, outcome.quality);
+                            let complete = outcome.is_complete_from_zero;
+                            let quality = outcome.quality;
+                            let final_for_fin = dl_final.clone();
+                            let cache_for_fin = dl_cache.clone();
+                            let cancel_for_fin = dl_cancel.clone();
+                            let fin_res = tokio::task::spawn_blocking(
+                                move || -> Result<bool, String> {
+                                    if cancel_for_fin.load(Ordering::Acquire) {
+                                        return Ok(false);
+                                    }
+                                    dl_sink.flush_remaining()?;
+                                    live_guard.complete();
+                                    if complete {
+                                        if cancel_for_fin.load(Ordering::Acquire) {
+                                            return Ok(false);
+                                        }
+                                        dl_sink.finalize_to(&final_for_fin)?;
+                                        cache_for_fin.write_quality(dl_track_id, quality);
+                                    }
+                                    Ok(true)
+                                },
+                            )
+                            .await
+                            .map_err(|e| format!("Prefetch finalize join failed: {e}"))
+                            .and_then(|r| r);
+                            match fin_res {
+                                Ok(false) => {
+                                    let _ = tokio::fs::remove_file(&dl_part).await;
+                                    return Err("Prefetch cancelled".to_string());
+                                }
+                                Err(err) => {
+                                    let _ = tokio::fs::remove_file(&dl_part).await;
+                                    return Err(err);
+                                }
+                                Ok(true) => {}
+                            }
+                            if complete {
                                 // Keep ActiveSource / PreparedNext metadata up to date once committed.
                                 if let Some(ref mut act) = *lock_unpoisoned(&dl_active) {
                                     if act.track_id == dl_track_id
@@ -2536,6 +2592,7 @@ impl AudioEngine {
                                         act.part_path = None;
                                         act.live = None;
                                         act.download_cancel = None;
+                                        act.download_abort = None;
                                     }
                                 }
                                 if let PrefetchState::Ready(ref mut prep) = *lock_unpoisoned(&dl_prefetch) {
@@ -2545,6 +2602,7 @@ impl AudioEngine {
                                         prep.source.cached_path = Some(dl_final.clone());
                                         prep.source.part_path = None;
                                         prep.source.live = None;
+                                        prep.source.download_abort = None;
                                     }
                                 }
                                 tokio::task::spawn_blocking(move || {
@@ -2556,7 +2614,7 @@ impl AudioEngine {
                         Err(e) => {
                             drop(dl_sink);
                             drop(live_guard);
-                            let _ = std::fs::remove_file(&dl_part);
+                            let _ = tokio::fs::remove_file(&dl_part).await;
                             Err(e)
                         }
                     }
@@ -2845,6 +2903,9 @@ impl AudioEngine {
                 if let Some(cancel) = prep.source.download_cancel {
                     cancel.store(true, Ordering::Release);
                 }
+                if let Some(abort) = prep.source.download_abort {
+                    abort.abort();
+                }
                 if let Some(live) = prep.source.live {
                     live.abort();
                 }
@@ -2864,6 +2925,9 @@ impl AudioEngine {
                 if let Some(cancel) = prep.source.download_cancel {
                     cancel.store(true, Ordering::Release);
                 }
+                if let Some(abort) = prep.source.download_abort {
+                    abort.abort();
+                }
                 if let Some(live) = prep.source.live {
                     live.abort();
                 }
@@ -2882,9 +2946,18 @@ impl AudioEngine {
             if let Some(resolved_cache) = engine.cache.resolve_valid_cached(prep.hint.track_id) {
                 prep.source.cached_path = Some(resolved_cache);
                 if !used_growing_reader {
-                    prep.source.part_path = None;
-                    prep.source.live = None;
-                    prep.source.download_cancel = None;
+                    if let Some(cancel) = prep.source.download_cancel.take() {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    if let Some(abort) = prep.source.download_abort.take() {
+                        abort.abort();
+                    }
+                    if let Some(live) = prep.source.live.take() {
+                        live.abort();
+                    }
+                    if let Some(part) = prep.source.part_path.take() {
+                        engine.remove_part_file_with_retry(part);
+                    }
                 }
             }
             prep.source.base_offset_secs = applied_seek;
@@ -2921,6 +2994,9 @@ impl AudioEngine {
                     drop(new_player);
                     if let Some(cancel) = prep.source.download_cancel {
                         cancel.store(true, Ordering::Release);
+                    }
+                    if let Some(abort) = prep.source.download_abort {
+                        abort.abort();
                     }
                     if let Some(live) = prep.source.live {
                         live.abort();

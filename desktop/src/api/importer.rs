@@ -52,19 +52,43 @@ pub fn imported_playlists_path(cfg_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("imported_playlists.json"))
 }
 
-pub fn load_imported_playlists(cfg_path: &Path) -> Vec<Playlist> {
+pub const MAX_IMPORTED_PLAYLISTS_BYTES: u64 = crate::config::MAX_LARGE_JSON_BYTES;
+
+pub fn load_imported_playlists(cfg_path: &Path) -> Result<Vec<Playlist>, String> {
     let path = imported_playlists_path(cfg_path);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+    let raw = match crate::config::read_file_to_string_bounded(&path, MAX_IMPORTED_PLAYLISTS_BYTES) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "Failed to load imported playlists without clobbering existing file: {e}"
+            ));
+        }
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    serde_json::from_str(&raw)
+        .map_err(|e| format!("Failed to parse imported playlists JSON: {e}"))
 }
 
 pub fn save_imported_playlists(cfg_path: &Path, playlists: &[Playlist]) -> Result<(), String> {
     let path = imported_playlists_path(cfg_path);
     let json = serde_json::to_vec_pretty(playlists)
         .map_err(|e| format!("Failed to serialize imported playlists: {e}"))?;
-    write_atomic_private(&path, &json, false)
+    if (json.len() as u64) > MAX_IMPORTED_PLAYLISTS_BYTES {
+        return Err(format!(
+            "Imported playlists exceed {}-byte storage cap; delete an older imported playlist first",
+            MAX_IMPORTED_PLAYLISTS_BYTES
+        ));
+    }
+    if let Some(existing_len) = std::fs::metadata(&path)
+        .ok()
+        .map(|m| m.len())
+        .filter(|&len| len > MAX_IMPORTED_PLAYLISTS_BYTES)
+    {
+        return Err(format!(
+            "Existing imported_playlists.json ({existing_len} bytes) exceeds {MAX_IMPORTED_PLAYLISTS_BYTES}-byte safety cap; preserving file without overwriting"
+        ));
+    }
+    write_atomic_private(&path, &json, true)
 }
 
 fn is_allowed_amazon_music_tld(suffix: &str) -> bool {
@@ -710,5 +734,72 @@ mod tests {
         assert!(
             resolve_and_validate_redirect_url(&base, "https://www.deezer.com/playlist/42").is_ok()
         );
+    }
+
+    #[test]
+    fn imported_playlists_round_trip_and_preserve_oversized_file_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "motly_importer_bounds_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let store_path = imported_playlists_path(&cfg_path);
+
+        // Missing file loads cleanly as an empty collection.
+        assert!(load_imported_playlists(&cfg_path).unwrap().is_empty());
+
+        let sample = Playlist {
+            id: 9_000_000_000_000_000_123,
+            title: "Imported Mix".to_string(),
+            creator: "Imported · Spotify".to_string(),
+            creator_id: None,
+            is_album: false,
+            track_count: 0,
+            artwork_url: None,
+            tracks: Vec::new(),
+        };
+        save_imported_playlists(&cfg_path, std::slice::from_ref(&sample)).unwrap();
+        let loaded = load_imported_playlists(&cfg_path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, sample.id);
+
+        // Attempting to save an oversized in-memory collection fails without clobbering disk.
+        let huge_title = "x".repeat((MAX_IMPORTED_PLAYLISTS_BYTES as usize) + 64);
+        let huge = Playlist {
+            id: 9_000_000_000_000_000_124,
+            title: huge_title,
+            creator: "Imported".to_string(),
+            creator_id: None,
+            is_album: false,
+            track_count: 0,
+            artwork_url: None,
+            tracks: Vec::new(),
+        };
+        assert!(save_imported_playlists(&cfg_path, &[huge]).is_err());
+        let still_intact = load_imported_playlists(&cfg_path).unwrap();
+        assert_eq!(still_intact.len(), 1);
+        assert_eq!(still_intact[0].id, sample.id);
+
+        // An existing oversized file on disk must NOT be treated as empty or overwritten.
+        let oversized_len = (MAX_IMPORTED_PLAYLISTS_BYTES as usize) + 128;
+        let oversized_bytes = vec![b' '; oversized_len];
+        std::fs::write(&store_path, &oversized_bytes).unwrap();
+        assert!(
+            load_imported_playlists(&cfg_path).is_err(),
+            "oversized existing collection must return Err rather than empty Vec"
+        );
+        assert!(
+            save_imported_playlists(&cfg_path, std::slice::from_ref(&sample)).is_err(),
+            "save_imported_playlists must refuse to overwrite an existing oversized collection"
+        );
+        assert_eq!(
+            std::fs::metadata(&store_path).unwrap().len(),
+            oversized_len as u64,
+            "oversized collection on disk must be preserved intact"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

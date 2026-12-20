@@ -399,18 +399,30 @@ fn unix_candidate_dirs() -> Vec<PathBuf> {
 
 #[cfg(unix)]
 async fn open_ipc_socket() -> Option<IpcStream> {
-    for dir in unix_candidate_dirs() {
-        for slot in 0..10 {
-            let path = dir.join(format!("discord-ipc-{slot}"));
-            if !path.exists() {
-                continue;
+    // Run the ~110 candidate `path.exists()` probes off the 1-worker Tokio runtime.
+    let existing = tokio::task::spawn_blocking(|| {
+        let mut found = Vec::new();
+        for dir in unix_candidate_dirs() {
+            for slot in 0..10 {
+                let path = dir.join(format!("discord-ipc-{slot}"));
+                if path.exists() {
+                    found.push(path);
+                }
             }
-            if let Ok(Ok(stream)) =
-                tokio::time::timeout(Duration::from_millis(400), tokio::net::UnixStream::connect(&path))
-                    .await
-            {
-                return Some(stream);
-            }
+        }
+        found
+    })
+    .await
+    .unwrap_or_default();
+
+    for path in existing {
+        if let Ok(Ok(stream)) = tokio::time::timeout(
+            Duration::from_millis(400),
+            tokio::net::UnixStream::connect(&path),
+        )
+        .await
+        {
+            return Some(stream);
         }
     }
     None

@@ -1,0 +1,2 @@
+# Developer dependencies for packaging icon generation (`scripts/make-macos-icon.py`).
+Pillow>=10.0.0

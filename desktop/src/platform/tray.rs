@@ -59,10 +59,20 @@ fn should_allow_hide_after_restore(last_restore_ms: u64, now_ms: u64) -> bool {
     last_restore_ms == 0 || now_ms.saturating_sub(last_restore_ms) >= RESTORE_TO_HIDE_DEBOUNCE_MS
 }
 
+/// Explicit intent carried with each tray-to-runner wake event so queued
+/// Hide/Show/Action wakes never steal or invert each other's meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayWakeIntent {
+    Show,
+    Hide,
+    Action,
+}
+
+pub type TrayWakeFn = Arc<dyn Fn(TrayWakeIntent) + Send + Sync>;
+
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
-    HideRequested,
     ShowRequested,
     PlayPause,
     Next,
@@ -105,7 +115,7 @@ mod win {
             hwnd: Option<isize>,
             action_tx: Sender<TrayAction>,
             hidden: Arc<AtomicBool>,
-            wake_tray: Arc<dyn Fn() + Send + Sync>,
+            wake_tray: TrayWakeFn,
         ) -> Option<Self> {
             let hwnd = hwnd?;
             let decoded = image::load_from_memory(ICON_PNG).ok()?;
@@ -170,7 +180,7 @@ mod win {
                 } => {
                     deb_click.mark_restored();
                     let _ = tx_click.send(TrayAction::ShowRequested);
-                    wake_click();
+                    wake_click(TrayWakeIntent::Show);
                 }
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
@@ -180,10 +190,9 @@ mod win {
                     if hid_click.load(Ordering::Acquire) || min_click.load(Ordering::Acquire) {
                         deb_click.mark_restored();
                         let _ = tx_click.send(TrayAction::ShowRequested);
-                        wake_click();
+                        wake_click(TrayWakeIntent::Show);
                     } else if deb_click.can_hide_on_click() {
-                        let _ = tx_click.send(TrayAction::HideRequested);
-                        wake_click();
+                        wake_click(TrayWakeIntent::Hide);
                     }
                 }
                 _ => {}
@@ -200,10 +209,9 @@ mod win {
                     if hid_menu.load(Ordering::Acquire) || min_menu.load(Ordering::Acquire) {
                         deb_menu.mark_restored();
                         let _ = action_tx.send(TrayAction::ShowRequested);
-                        wake_menu();
+                        wake_menu(TrayWakeIntent::Show);
                     } else {
-                        let _ = action_tx.send(TrayAction::HideRequested);
-                        wake_menu();
+                        wake_menu(TrayWakeIntent::Hide);
                     }
                 } else if event.id == id_play {
                     if hid_menu.load(Ordering::Acquire) {
@@ -212,7 +220,7 @@ mod win {
                         }
                     } else {
                         let _ = action_tx.send(TrayAction::PlayPause);
-                        wake_menu();
+                        wake_menu(TrayWakeIntent::Action);
                     }
                 } else if event.id == id_next {
                     if hid_menu.load(Ordering::Acquire) {
@@ -221,7 +229,7 @@ mod win {
                         }
                     } else {
                         let _ = action_tx.send(TrayAction::Next);
-                        wake_menu();
+                        wake_menu(TrayWakeIntent::Action);
                     }
                 } else if event.id == id_prev {
                     if hid_menu.load(Ordering::Acquire) {
@@ -230,7 +238,7 @@ mod win {
                         }
                     } else {
                         let _ = action_tx.send(TrayAction::Previous);
-                        wake_menu();
+                        wake_menu(TrayWakeIntent::Action);
                     }
                 } else if event.id == id_quit {
                     quit_menu.store(true, Ordering::Release);
@@ -239,7 +247,7 @@ mod win {
                     unsafe {
                         PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
                     }
-                    wake_menu();
+                    wake_menu(TrayWakeIntent::Action);
                 }
             })));
 
@@ -387,7 +395,7 @@ mod unix_tray {
             _hwnd: Option<isize>,
             action_tx: Sender<TrayAction>,
             hidden: Arc<AtomicBool>,
-            wake: Arc<dyn Fn() + Send + Sync>,
+            wake: TrayWakeFn,
         ) -> Option<Self> {
             let decoded = image::load_from_memory(ICON_PNG).ok()?.to_rgba8();
             let resized = image::imageops::resize(
@@ -448,7 +456,7 @@ mod unix_tray {
                     } => {
                         deb_click.mark_restored();
                         let _ = tx_click.send(TrayAction::ShowRequested);
-                        wake_click();
+                        wake_click(TrayWakeIntent::Show);
                     }
                     TrayIconEvent::Click {
                         button: MouseButton::Left,
@@ -460,10 +468,9 @@ mod unix_tray {
                         {
                             deb_click.mark_restored();
                             let _ = tx_click.send(TrayAction::ShowRequested);
-                            wake_click();
+                            wake_click(TrayWakeIntent::Show);
                         } else if deb_click.can_hide_on_click() {
-                            let _ = tx_click.send(TrayAction::HideRequested);
-                            wake_click();
+                            wake_click(TrayWakeIntent::Hide);
                         }
                     }
                     _ => {}
@@ -478,17 +485,18 @@ mod unix_tray {
             #[cfg(target_os = "linux")]
             let deb_menu = debounce;
             let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-                let action = if event.id == id_toggle {
-                    Some(
-                        if menu_hidden.load(Ordering::Acquire) || menu_min.load(Ordering::Acquire) {
-                            #[cfg(target_os = "linux")]
-                            deb_menu.mark_restored();
-                            TrayAction::ShowRequested
-                        } else {
-                            TrayAction::HideRequested
-                        },
-                    )
-                } else if event.id == id_play {
+                if event.id == id_toggle {
+                    if menu_hidden.load(Ordering::Acquire) || menu_min.load(Ordering::Acquire) {
+                        #[cfg(target_os = "linux")]
+                        deb_menu.mark_restored();
+                        let _ = action_tx.send(TrayAction::ShowRequested);
+                        menu_wake(TrayWakeIntent::Show);
+                    } else {
+                        menu_wake(TrayWakeIntent::Hide);
+                    }
+                    return;
+                }
+                let action = if event.id == id_play {
                     Some(TrayAction::PlayPause)
                 } else if event.id == id_next {
                     Some(TrayAction::Next)
@@ -509,14 +517,11 @@ mod unix_tray {
                 if action == TrayAction::Quit {
                     menu_hidden.store(false, Ordering::Release);
                     let _ = action_tx.send(action);
-                    menu_wake();
+                    menu_wake(TrayWakeIntent::Action);
                     return;
                 }
                 let background = menu_hidden.load(Ordering::Acquire)
-                    && !matches!(
-                        action,
-                        TrayAction::ShowRequested | TrayAction::HideRequested
-                    );
+                    && !matches!(action, TrayAction::ShowRequested);
                 if background {
                     if let Some(tx) = menu_bg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         let bg = match action {
@@ -531,7 +536,7 @@ mod unix_tray {
                     }
                 } else {
                     let _ = action_tx.send(action);
-                    menu_wake();
+                    menu_wake(TrayWakeIntent::Action);
                 }
             })));
 
@@ -643,7 +648,7 @@ mod stub {
             _hwnd: Option<isize>,
             _action_tx: Sender<TrayAction>,
             hidden: Arc<AtomicBool>,
-            _repaint: Arc<dyn Fn() + Send + Sync>,
+            _repaint: TrayWakeFn,
         ) -> Option<Self> {
             let _ = hidden;
             None
