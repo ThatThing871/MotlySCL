@@ -8,6 +8,21 @@ use crate::config::{AccentMode, ThemePreset};
 
 const TOAST_LIFETIME_SECS: f64 = 4.0;
 
+/// Returns the ambient color-flow speed multiplier for the current backdrop style and view.
+/// - `Kawarp`: full fluid motion everywhere (`1.0`).
+/// - `AmbientGlow`: gentle living motion inside Now Playing (`0.72`), static glow in Library (`0.0`).
+/// - `StaticCover` / `SolidDark` / `Oled`: strictly static (`0.0`) to respect reduced-motion preferences.
+pub(super) fn living_backdrop_motion_scale(style: BackdropStyle, in_now_playing: bool) -> f64 {
+    match style {
+        BackdropStyle::Kawarp => 1.0,
+        BackdropStyle::AmbientGlow if in_now_playing => 0.72,
+        BackdropStyle::AmbientGlow
+        | BackdropStyle::StaticCover
+        | BackdropStyle::SolidDark
+        | BackdropStyle::Oled => 0.0,
+    }
+}
+
 impl MotlyApp {
     pub(super) fn paint_backdrop(
         &mut self,
@@ -43,11 +58,14 @@ impl MotlyApp {
         let dt = (now - self.last_frame_time).clamp(0.0, 0.1);
         self.last_frame_time = now;
 
-        let animated = self.config.backdrop_style == BackdropStyle::Kawarp
+        let in_now_playing = now_playing_t > 0.01 && !self.miniplayer_mode;
+        let motion_scale =
+            living_backdrop_motion_scale(self.config.backdrop_style, in_now_playing);
+        let animated = motion_scale > 0.0
             && is_playing
             && (window_focused || self.lyrics_smooth_pacing);
         if animated {
-            self.bg_time += dt;
+            self.bg_time += dt * motion_scale;
         }
 
         let palette = self
@@ -65,14 +83,13 @@ impl MotlyApp {
             0.0_f32
         };
 
-        // Apple Music Living Light GLSL (4 KB 32x32 cover texture, 0 FBOs) strictly inside
-        // Now Playing (Cover Focus, Lyrics, Queue). Once fully open (`now_playing_t >= 0.99`),
-        // release the 12 KB CPU DynamicBackdrop texture completely for net -4 KB RAM!
-        let use_ambient_gl = now_playing_t > 0.01
-            && !self.miniplayer_mode
+        // Apple Music Hybrid Living Mesh GLSL (4 KB 32x32 cover texture + 3 palette uniforms,
+        // 0 FBOs) strictly inside Now Playing (Cover Focus, Lyrics, Queue). Once fully open
+        // (`now_playing_t >= 0.99`), release the 12 KB CPU DynamicBackdrop texture for net -4 KB RAM!
+        let use_ambient_gl = in_now_playing
             && self.config.backdrop_style != BackdropStyle::Oled
             && crate::ui::ambient_gl::is_supported();
-        let ambient_motion_time = if self.config.backdrop_style == BackdropStyle::Kawarp {
+        let ambient_motion_time = if motion_scale > 0.0 {
             self.bg_time
         } else {
             0.0
@@ -102,7 +119,7 @@ impl MotlyApp {
                 &bg_painter,
                 screen,
                 palette,
-                self.bg_time,
+                ambient_motion_time,
                 dt,
                 now,
                 animated,
@@ -119,11 +136,11 @@ impl MotlyApp {
                     &bg_painter,
                     screen,
                     palette,
-                    self.bg_time,
+                    ambient_motion_time,
                     dt,
                     now,
-                    false,
-                    false,
+                    animated,
+                    animated && self.lyrics_smooth_pacing,
                     brightness,
                     now_playing_t,
                     0.0,
@@ -240,5 +257,27 @@ impl MotlyApp {
         );
 
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn living_backdrop_motion_scale_animates_ambient_glow_only_in_now_playing_and_keeps_static_cover_still() {
+        assert!((living_backdrop_motion_scale(BackdropStyle::Kawarp, false) - 1.0).abs() < 1e-6);
+        assert!((living_backdrop_motion_scale(BackdropStyle::Kawarp, true) - 1.0).abs() < 1e-6);
+
+        // AmbientGlow stays static in Library (0% extra CPU) and glides gently inside Now Playing.
+        assert!(living_backdrop_motion_scale(BackdropStyle::AmbientGlow, false).abs() < 1e-6);
+        let np_glow = living_backdrop_motion_scale(BackdropStyle::AmbientGlow, true);
+        assert!(np_glow > 0.5 && np_glow < 1.0);
+
+        // StaticCover / SolidDark / Oled always stay still to respect reduced-motion choices.
+        assert!(living_backdrop_motion_scale(BackdropStyle::StaticCover, false).abs() < 1e-6);
+        assert!(living_backdrop_motion_scale(BackdropStyle::StaticCover, true).abs() < 1e-6);
+        assert!(living_backdrop_motion_scale(BackdropStyle::SolidDark, true).abs() < 1e-6);
+        assert!(living_backdrop_motion_scale(BackdropStyle::Oled, true).abs() < 1e-6);
     }
 }

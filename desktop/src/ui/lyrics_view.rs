@@ -34,8 +34,8 @@ use crate::api::lyrics::{LyricLine, TrackLyrics};
 use crate::i18n::{tr, Language};
 use crate::ui::display_text::{display_text, needs_arabic_layout};
 use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, lerp_color, regular, semibold, with_alpha, TEXT_MUTED,
-    TEXT_SECONDARY,
+    anim_bool, bold, ease_out_cubic, lerp_color, regular, semibold, with_alpha, NP_TEXT_MUTED,
+    NP_TEXT_SECONDARY,
 };
 use crate::ui::widgets::{chip_toggle, paint_spinner};
 
@@ -746,7 +746,7 @@ pub fn render_lyrics_column(
             ui.label(
                 egui::RichText::new(s.lyrics_searching)
                     .font(regular(14.0))
-                    .color(TEXT_SECONDARY),
+                    .color(NP_TEXT_SECONDARY),
             );
         });
         return action;
@@ -762,7 +762,7 @@ pub fn render_lyrics_column(
             ui.label(
                 egui::RichText::new(msg)
                     .font(semibold(16.0))
-                    .color(TEXT_MUTED),
+                    .color(NP_TEXT_MUTED),
             );
             ui.add_space(12.0);
             if chip_toggle(ui, s.lyrics_retry, false, props.accent).clicked() {
@@ -778,7 +778,7 @@ pub fn render_lyrics_column(
             ui.label(
                 egui::RichText::new(s.lyrics_instrumental)
                     .font(bold(22.0))
-                    .color(TEXT_SECONDARY),
+                    .color(NP_TEXT_SECONDARY),
             );
         });
         return action;

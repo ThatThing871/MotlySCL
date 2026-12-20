@@ -2,14 +2,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
-use reqwest::Method;
+use reqwest::header::{LOCATION, RANGE};
+use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::api::users::{map_user_profile, FullUserDto};
 use crate::api::{SoundCloudClient, SC_API_V2};
 use crate::models::{Playlist, Track, UserProfile};
+
+const MAX_SOUNDCLOUD_URL_LEN: usize = 512;
+const MAX_EXTRACT_INPUT_LEN: usize = 4096;
+const MAX_SHORT_URL_LOCATION_LEN: usize = 1024;
+const MAX_SHORT_URL_HOPS: usize = 4;
+const SHORT_URL_EXPAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Validated result returned when resolving a pasted SoundCloud URL.
 #[derive(Debug, Clone)]
@@ -19,20 +27,39 @@ pub enum ResolvedSoundCloudUrl {
     User(UserProfile),
 }
 
-/// Strictly validates that `raw` is an HTTPS SoundCloud URL safe to pass to `/resolve`.
-pub fn is_soundcloud_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_whitespace) {
-        return false;
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
+    find_ascii_case_insensitive(haystack, needle_lower).is_some()
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return None;
     }
-    let Ok(parsed) = url::Url::parse(trimmed) else {
-        return false;
-    };
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
+    haystack
+        .as_bytes()
+        .windows(needle_lower.len())
+        .position(|w| {
+            w.iter()
+                .zip(needle_lower.iter())
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        })
+}
+
+/// Rejects literal and percent-encoded parent-directory traversal (`..`) strictly within
+/// the raw URL authority+path (before `?` or `#`) BEFORE `url::Url::parse`, so legitimate
+/// tracking query values or fragments containing `..` (e.g. `?utm_campaign=release..2026`)
+/// are not falsely blocked prior to canonicalization.
+fn has_raw_path_traversal(raw: &str) -> bool {
+    let before_query_or_frag = raw.split(['?', '#']).next().unwrap_or(raw);
+    before_query_or_frag.contains("..")
+        || contains_ascii_case_insensitive(before_query_or_frag, b"%2e%2e")
+        || contains_ascii_case_insensitive(before_query_or_frag, b".%2e")
+        || contains_ascii_case_insensitive(before_query_or_frag, b"%2e.")
+}
+
+fn is_allowed_soundcloud_host(host: Option<&str>) -> bool {
     matches!(
-        parsed.host_str(),
+        host,
         Some(
             "soundcloud.com"
                 | "www.soundcloud.com"
@@ -40,6 +67,187 @@ pub fn is_soundcloud_url(raw: &str) -> bool {
                 | "on.soundcloud.com"
         )
     )
+}
+
+fn parse_validated_soundcloud_url(raw: &str, max_len: usize) -> Result<url::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_len
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || has_raw_path_traversal(trimmed)
+    {
+        return Err("Not a supported https://soundcloud.com URL".to_string());
+    }
+    let parsed =
+        url::Url::parse(trimmed).map_err(|_| "Not a supported https://soundcloud.com URL".to_string())?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || !is_allowed_soundcloud_host(parsed.host_str())
+    {
+        return Err("Not a supported https://soundcloud.com URL".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Strictly validates that `raw` is an HTTPS SoundCloud URL safe to pass to `/resolve`
+/// (or to expand via allowlisted `on.soundcloud.com` redirects).
+pub fn is_soundcloud_url(raw: &str) -> bool {
+    parse_validated_soundcloud_url(raw, MAX_SOUNDCLOUD_URL_LEN).is_ok()
+}
+
+/// Extracts the first validated HTTPS SoundCloud URL from either a bare URL or a mobile share
+/// snippet (e.g., `"Listen to ... on #SoundCloud https://on.soundcloud.com/..."`).
+/// Performs zero heap allocations when the input does not mention `soundcloud.com`.
+pub fn extract_soundcloud_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_EXTRACT_INPUT_LEN {
+        return None;
+    }
+    if !contains_ascii_case_insensitive(trimmed, b"soundcloud.com") {
+        return None;
+    }
+    for token in trimmed.split_whitespace() {
+        let Some(start) = find_ascii_case_insensitive(token, b"https://") else {
+            continue;
+        };
+        if start > 0 {
+            let Some(prev) = token[..start].chars().next_back() else {
+                continue;
+            };
+            if !matches!(
+                prev,
+                '(' | '[' | '{' | '<' | '"' | '\'' | ':' | '«' | '“' | '‘'
+            ) {
+                continue;
+            }
+        }
+        let candidate = token[start..].trim_end_matches([
+            '.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '"', '\'', '»', '”', '’',
+        ]);
+        // Reject tokens that concatenate multiple URLs without whitespace (e.g. `a,https://evil.com`).
+        if candidate.len() > 8
+            && (contains_ascii_case_insensitive(&candidate[8..], b"https://")
+                || contains_ascii_case_insensitive(&candidate[8..], b"http://"))
+        {
+            continue;
+        }
+        if is_soundcloud_url(candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// Validates and resolves a single `Location` redirect hop from `on.soundcloud.com` without
+/// allowing SSRF, downgrade to HTTP, userinfo, custom ports, path traversal, or external hosts.
+fn resolve_short_link_hop(current: &url::Url, raw_location: &str) -> Result<url::Url, String> {
+    let loc = raw_location.trim();
+    if loc.is_empty()
+        || loc.len() > MAX_SHORT_URL_LOCATION_LEN
+        || loc.chars().any(|c| c.is_whitespace() || c.is_control())
+        || has_raw_path_traversal(loc)
+    {
+        return Err("Short SoundCloud link redirected to an invalid location".to_string());
+    }
+    let candidate = if find_ascii_case_insensitive(loc, b"://").is_some() {
+        loc.to_string()
+    } else {
+        let joined = current
+            .join(loc)
+            .map_err(|_| "Short SoundCloud link redirected to an invalid location".to_string())?;
+        joined.to_string()
+    };
+    parse_validated_soundcloud_url(&candidate, MAX_SHORT_URL_LOCATION_LEN)
+        .map_err(|_| "Short SoundCloud link redirected outside SoundCloud".to_string())
+}
+
+/// Normalizes a validated SoundCloud URL (`soundcloud.com`, `www.soundcloud.com`,
+/// `m.soundcloud.com`) to canonical `https://soundcloud.com/...` form, keeping functional
+/// parameters (`secret_token`, `in`) and stripping tracking noise (`utm_*`, `ref`, `si`, etc.).
+fn normalize_canonical_soundcloud_url(url: &url::Url) -> Result<String, String> {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return Err("Not a supported https://soundcloud.com URL".to_string());
+    }
+    match url.host_str() {
+        Some("soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com") => {}
+        _ => return Err("SoundCloud short link must be expanded before resolving".to_string()),
+    }
+    let mut canonical = url.clone();
+    canonical
+        .set_host(Some("soundcloud.com"))
+        .map_err(|_| "Not a supported https://soundcloud.com URL".to_string())?;
+    canonical.set_fragment(None);
+
+    let kept_pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, v)| !v.is_empty() && matches!(k.as_ref(), "secret_token" | "in"))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept_pairs.is_empty() {
+        canonical.set_query(None);
+    } else {
+        let mut qp = canonical.query_pairs_mut();
+        qp.clear();
+        for (k, v) in kept_pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    Ok(canonical.to_string())
+}
+
+enum ShortHopResponse {
+    Redirect(Option<String>),
+    FinalStatus(StatusCode),
+}
+
+#[inline]
+fn should_fallback_short_link_to_get(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+    )
+}
+
+async fn expand_short_soundcloud_url_with<F, Fut>(
+    initial: url::Url,
+    mut fetch_hop: F,
+) -> Result<url::Url, String>
+where
+    F: FnMut(url::Url) -> Fut,
+    Fut: std::future::Future<Output = Result<ShortHopResponse, String>>,
+{
+    let mut current = initial;
+    for _ in 0..MAX_SHORT_URL_HOPS {
+        if current.host_str() != Some("on.soundcloud.com") {
+            return Ok(current);
+        }
+        match fetch_hop(current.clone()).await? {
+            ShortHopResponse::Redirect(Some(location)) => {
+                current = resolve_short_link_hop(&current, &location)?;
+                if current.host_str() != Some("on.soundcloud.com") {
+                    return Ok(current);
+                }
+            }
+            ShortHopResponse::Redirect(None) => {
+                return Err(
+                    "Short SoundCloud link returned a redirect without a target".to_string(),
+                );
+            }
+            ShortHopResponse::FinalStatus(status) => {
+                return Err(format!(
+                    "Short SoundCloud link could not be expanded (HTTP {})",
+                    status.as_u16()
+                ));
+            }
+        }
+    }
+    Err("Short SoundCloud link exceeded maximum redirect hops".to_string())
 }
 
 /// Normalizes text to Unicode NFC so Vietnamese combining diacritics render
@@ -811,19 +1019,66 @@ impl SoundCloudClient {
         Ok(tracks)
     }
 
-    /// Resolves any validated HTTPS SoundCloud link (track, playlist/album, or artist profile)
-    /// into native domain structs via `api-v2/resolve`.
+    /// Expands an `https://on.soundcloud.com/...` short link using the shared neutral
+    /// `no_redirect_http` client (zero `Authorization` header, zero response body reads,
+    /// strict host allowlist, max 4 hops, 10s total deadline).
+    async fn expand_short_soundcloud_url(&self, initial: url::Url) -> Result<url::Url, String> {
+        let client = self.no_redirect_http_ref();
+        tokio::time::timeout(
+            SHORT_URL_EXPAND_TIMEOUT,
+            expand_short_soundcloud_url_with(initial, |hop_url| async move {
+                let mut resp = client
+                    .request(Method::HEAD, hop_url.as_str())
+                    .send()
+                    .await
+                    .map_err(|e| format!("Failed to expand short SoundCloud link: {e}"))?;
+                if should_fallback_short_link_to_get(resp.status()) {
+                    drop(resp);
+                    resp = client
+                        .request(Method::GET, hop_url.as_str())
+                        .header(RANGE, "bytes=0-0")
+                        .send()
+                        .await
+                        .map_err(|e| format!("Failed to expand short SoundCloud link: {e}"))?;
+                }
+                let status = resp.status();
+                if status.is_redirection() {
+                    let loc = resp
+                        .headers()
+                        .get(LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    drop(resp);
+                    Ok(ShortHopResponse::Redirect(loc))
+                } else {
+                    drop(resp);
+                    Ok(ShortHopResponse::FinalStatus(status))
+                }
+            }),
+        )
+        .await
+        .map_err(|_| "Timed out expanding short SoundCloud link".to_string())?
+    }
+
+    /// Resolves any validated HTTPS SoundCloud link (including `on.soundcloud.com` short links,
+    /// `m.soundcloud.com` mobile links, tracks, playlists/albums, or artist profiles) into native
+    /// domain structs via `api-v2/resolve`.
     pub async fn resolve_soundcloud_url(
         &self,
         raw_url: &str,
     ) -> Result<ResolvedSoundCloudUrl, String> {
-        let trimmed = raw_url.trim();
-        if !is_soundcloud_url(trimmed) {
-            return Err("Not a supported https://soundcloud.com URL".to_string());
-        }
+        let extracted = extract_soundcloud_url(raw_url)
+            .ok_or_else(|| "Not a supported https://soundcloud.com URL".to_string())?;
+        let parsed = parse_validated_soundcloud_url(&extracted, MAX_SOUNDCLOUD_URL_LEN)?;
+        let resolved_url = if parsed.host_str() == Some("on.soundcloud.com") {
+            self.expand_short_soundcloud_url(parsed).await?
+        } else {
+            parsed
+        };
+        let canonical = normalize_canonical_soundcloud_url(&resolved_url)?;
         let endpoint = format!(
             "{SC_API_V2}/resolve?url={}",
-            urlencoding::encode(trimmed)
+            urlencoding::encode(&canonical)
         );
         let val: serde_json::Value = self.api_request_json(Method::GET, &endpoint).await?;
         let kind = val.get("kind").and_then(|k| k.as_str()).unwrap_or("");
@@ -990,11 +1245,222 @@ mod tests {
     fn soundcloud_url_validator_allows_https_sc_and_blocks_ssrf_targets() {
         assert!(is_soundcloud_url("https://soundcloud.com/artist/track-name"));
         assert!(is_soundcloud_url("https://www.soundcloud.com/artist/sets/mix"));
-        assert!(is_soundcloud_url("https://on.soundcloud.com/abc123"));
+        assert!(is_soundcloud_url("https://m.soundcloud.com/artist/track-name"));
+        assert!(is_soundcloud_url("https://on.soundcloud.com/4StF4uUVwjwwJevg7E"));
         assert!(!is_soundcloud_url("http://soundcloud.com/artist/track"));
         assert!(!is_soundcloud_url("https://evil.com/soundcloud.com/a"));
         assert!(!is_soundcloud_url("https://127.0.0.1/tracks/1"));
+        assert!(!is_soundcloud_url("https://soundcloud.com:8443/artist/track"));
+        assert!(!is_soundcloud_url("https://user@soundcloud.com/artist/track"));
+        assert!(!is_soundcloud_url("https://soundcloud.com/artist/../secret"));
+        assert!(!is_soundcloud_url("https://soundcloud.com/artist/%2e%2e/secret"));
         assert!(!is_soundcloud_url("not a url"));
+        // Tracking queries or fragments containing `..` must not be falsely rejected.
+        assert!(is_soundcloud_url(
+            "https://soundcloud.com/artist/track?utm_campaign=release..2026#part..2"
+        ));
+        assert!(is_soundcloud_url(
+            "https://on.soundcloud.com/4StF4uUVwjwwJevg7E?si=a..b"
+        ));
+    }
+
+    #[test]
+    fn extract_soundcloud_url_handles_mobile_share_text_and_blocks_spoofs() {
+        let share = "Listen to Give It To Me - MeHawak remix by Nguyễn Phúc on #SoundCloud\nhttps://on.soundcloud.com/4StF4uUVwjwwJevg7E";
+        assert_eq!(
+            extract_soundcloud_url(share).as_deref(),
+            Some("https://on.soundcloud.com/4StF4uUVwjwwJevg7E")
+        );
+        assert_eq!(
+            extract_soundcloud_url("Check this out (https://m.soundcloud.com/artist/song?si=abc).").as_deref(),
+            Some("https://m.soundcloud.com/artist/song?si=abc")
+        );
+        assert_eq!(
+            extract_soundcloud_url("Nghe thử:https://soundcloud.com/artist/song!").as_deref(),
+            Some("https://soundcloud.com/artist/song")
+        );
+        assert_eq!(
+            extract_soundcloud_url("  HTTPS://ON.SOUNDCLOUD.COM/4StF4uUVwjwwJevg7E  ").as_deref(),
+            Some("HTTPS://ON.SOUNDCLOUD.COM/4StF4uUVwjwwJevg7E")
+        );
+        // Ordinary searches and unsafe / spoofed links must return None.
+        assert_eq!(extract_soundcloud_url("soundcloud top 50 remix"), None);
+        assert_eq!(extract_soundcloud_url("http://on.soundcloud.com/abc123"), None);
+        assert_eq!(
+            extract_soundcloud_url("https://evil.com/?next=https://soundcloud.com/artist/track"),
+            None
+        );
+        assert_eq!(
+            extract_soundcloud_url("prefix=https://soundcloud.com/artist/track"),
+            None
+        );
+        assert_eq!(
+            extract_soundcloud_url("https://soundcloud.com/artist/track,https://evil.com/x"),
+            None
+        );
+        let huge = format!("{} https://on.soundcloud.com/abc", "a".repeat(MAX_EXTRACT_INPUT_LEN));
+        assert_eq!(extract_soundcloud_url(&huge), None);
+    }
+
+    #[test]
+    fn canonical_soundcloud_url_strips_tracking_and_preserves_secret_token() {
+        let mobile = parse_validated_soundcloud_url(
+            "https://m.soundcloud.com/artist/private-track?ref=clipboard&p=i&c=0&si=xyz&utm_source=ios&secret_token=s-AbC12&in=artist/sets/mix#t=0:30",
+            MAX_SOUNDCLOUD_URL_LEN,
+        )
+        .unwrap();
+        let canonical = normalize_canonical_soundcloud_url(&mobile).unwrap();
+        assert_eq!(
+            canonical,
+            "https://soundcloud.com/artist/private-track?secret_token=s-AbC12&in=artist%2Fsets%2Fmix"
+        );
+
+        let www = parse_validated_soundcloud_url(
+            "https://www.soundcloud.com/artist/track/s-PathToken?utm_medium=text&si=123",
+            MAX_SOUNDCLOUD_URL_LEN,
+        )
+        .unwrap();
+        assert_eq!(
+            normalize_canonical_soundcloud_url(&www).unwrap(),
+            "https://soundcloud.com/artist/track/s-PathToken"
+        );
+
+        let short = parse_validated_soundcloud_url(
+            "https://on.soundcloud.com/4StF4uUVwjwwJevg7E",
+            MAX_SOUNDCLOUD_URL_LEN,
+        )
+        .unwrap();
+        assert!(normalize_canonical_soundcloud_url(&short).is_err());
+    }
+
+    #[test]
+    fn resolve_short_link_hop_enforces_strict_ssrf_and_traversal_guards() {
+        let base = url::Url::parse("https://on.soundcloud.com/4StF4uUVwjwwJevg7E").unwrap();
+        let ok_abs = resolve_short_link_hop(
+            &base,
+            "https://soundcloud.com/artist/track?utm_source=clipboard&si=abc",
+        )
+        .unwrap();
+        assert_eq!(ok_abs.host_str(), Some("soundcloud.com"));
+
+        let ok_rel = resolve_short_link_hop(&base, "/nextHop123").unwrap();
+        assert_eq!(ok_rel.as_str(), "https://on.soundcloud.com/nextHop123");
+
+        let ok_scheme_rel = resolve_short_link_hop(&base, "//m.soundcloud.com/artist/track").unwrap();
+        assert_eq!(ok_scheme_rel.as_str(), "https://m.soundcloud.com/artist/track");
+
+        let ok_query_dots = resolve_short_link_hop(
+            &base,
+            "https://soundcloud.com/artist/track?utm_campaign=release..2026#ref..1",
+        )
+        .unwrap();
+        assert_eq!(
+            normalize_canonical_soundcloud_url(&ok_query_dots).unwrap(),
+            "https://soundcloud.com/artist/track"
+        );
+
+        for blocked in [
+            "https://evil.com/artist/track",
+            "//evil.com/artist/track",
+            "http://soundcloud.com/artist/track",
+            "https://127.0.0.1/artist/track",
+            "https://soundcloud.com:8443/artist/track",
+            "https://user:pass@soundcloud.com/artist/track",
+            "https://soundcloud.com/artist/../admin",
+            "https://soundcloud.com/artist/%2E%2e/admin",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(
+                resolve_short_link_hop(&base, blocked).is_err(),
+                "expected redirect target to be blocked: {blocked}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn expand_short_soundcloud_url_handles_hops_limits_and_ssrf_blocks() {
+        let start = url::Url::parse("https://on.soundcloud.com/4StF4uUVwjwwJevg7E").unwrap();
+
+        // 2-hop chain ending on mobile host canonicalizes cleanly.
+        let mut hops = 0usize;
+        let expanded = expand_short_soundcloud_url_with(start.clone(), |u| {
+            hops += 1;
+            let step = hops;
+            async move {
+                match step {
+                    1 => {
+                        assert_eq!(u.as_str(), "https://on.soundcloud.com/4StF4uUVwjwwJevg7E");
+                        Ok(ShortHopResponse::Redirect(Some("/hop2".to_string())))
+                    }
+                    2 => {
+                        assert_eq!(u.as_str(), "https://on.soundcloud.com/hop2");
+                        Ok(ShortHopResponse::Redirect(Some(
+                            "https://m.soundcloud.com/artist/song?si=deadbeef&secret_token=s-999"
+                                .to_string(),
+                        )))
+                    }
+                    _ => unreachable!("should stop once off on.soundcloud.com"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(hops, 2);
+        assert_eq!(
+            normalize_canonical_soundcloud_url(&expanded).unwrap(),
+            "https://soundcloud.com/artist/song?secret_token=s-999"
+        );
+
+        // Redirect loop exceeding MAX_SHORT_URL_HOPS must fail cleanly.
+        let mut loop_calls = 0usize;
+        let err = expand_short_soundcloud_url_with(start.clone(), |_| {
+            loop_calls += 1;
+            async move {
+                Ok(ShortHopResponse::Redirect(Some(
+                    "https://on.soundcloud.com/loop".to_string(),
+                )))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(loop_calls, MAX_SHORT_URL_HOPS);
+        assert!(err.contains("maximum redirect hops"));
+
+        // Redirect outside SoundCloud aborts immediately on hop 1 without following.
+        let mut evil_calls = 0usize;
+        let evil_err = expand_short_soundcloud_url_with(start.clone(), |_| {
+            evil_calls += 1;
+            async move {
+                Ok(ShortHopResponse::Redirect(Some(
+                    "https://169.254.169.254/latest/meta-data/".to_string(),
+                )))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(evil_calls, 1);
+        assert!(evil_err.contains("outside SoundCloud"));
+
+        // Non-redirect status or missing Location fails cleanly.
+        let missing_loc = expand_short_soundcloud_url_with(start.clone(), |_| async {
+            Ok(ShortHopResponse::Redirect(None))
+        })
+        .await
+        .unwrap_err();
+        assert!(missing_loc.contains("without a target"));
+
+        let not_found = expand_short_soundcloud_url_with(start, |_| async {
+            Ok(ShortHopResponse::FinalStatus(StatusCode::NOT_FOUND))
+        })
+        .await
+        .unwrap_err();
+        assert!(not_found.contains("HTTP 404"));
+
+        assert!(should_fallback_short_link_to_get(StatusCode::METHOD_NOT_ALLOWED));
+        assert!(should_fallback_short_link_to_get(StatusCode::NOT_IMPLEMENTED));
+        assert!(!should_fallback_short_link_to_get(StatusCode::FOUND));
+        assert!(!should_fallback_short_link_to_get(StatusCode::NOT_FOUND));
     }
 
     #[test]

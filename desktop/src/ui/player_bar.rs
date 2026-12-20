@@ -16,7 +16,7 @@ use egui::{
 
 use crate::artwork::ArtworkCache;
 use crate::audio::PlaybackSnapshot;
-use crate::bookmarks::{active_bookmark_at, format_bookmark_span, TrackBookmark};
+use crate::bookmarks::{format_bookmark_span, TrackBookmark};
 use crate::i18n::{tr, view_artist_profile_tip, Language};
 use crate::models::{RepeatMode, StreamQuality, Track};
 use crate::ui::display_text::display_tooltip;
@@ -1212,11 +1212,13 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                                 * duration;
                             let mut tip_str = format_duration_secs(hover_t);
                             if props.enable_bookmarks && !props.bookmarks.is_empty() {
-                                let hover_ms = (hover_t.max(0.0) * 1000.0)
-                                    .round()
-                                    .min(f64::from(u32::MAX))
-                                    as u32;
-                                if let Some(bm) = active_bookmark_at(props.bookmarks, hover_ms) {
+                                if let Some(bm) = hovered_seek_bookmark(
+                                    props.bookmarks,
+                                    hp.x,
+                                    seek_left,
+                                    seek_w,
+                                    duration,
+                                ) {
                                     tip_str.push_str(" · ");
                                     if bm.end_time_ms.is_some() {
                                         tip_str.push('[');
@@ -1353,6 +1355,57 @@ fn transport_icon(
     resp.clicked()
 }
 
+/// Returns the bookmark label for the seekbar hover pill ONLY when the pointer directly
+/// hovers a point bookmark marker (within `POINT_HOVER_RADIUS_PX`) or lies inside a range
+/// bookmark span. Point bookmarks never bleed their label across the remainder of the track.
+fn hovered_seek_bookmark(
+    bookmarks: &[TrackBookmark],
+    hover_x: f32,
+    seek_left: f32,
+    seek_w: f32,
+    duration: f64,
+) -> Option<&TrackBookmark> {
+    if bookmarks.is_empty() || duration <= 0.0 || seek_w <= 0.0 {
+        return None;
+    }
+    const POINT_HOVER_RADIUS_PX: f32 = 7.0;
+    const RANGE_EDGE_SLOP_PX: f32 = 4.0;
+
+    let time_to_x = |ms: u32| -> f32 {
+        let secs = f64::from(ms) / 1000.0;
+        seek_left + ((secs / duration).clamp(0.0, 1.0) as f32) * seek_w
+    };
+
+    let mut best_point: Option<(&TrackBookmark, f32)> = None;
+    for bm in bookmarks.iter().filter(|b| b.end_time_ms.is_none()) {
+        let dist = (hover_x - time_to_x(bm.time_ms)).abs();
+        if dist <= POINT_HOVER_RADIUS_PX && best_point.is_none_or(|(_, best_d)| dist < best_d) {
+            best_point = Some((bm, dist));
+        }
+    }
+    if let Some((bm, _)) = best_point {
+        return Some(bm);
+    }
+
+    let mut best_range: Option<(&TrackBookmark, f32)> = None;
+    for bm in bookmarks {
+        let Some(end_ms) = bm.end_time_ms else {
+            continue;
+        };
+        let ax = time_to_x(bm.time_ms);
+        let bx = time_to_x(end_ms);
+        let lo = ax.min(bx);
+        let hi = ax.max(bx);
+        if hover_x >= lo - RANGE_EDGE_SLOP_PX && hover_x <= hi + RANGE_EDGE_SLOP_PX {
+            let span = hi - lo;
+            if best_range.is_none_or(|(_, best_span)| span < best_span) {
+                best_range = Some((bm, span));
+            }
+        }
+    }
+    best_range.map(|(bm, _)| bm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1365,5 +1418,51 @@ mod tests {
         assert_eq!(geom.art_rect.height(), CAPSULE_ART_SIDE);
         assert!(geom.dock.contains_rect(geom.art_rect));
         assert!(geom.art_rect.center().x < geom.dock.center().x);
+    }
+
+    #[test]
+    fn seek_bookmark_tooltip_only_shows_when_hovering_marker_or_range() {
+        let bookmarks = vec![
+            TrackBookmark {
+                time_ms: 30_000,
+                end_time_ms: None,
+                label: "Chorus".to_string(),
+            },
+            TrackBookmark {
+                time_ms: 120_000,
+                end_time_ms: Some(150_000),
+                label: "Guitar Solo".to_string(),
+            },
+        ];
+        // 300s track across 300px seekbar starting at x=100 => 1px per second.
+        let seek_left = 100.0;
+        let seek_w = 300.0;
+        let duration = 300.0;
+
+        // Hovering right over the 0:30 point bookmark (x=130) shows its label.
+        assert_eq!(
+            hovered_seek_bookmark(&bookmarks, 130.0, seek_left, seek_w, duration)
+                .map(|b| b.label.as_str()),
+            Some("Chorus")
+        );
+        assert_eq!(
+            hovered_seek_bookmark(&bookmarks, 135.0, seek_left, seek_w, duration)
+                .map(|b| b.label.as_str()),
+            Some("Chorus")
+        );
+
+        // Moving away from the point bookmark (e.g. 0:45 or 3:30 near end of song) must NOT
+        // keep showing the point bookmark label to the end of the track.
+        assert!(hovered_seek_bookmark(&bookmarks, 145.0, seek_left, seek_w, duration).is_none());
+        assert!(hovered_seek_bookmark(&bookmarks, 310.0, seek_left, seek_w, duration).is_none());
+
+        // Hovering inside the 2:00–2:30 range bookmark (x=220..250) shows its label,
+        // and moving past its end (x=260) hides it again.
+        assert_eq!(
+            hovered_seek_bookmark(&bookmarks, 235.0, seek_left, seek_w, duration)
+                .map(|b| b.label.as_str()),
+            Some("Guitar Solo")
+        );
+        assert!(hovered_seek_bookmark(&bookmarks, 260.0, seek_left, seek_w, duration).is_none());
     }
 }

@@ -31,8 +31,8 @@ use crate::ui::lyrics_view::{render_lyrics_column, LyricsColumnProps};
 use crate::ui::player_bar::paint_seek_hover_pill;
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, format_duration_secs, glass, lerp_color, regular, semibold,
-    spring_scale, with_alpha, with_dark_surface, AMBER_PREVIEW, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    spring_scale, with_alpha, with_dark_surface, AMBER_PREVIEW, NP_TEXT_MUTED, NP_TEXT_SECONDARY,
+    TEXT_PRIMARY,
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
@@ -195,7 +195,7 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
             LUCIDE_CHEVRON_DOWN,
             close_rect.center(),
             17.0,
-            lerp_color(TEXT_SECONDARY, Color32::WHITE, ch),
+            lerp_color(NP_TEXT_SECONDARY, Color32::WHITE, ch),
         );
         if close_resp.clicked() {
             action.close = true;
@@ -273,7 +273,7 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
                 LUCIDE_COPY,
                 cr.center(),
                 14.0,
-                lerp_color(TEXT_MUTED, Color32::WHITE, lh),
+                lerp_color(NP_TEXT_MUTED, Color32::WHITE, lh),
             );
             if cresp.clicked() {
                 action.copy_link = Some(url.clone());
@@ -547,7 +547,7 @@ fn np_sync_stepper_pill(
     let val_g = ui.painter().layout_no_wrap(
         val_lbl,
         semibold(11.5),
-        if active { Color32::WHITE } else { TEXT_SECONDARY },
+        if active { Color32::WHITE } else { NP_TEXT_SECONDARY },
     );
     let btn_w = 22.0_f32;
     let mid_w = (val_g.size().x + 10.0).max(40.0);
@@ -606,7 +606,7 @@ fn np_sync_stepper_pill(
         if minus_resp.hovered() {
             Color32::WHITE
         } else {
-            TEXT_SECONDARY
+            NP_TEXT_SECONDARY
         },
     );
     ui.painter().galley(
@@ -615,7 +615,7 @@ fn np_sync_stepper_pill(
         if active || mid_resp.hovered() {
             Color32::WHITE
         } else {
-            TEXT_SECONDARY
+            NP_TEXT_SECONDARY
         },
     );
     ui.painter().text(
@@ -626,7 +626,7 @@ fn np_sync_stepper_pill(
         if plus_resp.hovered() {
             Color32::WHITE
         } else {
-            TEXT_SECONDARY
+            NP_TEXT_SECONDARY
         },
     );
 
@@ -741,7 +741,7 @@ fn np_segmented_mode_capsule(
         let fg = if active {
             Color32::WHITE
         } else {
-            lerp_color(TEXT_SECONDARY, Color32::WHITE, h)
+            lerp_color(NP_TEXT_SECONDARY, Color32::WHITE, h)
         };
         let g = ui
             .painter()
@@ -765,7 +765,7 @@ fn np_mode_pill(
     let fg = if active {
         Color32::WHITE
     } else {
-        TEXT_SECONDARY
+        NP_TEXT_SECONDARY
     };
     let g = ui.painter().layout_no_wrap(label.to_string(), semibold(11.5), fg);
     let size = vec2(g.size().x + 20.0, 28.0);
@@ -1013,7 +1013,7 @@ fn render_queue_right_panel(
                 LUCIDE_TRASH,
                 tr_r.center(),
                 14.5,
-                lerp_color(TEXT_SECONDARY, Color32::WHITE, th),
+                lerp_color(NP_TEXT_SECONDARY, Color32::WHITE, th),
             );
             if tresp.clicked() {
                 action.clear_queue = true;
@@ -1035,7 +1035,7 @@ fn render_queue_right_panel(
                 LUCIDE_SHUFFLE,
                 sr.center(),
                 14.5,
-                lerp_color(TEXT_SECONDARY, Color32::WHITE, sh),
+                lerp_color(NP_TEXT_SECONDARY, Color32::WHITE, sh),
             );
             if sresp.clicked() {
                 action.shuffle_queue = true;
@@ -1153,7 +1153,7 @@ fn paint_clickable_artist(
                     ui,
                     &track.artist,
                     regular(font_size),
-                    TEXT_SECONDARY,
+                    NP_TEXT_SECONDARY,
                 ))
                 .truncate()
                 .sense(Sense::click()),
@@ -1178,7 +1178,7 @@ fn paint_clickable_artist(
                 ui,
                 &track.artist,
                 regular(font_size),
-                TEXT_SECONDARY,
+                NP_TEXT_SECONDARY,
             ))
             .truncate(),
         );
@@ -1300,7 +1300,7 @@ fn paint_np_scrubber(
         Align2::LEFT_CENTER,
         format_duration_secs(display_pos),
         regular(11.0),
-        TEXT_MUTED,
+        NP_TEXT_MUTED,
     );
 
     if show_center_quality {
@@ -1314,7 +1314,7 @@ fn paint_np_scrubber(
         if let Some(lbl) = badge_txt {
             let g = ui
                 .painter()
-                .layout_no_wrap(lbl.to_string(), semibold(9.5), TEXT_SECONDARY);
+                .layout_no_wrap(lbl.to_string(), semibold(10.5), NP_TEXT_SECONDARY);
             let pill_r = Rect::from_center_size(
                 pos2(rect.center().x, time_y),
                 vec2(g.size().x + 14.0, 17.0),
@@ -1322,10 +1322,10 @@ fn paint_np_scrubber(
             ui.painter().rect_filled(
                 pill_r,
                 CornerRadius::same(8),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 34),
             );
             ui.painter()
-                .galley(pill_r.center() - g.size() * 0.5, g, TEXT_SECONDARY);
+                .galley(pill_r.center() - g.size() * 0.5, g, NP_TEXT_SECONDARY);
         }
     }
 
@@ -1338,7 +1338,7 @@ fn paint_np_scrubber(
     } else {
         "0:00".to_string()
     };
-    let rg = ui.painter().layout_no_wrap(right_str, regular(11.0), TEXT_MUTED);
+    let rg = ui.painter().layout_no_wrap(right_str, regular(11.0), NP_TEXT_MUTED);
     let r_rect = Rect::from_min_size(
         pos2(rect.right() - rg.size().x - 4.0, time_y - 8.0),
         vec2(rg.size().x + 8.0, 16.0),
@@ -1353,7 +1353,7 @@ fn paint_np_scrubber(
         if r_resp.hovered() {
             Color32::WHITE
         } else {
-            TEXT_MUTED
+            NP_TEXT_MUTED
         },
     );
     if r_resp.clicked() {
@@ -1505,7 +1505,7 @@ fn paint_np_transport(
     let hcol = if liked {
         props.accent
     } else {
-        lerp_color(TEXT_SECONDARY, Color32::WHITE, hh)
+        lerp_color(NP_TEXT_SECONDARY, Color32::WHITE, hh)
     };
     paint_heart(
         ui.ctx(),
@@ -1568,7 +1568,7 @@ fn paint_np_volume(
         LUCIDE_VOLUME_HIGH,
         max_c,
         13.5,
-        TEXT_MUTED,
+        NP_TEXT_MUTED,
     );
 
     let bar_left = rect.left() + 28.0;
@@ -1661,7 +1661,7 @@ fn np_icon_btn(
     let col = if active {
         accent
     } else {
-        lerp_color(TEXT_SECONDARY, Color32::WHITE, h)
+        lerp_color(NP_TEXT_SECONDARY, Color32::WHITE, h)
     };
     draw(ui.ctx(), ui.painter(), center, icon_size * sc, col);
     if active {

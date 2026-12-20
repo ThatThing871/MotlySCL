@@ -44,7 +44,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::api::auth::is_unauthorized_auth_error;
-use crate::api::catalog::{is_soundcloud_url, playlist_needs_full_fetch, ResolvedSoundCloudUrl};
+use crate::api::catalog::{
+    extract_soundcloud_url, playlist_needs_full_fetch, ResolvedSoundCloudUrl,
+};
 use crate::api::feed::{append_dedup_capped, MAX_FEED_ITEMS};
 use crate::api::importer::{
     extract_playlist_seeds, load_imported_playlists, match_seeds_on_soundcloud,
@@ -60,7 +62,9 @@ use crate::audio::{
     list_output_devices, AudioEngine, EqParams, HeadlessController, MediaAction, MediaController,
     PlayTrackRequest,
 };
-use crate::bookmarks::{format_tracklist_text, parse_timestamp_range_secs, BookmarkStore};
+use crate::bookmarks::{
+    format_tracklist_text, parse_timestamp_range_secs, parse_tracklist_text, BookmarkStore,
+};
 use crate::cast::{CastConnectionState, CastDevice, CastManager};
 use crate::config::{
     extract_smart_token, normalize_oauth_token, AppConfig, ArtworkMode, BackdropStyle, TrackLayout,
@@ -2109,15 +2113,25 @@ impl NativeApp for MotlyApp {
                 })
             });
             if let Some(pasted) = pasted_text {
-                if is_soundcloud_url(&pasted) {
-                    self.resolve_and_open_url(ctx, pasted.trim().to_string());
-                } else if let (true, Some(ref track)) = (
-                    self.config.enable_bookmarks && self.bookmarks_open,
-                    &current_track_cloned,
-                ) {
-                    let dur = (track.duration_ms as f64 / 1000.0).max(snap.duration_secs);
-                    let dur_opt = (dur > 0.0).then_some(dur);
-                    self.import_bookmarks_text(ctx, track.id, dur_opt, &pasted);
+                let bm_target = if self.config.enable_bookmarks && self.bookmarks_open {
+                    current_track_cloned.as_ref().map(|track| {
+                        let dur = (track.duration_ms as f64 / 1000.0).max(snap.duration_secs);
+                        (track.id, (dur > 0.0).then_some(dur))
+                    })
+                } else {
+                    None
+                };
+                match classify_global_paste(&pasted, bm_target.is_some(), bm_target.and_then(|(_, d)| d))
+                {
+                    GlobalPasteAction::ImportBookmarks => {
+                        if let Some((track_id, dur_opt)) = bm_target {
+                            self.import_bookmarks_text(ctx, track_id, dur_opt, &pasted);
+                        }
+                    }
+                    GlobalPasteAction::OpenSoundCloudUrl(sc_url) => {
+                        self.resolve_and_open_url(ctx, sc_url);
+                    }
+                    GlobalPasteAction::None => {}
                 }
             }
         }
@@ -3629,14 +3643,18 @@ impl NativeApp for MotlyApp {
         self.lyrics_smooth_pacing = synced_lyrics_active && snap.is_playing;
         let visible_spinner = self.any_visible_spinner();
         let animating_ui = crossfading || accent_shifting || sheet_animating;
+        let in_now_playing =
+            (self.now_playing_open || now_playing_t > 0.01) && !self.miniplayer_mode;
+        let living_backdrop_active = self.config.enable_backdrop_effects
+            && chrome::living_backdrop_motion_scale(self.config.backdrop_style, in_now_playing)
+                > 0.0;
         if let Some(delay) = compute_repaint_delay(FramePacingInput {
             window_focused,
             is_playing: snap.is_playing,
             toast_active,
             visible_spinner,
             animating_ui,
-            kawarp_backdrop: self.config.enable_backdrop_effects
-                && self.config.backdrop_style == BackdropStyle::Kawarp,
+            kawarp_backdrop: living_backdrop_active,
             now_playing_active: self.now_playing_open && !synced_lyrics_active,
             synced_lyrics_active,
         }) {
@@ -3799,6 +3817,33 @@ fn forward_pending_tray_playback_actions(
         }
     }
     saw_quit
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GlobalPasteAction {
+    ImportBookmarks,
+    OpenSoundCloudUrl(String),
+    None,
+}
+
+/// Dispatches global `Ctrl+V` paste: when Bookmarks is open and the pasted text parses as a
+/// valid timestamped tracklist, import bookmarks first so labels mentioning a SoundCloud URL
+/// are never hijacked; otherwise open any extracted SoundCloud link.
+fn classify_global_paste(
+    pasted: &str,
+    bookmarks_ready: bool,
+    duration_secs: Option<f64>,
+) -> GlobalPasteAction {
+    if bookmarks_ready && !parse_tracklist_text(pasted, duration_secs).is_empty() {
+        return GlobalPasteAction::ImportBookmarks;
+    }
+    if let Some(sc_url) = extract_soundcloud_url(pasted) {
+        return GlobalPasteAction::OpenSoundCloudUrl(sc_url);
+    }
+    if bookmarks_ready {
+        return GlobalPasteAction::ImportBookmarks;
+    }
+    GlobalPasteAction::None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4024,5 +4069,98 @@ mod tests {
         tray_tx.send(TrayAction::Quit).unwrap();
         assert!(forward_pending_tray_playback_actions(&tray_rx, &bg_tx));
         assert!(bg_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn frame_pacing_animates_ambient_glow_in_now_playing_and_idles_when_paused_or_static() {
+        let glow_np = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: chrome::living_backdrop_motion_scale(BackdropStyle::AmbientGlow, true)
+                > 0.0,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(glow_np, Some(Duration::from_millis(33)));
+
+        let glow_library = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: chrome::living_backdrop_motion_scale(BackdropStyle::AmbientGlow, false)
+                > 0.0,
+            now_playing_active: false,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(glow_library, Some(Duration::from_millis(500)));
+
+        let static_np = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: chrome::living_backdrop_motion_scale(BackdropStyle::StaticCover, true)
+                > 0.0,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(static_np, Some(Duration::from_millis(500)));
+
+        let glow_np_paused = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: false,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: chrome::living_backdrop_motion_scale(BackdropStyle::AmbientGlow, true)
+                > 0.0,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+        });
+        assert_eq!(glow_np_paused, None);
+    }
+
+    #[test]
+    fn global_paste_prioritizes_timestamped_bookmarks_over_embedded_soundcloud_url() {
+        let tracklist_with_url =
+            "00:30 Intro (https://soundcloud.com/artist/track)\n02:15 Drop https://on.soundcloud.com/4StF4uUVwjwwJevg7E";
+        assert_eq!(
+            classify_global_paste(tracklist_with_url, true, Some(300.0)),
+            GlobalPasteAction::ImportBookmarks
+        );
+
+        // When Bookmarks is open but the user pastes a plain SoundCloud link / share snippet
+        // with no timestamps, still open the SoundCloud link.
+        let share = "Listen to Song on #SoundCloud\nhttps://on.soundcloud.com/4StF4uUVwjwwJevg7E";
+        assert_eq!(
+            classify_global_paste(share, true, Some(300.0)),
+            GlobalPasteAction::OpenSoundCloudUrl(
+                "https://on.soundcloud.com/4StF4uUVwjwwJevg7E".to_string()
+            )
+        );
+
+        // When Bookmarks is closed, extracting the SoundCloud URL still works normally.
+        assert_eq!(
+            classify_global_paste(tracklist_with_url, false, Some(300.0)),
+            GlobalPasteAction::OpenSoundCloudUrl(
+                "https://soundcloud.com/artist/track".to_string()
+            )
+        );
+
+        // Non-URL plain text falls through to Bookmarks feedback when open, or no-op when closed.
+        assert_eq!(
+            classify_global_paste("just plain notes", true, Some(300.0)),
+            GlobalPasteAction::ImportBookmarks
+        );
+        assert_eq!(
+            classify_global_paste("just plain notes", false, Some(300.0)),
+            GlobalPasteAction::None
+        );
     }
 }

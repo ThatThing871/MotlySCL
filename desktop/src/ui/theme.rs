@@ -122,6 +122,11 @@ pub const TEXT_PRIMARY: Color32 = rgba(247, 248, 252, 248);
 pub const TEXT_SECONDARY: Color32 = rgba(210, 214, 226, 186);
 pub const TEXT_MUTED: Color32 = rgba(184, 190, 208, 128);
 
+/// Higher-contrast secondary & muted inks strictly for Now Playing / Lyrics over the
+/// livelier Hybrid Living Mesh backdrop (keeps timestamps & labels >= 4.5:1 WCAG AA legible).
+pub const NP_TEXT_SECONDARY: Color32 = rgba(236, 240, 248, 222);
+pub const NP_TEXT_MUTED: Color32 = rgba(224, 230, 244, 206);
+
 pub const GREEN_GO: Color32 = Color32::from_rgb(52, 211, 153);
 pub const AMBER_PREVIEW: Color32 = Color32::from_rgb(251, 191, 36);
 pub const ERROR_RED: Color32 = Color32::from_rgb(248, 113, 113);
@@ -1046,5 +1051,49 @@ mod tests {
         let mut mask = 0b0101;
         reset_fonts_for_sleep(&ctx, &mut mask);
         assert_eq!(mask, 0);
+    }
+
+    #[test]
+    fn now_playing_secondary_and_muted_inks_meet_wcag_aa_over_living_mesh_peaks() {
+        fn rel_lum(rgb: [f32; 3]) -> f32 {
+            let lin = |c: f32| {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+        }
+
+        fn contrast_premul_over_bg(fg: Color32, bg: [u8; 3]) -> f32 {
+            let a = f32::from(fg.a()) / 255.0;
+            let bg_f = [
+                f32::from(bg[0]) / 255.0,
+                f32::from(bg[1]) / 255.0,
+                f32::from(bg[2]) / 255.0,
+            ];
+            let comp = [
+                (f32::from(fg.r()) / 255.0 + bg_f[0] * (1.0 - a)).clamp(0.0, 1.0),
+                (f32::from(fg.g()) / 255.0 + bg_f[1] * (1.0 - a)).clamp(0.0, 1.0),
+                (f32::from(fg.b()) / 255.0 + bg_f[2] * (1.0 - a)).clamp(0.0, 1.0),
+            ];
+            let l1 = rel_lum(comp);
+            let l2 = rel_lum(bg_f);
+            (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+        }
+
+        // Representative bright Living Mesh peak (RGB 95, 70, 110) and lower scrubber zone (80, 62, 95).
+        let peak_bg = [95, 70, 110];
+        let scrubber_bg = [80, 62, 95];
+        let sec_peak = contrast_premul_over_bg(NP_TEXT_SECONDARY, peak_bg);
+        let muted_peak = contrast_premul_over_bg(NP_TEXT_MUTED, peak_bg);
+        let muted_scrubber = contrast_premul_over_bg(NP_TEXT_MUTED, scrubber_bg);
+        assert!(sec_peak >= 4.5, "NP_TEXT_SECONDARY peak contrast {sec_peak:.3} < 4.5");
+        assert!(muted_peak >= 4.5, "NP_TEXT_MUTED peak contrast {muted_peak:.3} < 4.5");
+        assert!(
+            muted_scrubber >= 4.5,
+            "NP_TEXT_MUTED scrubber contrast {muted_scrubber:.3} < 4.5"
+        );
     }
 }

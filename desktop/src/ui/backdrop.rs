@@ -172,8 +172,10 @@ impl DynamicBackdrop {
             || (self.needs_upload && (now - self.last_upload_time >= 0.030))
             || due_anim
         {
-            let t = if animated { motion_time as f32 } else { 0.0 };
-            self.rasterize(t, brightness, boost, light_k);
+            // `motion_time` carries the exact phase (retained frozen clock when paused on
+            // animated styles, `0.0` on static styles), decoupled from `animated` scheduling
+            // so pausing during a palette crossfade never jumps the phase back to 0.
+            self.rasterize(motion_time as f32, brightness, boost, light_k);
             let img = ColorImage::new([TEX_W, TEX_H], self.pixels.clone());
             match self.tex.as_mut() {
                 Some(handle) => handle.set(img, TextureOptions::LINEAR),
@@ -205,24 +207,26 @@ impl DynamicBackdrop {
         if self.pixels.len() != TEX_W * TEX_H {
             self.pixels.resize(TEX_W * TEX_H, Color32::BLACK);
         }
-        // Periods matching soundcloud_mod (db-drift-1: 26s, db-drift-2: 32s, db-drift-3: 29s)
-        let w1 = t * (std::f32::consts::TAU / 26.0);
-        let w2 = t * (std::f32::consts::TAU / 32.0);
-        let w3 = t * (std::f32::consts::TAU / 29.0);
+        // Irrational drift periods (~15.5s, 19.2s, 13.7s) keep color motion gentle and legible
+        // without phase jumps when `boost` interpolates between Library (0.0) and Now Playing (1.0).
+        let w1 = t * (std::f32::consts::TAU / 15.5);
+        let w2 = t * (std::f32::consts::TAU / 19.2);
+        let w3 = t * (std::f32::consts::TAU / 13.7);
+        let amp = 1.0 + 1.15 * boost;
 
-        let c1x = 0.18 + 0.11 * w1.sin();
-        let c1y = 0.16 + 0.09 * w1.cos();
-        let r1 = 0.84 + 0.06 * (w1 * 0.5).sin();
+        let c1x = 0.24 + (0.11 * amp) * w1.sin();
+        let c1y = 0.22 + (0.10 * amp) * (w1 * 0.83 + 0.4).cos();
+        let r1 = 0.82 + 0.07 * (w1 * 0.5).sin();
 
-        let c2x = 0.84 - 0.10 * (w2 + 1.2).sin();
-        let c2y = 0.80 - 0.09 * (w2 + 0.7).cos();
-        let r2 = 0.80 + 0.07 * w2.cos();
+        let c2x = 0.78 - (0.11 * amp) * (w2 + 1.2).sin();
+        let c2y = 0.76 - (0.10 * amp) * (w2 * 0.91 + 0.7).cos();
+        let r2 = 0.78 + 0.07 * w2.cos();
 
-        let c3x = 0.52 + 0.14 * (w3 + 2.4).cos();
-        let c3y = 0.42 + 0.12 * (w3 + 1.1).sin();
-        let r3 = 0.72 + 0.05 * w3.sin();
+        let c3x = 0.50 + (0.14 * amp) * (w3 + 2.4).cos();
+        let c3y = 0.46 + (0.13 * amp) * (w3 * 0.87 + 1.1).sin();
+        let r3 = 0.74 + 0.06 * w3.sin();
 
-        let energy = brightness * (0.54 + 0.16 * boost);
+        let energy = brightness * (0.56 + 0.18 * boost);
         let d1 = self.cur[0].0;
         let d2 = self.cur[1].0;
         let d3 = self.cur[2].0;
@@ -238,8 +242,8 @@ impl DynamicBackdrop {
                 let w_2 = blob_weight(u - c2x, (v - c2y) * 0.88, r2);
                 let w_3 = blob_weight(u - c3x, (v - c3y) * 0.90, r3);
 
-                // Vignette toward rich midnight obsidian so edges never look flat gray
-                let vig = (1.0 - (du * du + dv * dv) * 0.44).clamp(0.32, 1.0);
+                // Vignette toward rich midnight obsidian so edges stay velvety without crushing glow
+                let vig = (1.0 - (du * du + dv * dv) * (0.44 - 0.10 * boost)).clamp(0.40, 1.0);
                 // Fast deterministic blue-noise-like dither (±0.6/255) kills 8-bit dark banding
                 let hash = (((x * 73856093) ^ (y * 19349663)) & 0xff) as f32 / 255.0 - 0.5;
 
@@ -307,7 +311,85 @@ mod tests {
         bd.rasterize(12.5, 1.0, 0.0, 1.0);
         let light_center = bd.pixels[(TEX_H / 2) * TEX_W + (TEX_W / 2)];
         assert!(light_center.r() > 180 && light_center.b() > 180);
+
+        // Now Playing boost produces visible color motion over a few seconds without NaNs.
+        bd.rasterize(0.0, 1.0, 1.0, 0.0);
+        let frame_a = bd.pixels.clone();
+        bd.rasterize(3.5, 1.0, 1.0, 0.0);
+        let max_delta = frame_a
+            .iter()
+            .zip(bd.pixels.iter())
+            .map(|(a, b)| {
+                a.r().abs_diff(b.r())
+                    .max(a.g().abs_diff(b.g()))
+                    .max(a.b().abs_diff(b.b()))
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(max_delta >= 8, "expected visible backdrop drift, got max_delta={max_delta}");
+
         bd.release_texture();
         assert_eq!(bd.pixels.capacity(), 0);
+    }
+
+    #[test]
+    fn dynamic_backdrop_preserves_motion_phase_when_paused_during_crossfade() {
+        let ctx = Context::default();
+        let mut bd = DynamicBackdrop::new();
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(640.0, 480.0));
+        let pal_a = ArtworkPalette {
+            dominant: Color32::from_rgb(220, 60, 40),
+            secondary: Color32::from_rgb(40, 140, 230),
+            tertiary: Color32::from_rgb(160, 70, 220),
+        };
+        let pal_b = ArtworkPalette {
+            dominant: Color32::from_rgb(30, 190, 130),
+            secondary: Color32::from_rgb(240, 180, 45),
+            tertiary: Color32::from_rgb(80, 95, 220),
+        };
+
+        // Advance while playing to a non-zero motion phase, then pause mid-crossfade.
+        let frozen_phase = 5.4_f64;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let _ = bd.paint(
+                ctx,
+                &painter,
+                screen,
+                pal_a,
+                frozen_phase,
+                0.033,
+                1.0,
+                true,
+                false,
+                1.0,
+                1.0,
+                0.0,
+            );
+            // Switch palette and pause (`animated = false`) while keeping `frozen_phase`.
+            let _ = bd.paint(
+                ctx,
+                &painter,
+                screen,
+                pal_b,
+                frozen_phase,
+                0.033,
+                1.1,
+                false,
+                false,
+                1.0,
+                1.0,
+                0.0,
+            );
+        });
+        let paused_pixels = bd.pixels.clone();
+
+        // Compare against rasterizing the same blended palette at `frozen_phase` vs `0.0`:
+        // paused pixels must match `frozen_phase`, NOT reset to phase `0.0`.
+        bd.rasterize(frozen_phase as f32, 1.0, 1.0, 0.0);
+        assert_eq!(paused_pixels, bd.pixels);
+
+        bd.rasterize(0.0, 1.0, 1.0, 0.0);
+        assert_ne!(paused_pixels, bd.pixels);
     }
 }

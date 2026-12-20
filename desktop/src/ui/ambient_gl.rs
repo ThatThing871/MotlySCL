@@ -232,10 +232,58 @@ fn hash_source_key(cover_key: Option<&str>, palette: ArtworkPalette) -> u64 {
     h.finish()
 }
 
+fn palette_key(palette: ArtworkPalette) -> [u8; 9] {
+    [
+        palette.dominant.r(),
+        palette.dominant.g(),
+        palette.dominant.b(),
+        palette.secondary.r(),
+        palette.secondary.g(),
+        palette.secondary.b(),
+        palette.tertiary.r(),
+        palette.tertiary.g(),
+        palette.tertiary.b(),
+    ]
+}
+
+fn palette_to_norm_rgb(palette: ArtworkPalette) -> [[f32; 3]; 3] {
+    let norm = |c: egui::Color32| {
+        [
+            f32::from(c.r()) / 255.0,
+            f32::from(c.g()) / 255.0,
+            f32::from(c.b()) / 255.0,
+        ]
+    };
+    [
+        norm(palette.dominant),
+        norm(palette.secondary),
+        norm(palette.tertiary),
+    ]
+}
+
+#[inline]
+fn lerp_palette_rgb(a: [[f32; 3]; 3], b: [[f32; 3]; 3], t: f32) -> [[f32; 3]; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let mix_c = |x: [f32; 3], y: [f32; 3]| {
+        [
+            x[0] + (y[0] - x[0]) * t,
+            x[1] + (y[1] - x[1]) * t,
+            x[2] + (y[2] - x[2]) * t,
+        ]
+    };
+    [
+        mix_c(a[0], b[0]),
+        mix_c(a[1], b[1]),
+        mix_c(a[2], b[2]),
+    ]
+}
+
 #[derive(Clone)]
 struct AmbientDrawParams {
     source_key: u64,
     pending_rgba: Option<Arc<[u8; AMBIENT_RGBA_LEN]>>,
+    pal_key: [u8; 9],
+    pal_rgb: [[f32; 3]; 3],
     motion_time: f32,
     now: f64,
     brightness: f32,
@@ -243,9 +291,9 @@ struct AmbientDrawParams {
     lyrics_focus: f32,
 }
 
-/// Schedules the Apple Music Living Light GLSL backdrop on `painter` for the active Now Playing
-/// stage. Returns `Some(crossfading)` when scheduled on GPU, or `None` when unsupported so the
-/// caller falls back seamlessly to CPU `DynamicBackdrop`.
+/// Schedules the Apple Music Hybrid Living Mesh GLSL backdrop on `painter` for the active Now
+/// Playing stage. Returns `Some(crossfading)` when scheduled on GPU, or `None` when unsupported
+/// so the caller falls back seamlessly to CPU `DynamicBackdrop`.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_now_playing_ambient(
     painter: &Painter,
@@ -263,15 +311,20 @@ pub fn paint_now_playing_ambient(
     }
 
     let source_key = hash_source_key(active_cover.as_ref().map(|(u, _)| *u), palette);
+    let pal_key = palette_key(palette);
+    let pal_rgb = palette_to_norm_rgb(palette);
     let (need_upload, transitioning) = {
         let guard = engine().lock().unwrap_or_else(|e| e.into_inner());
         if guard.failed {
             return None;
         }
         let need_up = !guard.has_uploaded || guard.source_key != source_key;
-        let still_fading = need_up
+        let tex_fading = need_up
             || (guard.crossfade_start >= 0.0 && (now - guard.crossfade_start) < CROSSFADE_SECS);
-        (need_up, still_fading)
+        let pal_changed = !guard.has_pal || guard.pal_target_key != pal_key;
+        let pal_fading = pal_changed
+            || (guard.pal_fade_start >= 0.0 && (now - guard.pal_fade_start) < CROSSFADE_SECS);
+        (need_up, tex_fading || pal_fading)
     };
 
     let pending_rgba = if need_upload {
@@ -286,6 +339,8 @@ pub fn paint_now_playing_ambient(
     let params = AmbientDrawParams {
         source_key,
         pending_rgba,
+        pal_key,
+        pal_rgb,
         motion_time: motion_time as f32,
         now,
         brightness: brightness.clamp(0.4, 1.6),
@@ -314,6 +369,9 @@ struct AmbientProgram {
     u_screen_size: Option<glow::UniformLocation>,
     u_params: Option<glow::UniformLocation>,
     u_lyrics_focus: Option<glow::UniformLocation>,
+    u_pal0: Option<glow::UniformLocation>,
+    u_pal1: Option<glow::UniformLocation>,
+    u_pal2: Option<glow::UniformLocation>,
 }
 
 struct AmbientEngine {
@@ -321,17 +379,28 @@ struct AmbientEngine {
     source_key: u64,
     has_uploaded: bool,
     crossfade_start: f64,
+    has_pal: bool,
+    pal_target_key: [u8; 9],
+    pal_prev: [[f32; 3]; 3],
+    pal_curr: [[f32; 3]; 3],
+    pal_fade_start: f64,
     failed: bool,
     warned: bool,
 }
 
 impl Default for AmbientEngine {
     fn default() -> Self {
+        let idle = palette_to_norm_rgb(ArtworkPalette::idle());
         Self {
             gpu: None,
             source_key: 0,
             has_uploaded: false,
             crossfade_start: -1.0,
+            has_pal: false,
+            pal_target_key: [0; 9],
+            pal_prev: idle,
+            pal_curr: idle,
+            pal_fade_start: -1.0,
             failed: false,
             warned: false,
         }
@@ -339,6 +408,49 @@ impl Default for AmbientEngine {
 }
 
 impl AmbientEngine {
+    fn eval_palette(&self, now: f64) -> [[f32; 3]; 3] {
+        if self.pal_fade_start < 0.0 {
+            return self.pal_curr;
+        }
+        let raw = ((now - self.pal_fade_start) / CROSSFADE_SECS).clamp(0.0, 1.0) as f32;
+        let smooth = raw * raw * (3.0 - 2.0 * raw);
+        lerp_palette_rgb(self.pal_prev, self.pal_curr, smooth)
+    }
+
+    fn update_and_eval_palette(
+        &mut self,
+        pal_key: [u8; 9],
+        pal_rgb: [[f32; 3]; 3],
+        now: f64,
+    ) -> [[f32; 3]; 3] {
+        if !self.has_pal {
+            self.pal_prev = pal_rgb;
+            self.pal_curr = pal_rgb;
+            self.pal_target_key = pal_key;
+            self.pal_fade_start = -1.0;
+            self.has_pal = true;
+            return pal_rgb;
+        }
+        if self.pal_target_key != pal_key {
+            self.pal_prev = self.eval_palette(now);
+            self.pal_curr = pal_rgb;
+            self.pal_target_key = pal_key;
+            self.pal_fade_start = now;
+        }
+        if self.pal_fade_start >= 0.0 {
+            let raw = ((now - self.pal_fade_start) / CROSSFADE_SECS).clamp(0.0, 1.0) as f32;
+            if raw >= 1.0 {
+                self.pal_prev = self.pal_curr;
+                self.pal_fade_start = -1.0;
+                self.pal_curr
+            } else {
+                let smooth = raw * raw * (3.0 - 2.0 * raw);
+                lerp_palette_rgb(self.pal_prev, self.pal_curr, smooth)
+            }
+        } else {
+            self.pal_curr
+        }
+    }
     fn mark_unsupported(&mut self, reason: &str) {
         self.failed = true;
         AMBIENT_GPU_OK.store(false, Ordering::Release);
@@ -409,6 +521,9 @@ impl AmbientEngine {
                 u_screen_size: gl.get_uniform_location(program, "u_screen_size"),
                 u_params: gl.get_uniform_location(program, "u_params"),
                 u_lyrics_focus: gl.get_uniform_location(program, "u_lyrics_focus"),
+                u_pal0: gl.get_uniform_location(program, "u_pal0"),
+                u_pal1: gl.get_uniform_location(program, "u_pal1"),
+                u_pal2: gl.get_uniform_location(program, "u_pal2"),
                 program,
                 vao,
                 curr_tex,
@@ -417,6 +532,9 @@ impl AmbientEngine {
             self.has_uploaded = false;
             self.source_key = 0;
             self.crossfade_start = -1.0;
+            self.has_pal = false;
+            self.pal_target_key = [0; 9];
+            self.pal_fade_start = -1.0;
             true
         }
     }
@@ -428,6 +546,9 @@ impl AmbientEngine {
         self.has_uploaded = false;
         self.source_key = 0;
         self.crossfade_start = -1.0;
+        self.has_pal = false;
+        self.pal_target_key = [0; 9];
+        self.pal_fade_start = -1.0;
         unsafe {
             gl.delete_texture(gpu.curr_tex);
             gl.delete_texture(gpu.prev_tex);
@@ -562,6 +683,8 @@ fn render_ambient_callback(
         1.0
     };
 
+    let pal = guard.update_and_eval_palette(params.pal_key, params.pal_rgb, params.now);
+
     let Some(ref gpu) = guard.gpu else {
         return;
     };
@@ -593,17 +716,21 @@ fn render_ambient_callback(
             params.alpha,
         );
         gl.uniform_1_f32(gpu.u_lyrics_focus.as_ref(), params.lyrics_focus);
+        gl.uniform_3_f32(gpu.u_pal0.as_ref(), pal[0][0], pal[0][1], pal[0][2]);
+        gl.uniform_3_f32(gpu.u_pal1.as_ref(), pal[1][0], pal[1][1], pal[1][2]);
+        gl.uniform_3_f32(gpu.u_pal2.as_ref(), pal[2][0], pal[2][1], pal[2][2]);
 
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
         crate::ui::glass_gl::restore_egui_callback_state(gl, target_fbo);
     }
 }
 
-// Apple Music-inspired fluid ambient light shader:
-// - 3 counter-rotating, domain-warped optical samples from a 4 KB 32x32 L1-cached blurred cover
-// - Vibrancy saturation boost + S-curve richness + smooth luminance ceiling (WCAG >= 8:1 Lyrics)
-// - Subtle right-column contrast scrim during Split Lyrics + GPU triangular blue-noise dither
-// - Premultiplied sRGB RGBA8 output matching egui_glow 0.33.3
+// Apple Music-inspired Hybrid Living Mesh ambient shader:
+// - Zero extra FBOs / +0 B VRAM: reuses the 4 KB 32x32 L1-cached cover texture + 3 vec3 palette uniforms
+// - Combines 2 deep domain-warped cover currents with 3 wide-sweeping chromatic ArtworkPalette clouds
+//   and a drifting velvet shadow trough so color flow reads unmistakably at a glance without glare
+// - Soft luminance ceiling + bottom/lyrics readability floor keep foreground controls & Lyrics crisp
+// - Premultiplied sRGB RGBA8 output matching egui_glow 0.33.3 (OpenGL 3.2 Core & GLES 3.0 safe)
 const AMBIENT_FRAG_BODY: &str = r#"
 in vec2 v_uv;
 out vec4 frag_color;
@@ -613,6 +740,9 @@ uniform sampler2D u_prev_tex;
 uniform vec2 u_screen_size;
 uniform vec4 u_params; // motion_time, crossfade_mix, brightness, alpha
 uniform float u_lyrics_focus;
+uniform vec3 u_pal0;
+uniform vec3 u_pal1;
+uniform vec3 u_pal2;
 
 vec2 rot2(vec2 p, float angle) {
     float s = sin(angle);
@@ -632,7 +762,7 @@ vec3 sample_cover(vec2 uv, float mix_t) {
 void main() {
     vec2 uv = v_uv;
     float aspect = u_screen_size.x / max(u_screen_size.y, 1.0);
-    vec2 p = (uv - 0.5) * vec2(mix(1.0, aspect, 0.55), 1.0);
+    vec2 p = (uv - 0.5) * vec2(mix(1.0, aspect, 0.50), 1.0);
 
     float t = u_params.x;
     float mix_t = u_params.y;
@@ -641,65 +771,76 @@ void main() {
 
     // Two-stage organic fluid domain warp (irrational periods: visibly flowing, never repetitive).
     vec2 warp1 = vec2(
-        sin(p.y * 2.55 + t * 0.52) * 0.16 + cos(p.x * 2.05 - t * 0.41) * 0.11,
-        cos(p.x * 2.35 + t * 0.47) * 0.16 + sin(p.y * 2.15 + t * 0.37) * 0.11
+        sin(p.y * 2.25 + t * 0.62) * 0.16 + cos(p.x * 1.85 - t * 0.48) * 0.11,
+        cos(p.x * 2.15 + t * 0.54) * 0.16 + sin(p.y * 1.95 + t * 0.43) * 0.11
     );
     vec2 warp = warp1 + vec2(
-        sin((p.y + warp1.y) * 3.1 - t * 0.63) * 0.08,
-        cos((p.x + warp1.x) * 2.9 + t * 0.58) * 0.08
+        sin((p.y + warp1.y) * 2.75 - t * 0.71) * 0.075,
+        cos((p.x + warp1.x) * 2.55 + t * 0.65) * 0.075
     );
 
-    // Layer 1: clockwise deep color current.
-    vec2 uv1 = rot2(p * 0.62 + warp * 0.85, t * 0.20)
-        + vec2(0.5 + 0.14 * sin(t * 0.27), 0.5 + 0.12 * cos(t * 0.23));
+    // Layer A & B: 2 zoomed, counter-rotating cover currents preserving real artwork hues.
+    vec2 uv1 = rot2(p * 0.56 + warp * 0.80, t * 0.32)
+        + vec2(0.5 + 0.22 * sin(t * 0.41), 0.5 + 0.19 * cos(t * 0.35));
     vec3 c1 = sample_cover(uv1, mix_t);
 
-    // Layer 2: counter-rotating liquid ribbon for unmistakable flowing Apple Music motion.
-    vec2 uv2 = rot2(p * 0.84 - warp * 1.40, -t * 0.30 + 1.1)
-        + vec2(0.5 - 0.18 * cos(t * 0.33), 0.5 + 0.16 * sin(t * 0.29));
+    vec2 uv2 = rot2(p * 0.76 - warp * 1.25, -t * 0.44 + 1.2)
+        + vec2(0.5 - 0.24 * cos(t * 0.47), 0.5 + 0.21 * sin(t * 0.39));
     vec3 c2 = sample_cover(uv2, mix_t);
 
-    // Layer 3: orbiting luminous aurora pool gliding behind album art & stage.
-    vec2 drift3 = vec2(0.34 * sin(t * 0.38 + 0.7), 0.26 * cos(t * 0.31 + 1.8));
-    vec2 uv3 = rot2((p - drift3) * 0.56 + warp * 0.70, t * 0.16 + 2.3) + vec2(0.5);
-    vec3 c3 = sample_cover(uv3, mix_t);
+    float wave = 0.5 + 0.5 * sin(p.x * 2.2 - p.y * 1.7 + t * 0.58 + warp.x * 2.8);
+    vec3 cover_flow = mix(c1, c2, 0.25 + 0.55 * wave);
 
-    // Travelling diagonal light pools create deep velvet valleys and glowing moving streams.
-    vec2 pool_a = vec2(0.36 * cos(t * 0.34 + 0.4), 0.28 * sin(t * 0.29 + 1.3));
-    vec2 pool_b = vec2(-0.34 * sin(t * 0.27 + 2.1), -0.26 * cos(t * 0.36 + 0.6));
-    float glow_a = exp(-dot(p - pool_a, p - pool_a) * 3.2);
-    float glow_b = exp(-dot(p - pool_b, p - pool_b) * 2.8);
-    float wave_a = 0.5 + 0.5 * sin(p.x * 2.4 - p.y * 1.9 + t * 0.46 + warp.x * 3.2);
+    // Hybrid Living Mesh: 3 wide-sweeping ArtworkPalette clouds (~10-15s Lissajous orbits)
+    // deformed by the fluid warp so distinct color ribbons visibly glide across the stage.
+    vec2 pw = p + warp * 0.38;
+    vec2 orb0 = vec2(0.44 * cos(t * 0.52 + 0.3), 0.36 * sin(t * 0.41 + 1.1));
+    vec2 orb1 = vec2(-0.46 * sin(t * 0.46 + 1.9), 0.38 * cos(t * 0.57 + 0.5));
+    vec2 orb2 = vec2(0.40 * sin(t * 0.61 + 3.1), -0.36 * cos(t * 0.49 + 2.2));
 
-    vec3 col = mix(c1, c2, 0.30 + 0.52 * wave_a);
-    vec3 aurora = 1.0 - (1.0 - col) * (1.0 - c3 * (0.34 + 0.62 * glow_a));
-    col = mix(col, aurora, 0.68);
-    // Modulate brightness across moving pools & shadow troughs so motion reads clearly at a glance.
-    float light_field = 0.48 + 0.64 * glow_a + 0.48 * glow_b;
+    float m0 = exp(-dot(pw - orb0, pw - orb0) * 2.35);
+    float m1 = exp(-dot(pw - orb1, pw - orb1) * 2.55);
+    float m2 = exp(-dot(pw - orb2, pw - orb2) * 2.75);
+
+    // Counter-drifting velvet shadow trough adds gentle depth contrast without harsh glare.
+    vec2 dark_orb = vec2(-0.34 * cos(t * 0.39 + 2.6), 0.30 * sin(t * 0.44 + 0.8));
+    float trough = 1.0 - 0.34 * exp(-dot(p - dark_orb, p - dark_orb) * 2.4);
+
+    float w_sum = m0 + m1 + m2 + 0.42;
+    vec3 pal_mesh = (u_pal0 * m0 * 1.05 + u_pal1 * m1 * 0.98 + u_pal2 * m2 * 0.94) / w_sum;
+
+    vec3 col = mix(cover_flow, pal_mesh, 0.56);
+    float overlap = clamp((m0 * m1 + m1 * m2 + m2 * m0) * 1.15, 0.0, 0.45);
+    vec3 bloom_tint = (u_pal0 * m0 + u_pal1 * m1 + u_pal2 * m2) / max(m0 + m1 + m2, 0.001);
+    col = mix(col, 1.0 - (1.0 - col) * (1.0 - bloom_tint * 0.42), overlap);
+
+    float light_field = (0.58 + 0.34 * clamp(m0 + m1 * 0.85 + m2 * 0.80, 0.0, 1.45)) * trough;
     col *= light_field;
 
-    // Apple vibrancy boost + S-curve tonal contrast (vivid highlights, deep obsidian shadows).
+    // Gentle vibrancy lift + soft S-curve keeps colors lush and soothing rather than neon.
     float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    col = clamp(mix(vec3(lum), col, 1.46), 0.0, 1.0);
+    col = clamp(mix(vec3(lum), col, 1.34), 0.0, 1.0);
     vec3 sc = col * col * (3.0 - 2.0 * col);
-    col = mix(col, sc, 0.34);
+    col = mix(col, sc, 0.22);
 
-    // Soft tone-mapped luminance ceiling guarantees high white-text contrast on bright covers.
+    // Smooth luminance ceiling preserves comfortable viewing & high contrast on bright covers.
     float lyrics_k = clamp(u_lyrics_focus, 0.0, 1.0);
-    col *= bright * mix(0.84, 0.70, lyrics_k);
+    col *= bright * mix(0.86, 0.74, lyrics_k);
     float cur_lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    float max_lum = mix(0.46, 0.35, lyrics_k);
+    float max_lum = mix(0.48, 0.38, lyrics_k);
     if (cur_lum > 1e-4) {
-        float mapped = (cur_lum * max_lum) / (cur_lum + max_lum * 0.76);
+        float mapped = (cur_lum * max_lum) / (cur_lum + max_lum * 0.62);
         col *= mapped / cur_lum;
     }
 
-    // Velvety obsidian base + edge vignette + subtle right-side scrim for focused Lyrics column.
-    vec2 dv = (uv - 0.5) * 1.12;
-    float vig = clamp(1.0 - dot(dv, dv) * 0.42, 0.42, 1.0);
-    float lyrics_scrim = 1.0 - lyrics_k * smoothstep(0.32, 0.78, uv.x) * 0.18;
-    vec3 deep_base = vec3(0.020, 0.020, 0.036);
-    col = deep_base + col * vig * lyrics_scrim;
+    // Velvety studio base + open edge vignette + subtle readability floors (bottom controls & Lyrics).
+    // Note: in OpenGL NDC (`FULLSCREEN_VERT_BODY`), `uv.y == 0.0` is screen bottom.
+    vec2 dv = (uv - 0.5) * 1.08;
+    float vig = clamp(1.0 - dot(dv, dv) * 0.32, 0.54, 1.0);
+    float lyrics_scrim = 1.0 - lyrics_k * smoothstep(0.32, 0.78, uv.x) * 0.20;
+    float bottom_readability = 1.0 - (1.0 - smoothstep(0.04, 0.42, uv.y)) * 0.16;
+    vec3 deep_base = vec3(0.024, 0.024, 0.042);
+    col = deep_base + col * vig * lyrics_scrim * bottom_readability;
 
     // Triangular GPU dither (+/-0.75/255) eliminates 8-bit dark banding cleanly.
     float n1 = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
@@ -761,5 +902,60 @@ mod tests {
     fn ambient_shader_has_no_pre_330_layout_qualifiers_or_pow() {
         assert!(!AMBIENT_FRAG_BODY.contains("layout("));
         assert!(!AMBIENT_FRAG_BODY.contains("pow("));
+        assert!(AMBIENT_FRAG_BODY.contains("uniform vec3 u_pal0;"));
+        assert!(AMBIENT_FRAG_BODY.contains("uniform vec3 u_pal1;"));
+        assert!(AMBIENT_FRAG_BODY.contains("uniform vec3 u_pal2;"));
+    }
+
+    #[test]
+    fn ambient_engine_palette_crossfade_snaps_initial_and_blends_mid_transition() {
+        let mut eng = AmbientEngine::default();
+        let pal_a = ArtworkPalette {
+            dominant: Color32::from_rgb(200, 60, 40),
+            secondary: Color32::from_rgb(40, 140, 220),
+            tertiary: Color32::from_rgb(160, 70, 210),
+        };
+        let pal_b = ArtworkPalette {
+            dominant: Color32::from_rgb(20, 180, 120),
+            secondary: Color32::from_rgb(240, 190, 50),
+            tertiary: Color32::from_rgb(60, 80, 200),
+        };
+
+        // Frame 0 snaps immediately without a phantom fade.
+        let p0 = eng.update_and_eval_palette(palette_key(pal_a), palette_to_norm_rgb(pal_a), 10.0);
+        assert!(eng.pal_fade_start < 0.0);
+        assert!((p0[0][0] - 200.0 / 255.0).abs() < 1e-4);
+
+        // Track switch starts crossfade cleanly at t=20.0.
+        let p_start =
+            eng.update_and_eval_palette(palette_key(pal_b), palette_to_norm_rgb(pal_b), 20.0);
+        assert!((eng.pal_fade_start - 20.0).abs() < 1e-6);
+        assert!((p_start[0][0] - p0[0][0]).abs() < 1e-4);
+
+        // Halfway through CROSSFADE_SECS, palette is strictly between A and B.
+        let mid_t = 20.0 + CROSSFADE_SECS * 0.5;
+        let p_mid =
+            eng.update_and_eval_palette(palette_key(pal_b), palette_to_norm_rgb(pal_b), mid_t);
+        assert!(p_mid[0][0] < p0[0][0] && p_mid[0][0] > 20.0 / 255.0);
+        assert!(p_mid[0][1] > p0[0][1] && p_mid[0][1] < 180.0 / 255.0);
+
+        // Mid-transition retarget starts from the interpolated color rather than snapping back.
+        let pal_c = ArtworkPalette {
+            dominant: Color32::from_rgb(120, 120, 240),
+            secondary: Color32::from_rgb(100, 200, 180),
+            tertiary: Color32::from_rgb(220, 90, 130),
+        };
+        let p_retarget =
+            eng.update_and_eval_palette(palette_key(pal_c), palette_to_norm_rgb(pal_c), mid_t);
+        assert!((p_retarget[0][0] - p_mid[0][0]).abs() < 1e-4);
+
+        // Settling after CROSSFADE_SECS clears pal_fade_start for 0% idle CPU.
+        let p_end = eng.update_and_eval_palette(
+            palette_key(pal_c),
+            palette_to_norm_rgb(pal_c),
+            mid_t + CROSSFADE_SECS + 0.05,
+        );
+        assert!(eng.pal_fade_start < 0.0);
+        assert!((p_end[0][2] - 240.0 / 255.0).abs() < 1e-4);
     }
 }

@@ -14,10 +14,12 @@ impl MotlyApp {
         if append && self.search_busy {
             return;
         }
-        if !append && is_soundcloud_url(&trimmed) {
-            let ctx = self.egui_ctx.clone();
-            self.resolve_and_open_url(&ctx, trimmed);
-            return;
+        if !append {
+            if let Some(sc_url) = extract_soundcloud_url(&trimmed) {
+                let ctx = self.egui_ctx.clone();
+                self.resolve_and_open_url(&ctx, sc_url);
+                return;
+            }
         }
         let prev_tab = self.active_tab;
         let was_profile = self.profile_view_open;
