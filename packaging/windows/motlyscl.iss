@@ -32,6 +32,14 @@ DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+#if Ver >= 0x06070000
+; Strictly per-user installer (PrivilegesRequired=lowest) only writes inside the current user's
+; profile (%LOCALAPPDATA%, Start Menu, Desktop). Disable Inno Setup 6.7+ RedirectionGuard so
+; users whose Desktop or profile uses a non-elevated NTFS junction or OneDrive redirection do
+; not hit IPersistFile::Save failed (0x800701C0 / ERROR_UNTRUSTED_MOUNT_POINT), and so the app
+; launched via [Run] postinstall does not inherit RedirectionGuard.
+RedirectionGuard=no
+#endif
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 LicenseFile=..\..\LICENSE

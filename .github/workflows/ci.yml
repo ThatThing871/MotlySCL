@@ -106,3 +106,76 @@ jobs:
           path: |
             dist/MotlySCL-*-macos.zip
             dist/SHA256SUMS.txt
+
+  windows-installer:
+    name: Windows Installer (Inno Setup) Smoke Check
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Compile and smoke-test Inno Setup script
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($null -eq $cmd) {
+              throw "Inno Setup 6 (ISCC.exe) is not pre-installed at '$iscc' and was not found on PATH."
+            }
+            $iscc = $cmd.Source
+          }
+
+          $stub = Join-Path $env:RUNNER_TEMP 'motly-scl-stub.exe'
+          [System.IO.File]::WriteAllBytes($stub, [byte[]](0x4D, 0x5A, 0x90, 0x00))
+
+          & $iscc "/DAppVersion=0.0.0-ci" "/DBinaryPath=$stub" "packaging\windows\motlyscl.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+
+          $setupExe = (Resolve-Path 'release-dist\MotlySCL-Setup-x64.exe').Path
+          $installDir = Join-Path $env:RUNNER_TEMP 'motlyscl-inst-smoke'
+          $logFile = Join-Path $env:RUNNER_TEMP 'motlyscl-setup-smoke.log'
+
+          $proc = Start-Process -FilePath $setupExe -ArgumentList @(
+            '/VERYSILENT',
+            '/SUPPRESSMSGBOXES',
+            '/NORESTART',
+            "/LOG=$logFile",
+            "/DIR=$installDir",
+            '/TASKS=desktopicon'
+          ) -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            if (Test-Path -LiteralPath $logFile) { Get-Content -LiteralPath $logFile }
+            throw "MotlySCL-Setup-x64.exe failed with exit code $($proc.ExitCode)"
+          }
+
+          $logContent = Get-Content -LiteralPath $logFile -Raw
+          Write-Host '=== RedirectionGuard lines from setup log ==='
+          Get-Content -LiteralPath $logFile | Select-String -Pattern 'RedirectionGuard|Creating desktop|Creating Start' | ForEach-Object { Write-Host $_.Line }
+          if ($logContent -match 'RedirectionGuard' -and $logContent -notmatch 'RedirectionGuard.*(Not enabling|Not changing mode\.)') {
+            throw 'Expected RedirectionGuard to remain disabled (Not enabling / Not changing mode.) for per-user installer.'
+          }
+
+          $installedExe = Join-Path $installDir 'motly-scl.exe'
+          $desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'MotlySCL.lnk'
+          if (-not (Test-Path -LiteralPath $installedExe)) {
+            throw "Expected installed binary missing at '$installedExe'"
+          }
+          if (-not (Test-Path -LiteralPath $desktopLnk)) {
+            throw "Expected desktop shortcut missing at '$desktopLnk'"
+          }
+
+          $unins = Join-Path $installDir 'unins000.exe'
+          if (Test-Path -LiteralPath $unins) {
+            $uproc = Start-Process -FilePath $unins -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+            if ($uproc.ExitCode -ne 0) {
+              throw "Uninstaller failed with exit code $($uproc.ExitCode)"
+            }
+          }
