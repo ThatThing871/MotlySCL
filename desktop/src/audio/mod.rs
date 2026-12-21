@@ -12,6 +12,7 @@ pub mod loudness;
 pub mod media_keys;
 pub mod output;
 pub mod pitch;
+pub mod resampler;
 pub mod skip;
 pub mod space_reverb;
 pub mod transition;

@@ -205,6 +205,17 @@ impl EqParams {
             .any(|g| f32::from_bits(g.load(Ordering::Relaxed)).abs() > 0.05)
     }
 
+    /// Returns `true` when EQ is enabled, auto-headroom (`no_clip`) is disabled, and at least
+    /// one band applies a positive boost (`> 0.05 dB`) that could push peaks above `0 dBFS`.
+    pub fn has_unclamped_boost(&self) -> bool {
+        if !self.enabled.load(Ordering::Relaxed) || self.no_clip.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.gains
+            .iter()
+            .any(|g| f32::from_bits(g.load(Ordering::Relaxed)) > 0.05)
+    }
+
     fn read_snapshot(&self) -> (u32, Gains, bool) {
         let ver = self.version.load(Ordering::Acquire);
         let on = self.enabled.load(Ordering::Relaxed);

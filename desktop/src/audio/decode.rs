@@ -17,8 +17,38 @@ use rodio::source::SeekError;
 use rodio::{Decoder, Player, Source};
 
 use crate::audio::eq::{EqParams, EqSource};
-use crate::audio::fx_chain::{MasterFxHandles, MasterFxSource};
+use crate::audio::fx_chain::{MasterFxHandles, MasterFxSource, PlayerGainControl};
 use crate::audio::pitch::{TimePitchParams, TimePitchSource};
+use crate::audio::resampler::SincResamplerSource;
+
+/// Bundles a `rodio::Player` with its dedicated lock-free post-limiter `PlayerGainControl`
+/// so volume/crossfade/sleep-fade changes smooth per-sample without stepped `Amplify` zippering
+/// and resumes apply a click-free 6 ms micro fade-in while keeping `Player::is_paused()` untouched.
+pub struct ManagedPlayer {
+    pub player: Player,
+    pub gain: Arc<PlayerGainControl>,
+}
+
+impl std::ops::Deref for ManagedPlayer {
+    type Target = Player;
+
+    fn deref(&self) -> &Self::Target {
+        &self.player
+    }
+}
+
+impl ManagedPlayer {
+    #[inline]
+    pub fn set_smooth_gain(&self, gain: f32) {
+        self.gain.set_gain(gain);
+    }
+
+    #[inline]
+    pub fn resume_with_fade(&self) {
+        self.gain.trigger_resume_fade();
+        self.player.play();
+    }
+}
 
 const READ_BUF_CAPACITY: usize = 32 * 1024;
 const OPUS_SAMPLE_RATE: u32 = 48_000;
@@ -409,28 +439,35 @@ fn open_symphonia_source<R: Read + Seek + Send + Sync + 'static>(
 fn attach_source_to_player<S>(
     safe: PanicSafeSource<S>,
     mixer: &Mixer,
+    output_sample_rate: u32,
     volume: f32,
     rate_nudge_bits: Option<Arc<AtomicU32>>,
     eq_params: Arc<EqParams>,
     time_pitch: Arc<TimePitchParams>,
     fx_handles: MasterFxHandles,
     start_paused: bool,
-) -> Player
+) -> ManagedPlayer
 where
     S: Source<Item = f32> + Send + 'static,
 {
     let player = Player::connect_new(mixer);
-    player.set_volume(volume.clamp(0.0, 1.0));
+    // Keep rodio's stepped `Amplify` fixed at unity 1.0 and drive all gain transitions
+    // smoothly per-sample post-limiter inside `MasterFxSource`.
+    player.set_volume(1.0);
     if start_paused {
         player.pause();
     }
+    let gain = Arc::new(PlayerGainControl::new(volume));
     let eq_src = EqSource::new(safe, eq_params);
     let pitch_src = match rate_nudge_bits {
         Some(nudge) => TimePitchSource::with_nudge(eq_src, time_pitch, Some(nudge)),
         None => TimePitchSource::new(eq_src, time_pitch),
     };
-    player.append(MasterFxSource::new(pitch_src, fx_handles));
-    player
+    let fx_src = MasterFxSource::with_gain_control(pitch_src, fx_handles, gain.clone());
+    let resampled =
+        SincResamplerSource::with_resume_control(fx_src, output_sample_rate, Some(gain.clone()));
+    player.append(resampled);
+    ManagedPlayer { player, gain }
 }
 
 /// Opens a lightweight standalone decoded `Source` (without EQ/pitch/Mixer) for bounded
@@ -470,6 +507,7 @@ pub fn create_player_from_reader<R>(
     seekable: bool,
     opus: bool,
     mixer: &Mixer,
+    output_sample_rate: u32,
     volume: f32,
     rate_nudge_bits: Option<Arc<AtomicU32>>,
     initial_seek_secs: f64,
@@ -477,7 +515,7 @@ pub fn create_player_from_reader<R>(
     time_pitch: Arc<TimePitchParams>,
     fx_handles: MasterFxHandles,
     start_paused: bool,
-) -> Result<(Player, Option<f64>, f64), String>
+) -> Result<(ManagedPlayer, Option<f64>, f64), String>
 where
     R: Read + Seek + Send + Sync + 'static,
 {
@@ -488,6 +526,7 @@ where
         let player = attach_source_to_player(
             safe,
             mixer,
+            output_sample_rate,
             volume,
             rate_nudge_bits,
             eq_params,
@@ -503,6 +542,7 @@ where
         let player = attach_source_to_player(
             safe,
             mixer,
+            output_sample_rate,
             volume,
             rate_nudge_bits,
             eq_params,
@@ -550,6 +590,7 @@ mod tests {
             false,
             false,
             &mixer,
+            48_000,
             0.5,
             None,
             0.0,
@@ -577,6 +618,7 @@ mod tests {
             true,
             false,
             &mixer,
+            48_000,
             0.5,
             None,
             0.0,
@@ -608,6 +650,7 @@ mod tests {
             true,
             false,
             &mixer,
+            48_000,
             0.5,
             None,
             0.4,
@@ -640,6 +683,7 @@ mod tests {
             false,
             false,
             &mixer,
+            48_000,
             0.5,
             None,
             0.35,
@@ -762,6 +806,7 @@ mod tests {
         let player = attach_source_to_player(
             safe,
             &mixer,
+            48_000,
             1.0,
             None,
             eq,

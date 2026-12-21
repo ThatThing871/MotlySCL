@@ -782,6 +782,42 @@ impl DelayLine {
         a + (b - a) * frac
     }
 
+    /// 4-point Catmull-Rom cubic Hermite fractional read strictly for long FDN delay lines
+    /// (`delay_samples >= 2.0` and `<= len - 3`). Passive in L2 (`max |H(e^{jw})| == 1.0`),
+    /// eliminating linear interpolation's compounding high-frequency rolloff inside FDN loops
+    /// while remaining stateless and click-free under LFO modulation.
+    #[inline]
+    fn read_cubic(&self, delay_samples: f32) -> f32 {
+        let len = self.buf.len();
+        let max_d = (len - 3) as f32;
+        let d = delay_samples.clamp(2.0, max_d);
+        let d0 = d as usize;
+        let t = d - d0 as f32;
+
+        // `buf[write_idx]` holds the oldest overwritten slot; valid delays lie in `1..=len-1`.
+        // Since `2 <= d0 <= len - 3`, `[d0 - 1, d0, d0 + 1, d0 + 2]` never touches `write_idx`.
+        let i0 = if self.write_idx >= d0 {
+            self.write_idx - d0
+        } else {
+            self.write_idx + len - d0
+        };
+        let i_m1 = if i0 + 1 == len { 0 } else { i0 + 1 };
+        let i1 = if i0 == 0 { len - 1 } else { i0 - 1 };
+        let i2 = if i1 == 0 { len - 1 } else { i1 - 1 };
+
+        let y0 = self.buf[i_m1];
+        let y1 = self.buf[i0];
+        let y2 = self.buf[i1];
+        let y3 = self.buf[i2];
+
+        let t2 = t * t;
+        let t3 = t2 * t;
+        0.5 * ((2.0 * y1)
+            + (-y0 + y2) * t
+            + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+            + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+    }
+
     #[cfg(test)]
     fn bytes(&self) -> usize {
         self.buf.capacity() * std::mem::size_of::<f32>()
@@ -1068,8 +1104,13 @@ impl SpaceReverbState {
         let rt_treble = (rt_mid * self.cur.treble_decay).clamp(0.15, 20.0);
 
         for i in 0..8 {
-            let max_d = (self.fdn[i].buf.len() as f32 - self.mod_swing_samples - 3.0).max(16.0);
-            let d = (FDN_BASE_MS[i] * size * 0.001 * sr).clamp(16.0, max_d);
+            let max_d = (self.fdn[i].buf.len() as f32 - self.mod_swing_samples - 4.0).max(16.0);
+            // Round base FDN delay to exact integer samples so `read_cubic(d + 0.0)` equals
+            // `read_int(d)` identically, eliminating any base-delay step when `mod_depth`
+            // crosses between `0.0` (integer reader) and nonzero (cubic modulated reader).
+            let d = (FDN_BASE_MS[i] * size * 0.001 * sr)
+                .round()
+                .clamp(16.0, max_d);
             self.fdn_delays[i] = d;
             self.g_mid[i] = 10.0_f32
                 .powf(-3.0 * d / (sr * rt_mid))
@@ -1233,10 +1274,12 @@ impl SpaceReverbState {
             }
         }
 
-        // 6. Advance quadrature LFO only when NOT frozen (frozen mode uses fixed integer reads
-        //    so the normalized Hadamard network is strictly unitary and energy-conserving).
+        // 6. Advance quadrature LFO only when active and NOT frozen (frozen and static
+        //    `mod_depth <= 0.001` modes use exact integer taps with 0 dB interpolation loss).
         let frozen_unitary = self.freeze_mix >= 0.999;
-        let (lfo_sin, lfo_cos) = if frozen_unitary {
+        let use_int_fdn =
+            frozen_unitary || (self.cur.mod_depth <= 0.001 && self.mod_swing_samples <= 0.001);
+        let (lfo_sin, lfo_cos) = if use_int_fdn {
             (0.0_f32, 0.0_f32)
         } else {
             self.lfo_phase += self.lfo_inc;
@@ -1264,10 +1307,10 @@ impl SpaceReverbState {
         let mut taps = [0.0_f32; 8];
         let mut sq_sum = 0.0_f32;
         for i in 0..8 {
-            let raw = if frozen_unitary {
+            let raw = if use_int_fdn {
                 self.fdn[i].read_int(self.fdn_delays[i].round() as usize)
             } else {
-                self.fdn[i].read_frac(self.fdn_delays[i] + mod_offsets[i])
+                self.fdn[i].read_cubic(self.fdn_delays[i] + mod_offsets[i])
             };
             sq_sum += raw * raw;
 
@@ -1566,5 +1609,120 @@ mod tests {
         assert!(ex.try_reclaim_from_rt(taken).is_ok());
         assert_eq!(ex.drain_reclaimed(), 1);
         assert_eq!(ex.drain_reclaimed(), 0);
+    }
+
+    #[test]
+    fn delay_line_read_cubic_respects_ring_bounds_and_avoids_stale_slot() {
+        let mut dl = DelayLine::new(16);
+        // Poison the entire buffer with sentinel value, then write 15 clean ramp samples so
+        // slot `write_idx` (delay 0 / oldest slot) still holds the sentinel `999.0`.
+        dl.buf.fill(999.0);
+        for k in 1..=15 {
+            dl.write(k as f32 * 0.01);
+        }
+        // `dl.write_idx == 15` still holds `999.0`. Clamping to `2.0..=(len - 3)` must NEVER read it.
+        for &d in &[0.0_f32, 0.5, 1.5, 2.0, 2.5, 7.35, 13.0, 14.5, 20.0] {
+            let v = dl.read_cubic(d);
+            assert!(
+                v.is_finite() && v.abs() < 1.0,
+                "read_cubic({d}) touched stale write_idx slot: got {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn fdn_read_cubic_and_static_int_preserve_bright_plate_treble_and_bibo_stability() {
+        let mut plate_mod = SpaceReverbPreset::Plate.default_config();
+        plate_mod.mix = 1.0;
+        plate_mod.duck = 0.0;
+        plate_mod.pre_delay_ms = 0.0;
+        plate_mod.decay_secs = 2.5;
+        plate_mod.treble_decay = 1.0;
+        plate_mod.high_cut_hz = 16_000.0;
+        plate_mod.mod_depth = 0.35;
+
+        let mut plate_static = plate_mod;
+        plate_static.mod_depth = 0.0;
+
+        for (label, cfg) in [("modulated_cubic", plate_mod), ("static_int", plate_static)] {
+            let mut st = SpaceReverbState::new(48_000);
+            st.apply_config_immediate(&cfg);
+
+            // Excite with 0.25s burst of 8 kHz tone, then measure tail energy around 0.8–1.0s.
+            let mut burst_sq = 0.0_f64;
+            let mut tail_sq = 0.0_f64;
+            let mut peak = 0.0_f32;
+            for k in 0..48_000 {
+                let x = if k < 12_000 {
+                    (TAU * 8_000.0 * k as f32 / 48_000.0).sin() * 0.4
+                } else {
+                    0.0
+                };
+                let ((l, r), _) = st.process_stereo(x, x, &cfg, true);
+                assert!(l.is_finite() && r.is_finite());
+                peak = peak.max(l.abs()).max(r.abs());
+                if (6_000..12_000).contains(&k) {
+                    burst_sq += (l * l + r * r) as f64;
+                } else if (38_400..48_000).contains(&k) {
+                    tail_sq += (l * l + r * r) as f64;
+                }
+            }
+            assert!(peak < 2.5, "{label} FDN runaway: peak={peak}");
+            let tail_ratio_db = 10.0 * (tail_sq / burst_sq.max(1e-12)).max(1e-12).log10();
+            // Linear interp used to lose ~25 dB/s on top of RT60 (~24 dB/s) => < -42 dB here.
+            // With Catmull-Rom / int taps, 8 kHz tail after ~0.75s stays healthy (> -26 dB).
+            assert!(
+                tail_ratio_db > -26.0,
+                "{label} lost too much 8 kHz treble tail: {tail_ratio_db:+.1} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn toggling_mod_depth_between_zero_and_nonzero_stays_click_free() {
+        let mut cfg = SpaceReverbPreset::Plate.default_config();
+        cfg.mix = 1.0;
+        cfg.duck = 0.0;
+        cfg.pre_delay_ms = 0.0;
+        cfg.mod_depth = 0.32;
+
+        let mut st = SpaceReverbState::new(48_000);
+        st.apply_config_immediate(&cfg);
+
+        // Excite lush 440 Hz tail for 0.35s and measure natural tail slope right before toggle.
+        let mut prev = 0.0_f32;
+        let mut baseline_step = 0.0_f32;
+        for k in 0..19_200 {
+            let s = if k < 16_800 {
+                (TAU * 440.0 * k as f32 / 48_000.0).sin() * 0.45
+            } else {
+                0.0
+            };
+            let ((l, _), _) = st.process_stereo(s, s, &cfg, true);
+            if k >= 17_200 {
+                baseline_step = baseline_step.max((l - prev).abs());
+            }
+            prev = l;
+        }
+        assert!(baseline_step > 1e-4, "reverb tail should be active");
+
+        // Toggle Mod Depth 0.32 -> 0.0 -> 0.32 during active tail and verify no step click.
+        let mut max_step = 0.0_f32;
+        cfg.mod_depth = 0.0;
+        for _ in 0..12_000 {
+            let ((l, _), _) = st.process_stereo(0.0, 0.0, &cfg, true);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        cfg.mod_depth = 0.32;
+        for _ in 0..12_000 {
+            let ((l, _), _) = st.process_stereo(0.0, 0.0, &cfg, true);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(
+            max_step <= baseline_step * 1.6,
+            "mod_depth 0 <-> nonzero reader switch clicked: max_step={max_step:.4} (baseline={baseline_step:.4})"
+        );
     }
 }

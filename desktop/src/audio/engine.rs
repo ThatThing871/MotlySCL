@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender as CbSender;
 use rodio::mixer::Mixer;
 use rodio::stream::MixerDeviceSink;
-use rodio::Player;
 
 use crate::api::play_history::cached_play_report_delay;
 use crate::api::SoundCloudClient;
@@ -22,7 +21,7 @@ use crate::audio::cache::{
     get_live, is_stream_waiting, register_live, AudioCache, DiskStreamSink, GrowingReader,
     LiveDownload,
 };
-use crate::audio::decode::{create_player_from_reader, is_ogg_opus};
+use crate::audio::decode::{create_player_from_reader, is_ogg_opus, ManagedPlayer};
 use crate::audio::eq::{EqParams, Gains};
 use crate::audio::fx_chain::MasterFxHandles;
 use crate::audio::headless::BgAction;
@@ -132,8 +131,14 @@ pub struct PrefetchTrackHint {
     pub client: SoundCloudClient,
 }
 
+#[derive(Clone)]
+struct OutputMixer {
+    mixer: Mixer,
+    sample_rate: u32,
+}
+
 struct FadingOutPlayer {
-    player: Player,
+    player: ManagedPlayer,
     gain: f32,
     part_path: Option<PathBuf>,
     live: Option<Arc<LiveDownload>>,
@@ -270,8 +275,8 @@ pub type AbLoopRange = Option<(f64, Option<f64>)>;
 #[derive(Clone)]
 pub struct AudioEngine {
     rt: tokio::runtime::Handle,
-    player: Arc<Mutex<Option<Player>>>,
-    mixer: Arc<Mutex<Mixer>>,
+    player: Arc<Mutex<Option<ManagedPlayer>>>,
+    mixer: Arc<Mutex<OutputMixer>>,
     mixer_gen: Arc<AtomicU64>,
     player_mixer_gen: Arc<AtomicU64>,
     volume: Arc<Mutex<f32>>,
@@ -385,7 +390,10 @@ impl AudioEngine {
             NonZeroU16::new(2).unwrap(),
             NonZeroU32::new(48_000).unwrap(),
         );
-        let shared_mixer = Arc::new(Mutex::new(silent_mixer));
+        let shared_mixer = Arc::new(Mutex::new(OutputMixer {
+            mixer: silent_mixer,
+            sample_rate: 48_000,
+        }));
         let mixer_gen = Arc::new(AtomicU64::new(0));
         let player_mixer_gen = Arc::new(AtomicU64::new(0));
         let selected_device = Arc::new(Mutex::new(initial_device.clone()));
@@ -424,9 +432,13 @@ impl AudioEngine {
                         );
                         match open_device_sink_resilient(wanted.as_deref(), fatal_cb) {
                             Ok(new_sink) => {
+                                let out_sr = new_sink.config().sample_rate().get();
                                 {
                                     let mut mg = lock_unpoisoned(&mixer_thread);
-                                    *mg = new_sink.mixer().clone();
+                                    *mg = OutputMixer {
+                                        mixer: new_sink.mixer().clone(),
+                                        sample_rate: out_sr,
+                                    };
                                     mgen_thread.fetch_add(1, Ordering::AcqRel);
                                 }
                                 sink = Some(new_sink);
@@ -563,6 +575,7 @@ impl AudioEngine {
             }),
         ));
 
+        let fx = MasterFxHandles::with_eq_params(eq_params.clone());
         let engine = Self {
             rt,
             player: Arc::new(Mutex::new(None)),
@@ -574,7 +587,7 @@ impl AudioEngine {
             selected_device,
             eq_params,
             time_pitch,
-            fx: MasterFxHandles::default(),
+            fx,
             sleep_timer,
             ab_loop: Arc::new(Mutex::new(None)),
             automix_badge: Arc::new(Mutex::new(None)),
@@ -981,10 +994,10 @@ impl AudioEngine {
             });
     }
 
-    fn checkout_mixer(&self) -> (Mixer, u64) {
+    fn checkout_mixer(&self) -> (Mixer, u32, u64) {
         let guard = lock_unpoisoned(&self.mixer);
         let mgen = self.mixer_gen.load(Ordering::Acquire);
-        (guard.clone(), mgen)
+        (guard.mixer.clone(), guard.sample_rate, mgen)
     }
 
     async fn ensure_output_ready(&self) {
@@ -1019,7 +1032,7 @@ impl AudioEngine {
     fn commit_player(
         &self,
         generation: u64,
-        new_player: Player,
+        new_player: ManagedPlayer,
         meta: ActiveSource,
         initial_pos_secs: f64,
         mixer_gen: u64,
@@ -1128,7 +1141,7 @@ impl AudioEngine {
         initial_seek_secs: f64,
         volume: f32,
         rate_nudge_bits: Option<Arc<AtomicU32>>,
-    ) -> Result<(Player, Option<f64>, f64, u64), String> {
+    ) -> Result<(ManagedPlayer, Option<f64>, f64, u64), String> {
         let mut file =
             File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
         let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1139,13 +1152,14 @@ impl AudioEngine {
         let opus = is_ogg_opus(&head[..n]);
         let file =
             File::open(path).map_err(|e| format!("Failed to reopen {}: {e}", path.display()))?;
-        let (mixer, mgen) = self.checkout_mixer();
+        let (mixer, output_sr, mgen) = self.checkout_mixer();
         let (player, dur, applied) = create_player_from_reader(
             file,
             byte_len,
             true,
             opus,
             &mixer,
+            output_sr,
             volume,
             rate_nudge_bits,
             initial_seek_secs,
@@ -1162,7 +1176,7 @@ impl AudioEngine {
         path: &PathBuf,
         start_paused: bool,
         initial_seek_secs: f64,
-    ) -> Result<(Player, Option<f64>, f64, u64), String> {
+    ) -> Result<(ManagedPlayer, Option<f64>, f64, u64), String> {
         let vol = *lock_unpoisoned(&self.volume);
         self.build_player_from_file_with_params(path, start_paused, initial_seek_secs, vol, None)
     }
@@ -1804,7 +1818,7 @@ impl AudioEngine {
                             let total = live_for_decode.total();
                             let reader = GrowingReader::open(live_for_decode)
                                 .map_err(|e| format!("GrowingReader failed: {e}"))?;
-                            let (mixer, used_mgen) = engine_for_decode.checkout_mixer();
+                            let (mixer, output_sr, used_mgen) = engine_for_decode.checkout_mixer();
                             let vol = *lock_unpoisoned(&engine_for_decode.volume);
                             let (player, dur, applied) = create_player_from_reader(
                                 reader,
@@ -1812,6 +1826,7 @@ impl AudioEngine {
                                 false,
                                 opus,
                                 &mixer,
+                                output_sr,
                                 vol,
                                 None,
                                 sub_offset_secs,
@@ -2089,10 +2104,18 @@ impl AudioEngine {
             let _ = self.audio_tx.send(AudioThreadCmd::Reconnect);
         }
         if let Some(ref p) = *lock_unpoisoned(&self.player) {
-            p.play();
+            if p.is_paused() {
+                p.resume_with_fade();
+            } else {
+                p.play();
+            }
         }
         if let Some(ref f) = *lock_unpoisoned(&self.fading_out) {
-            f.player.play();
+            if f.player.is_paused() {
+                f.player.resume_with_fade();
+            } else {
+                f.player.play();
+            }
         }
         self.wake_watcher();
     }
@@ -2126,7 +2149,7 @@ impl AudioEngine {
                     self.suppress_ended();
                     let _ = self.audio_tx.send(AudioThreadCmd::Reconnect);
                 }
-                p.play();
+                p.resume_with_fade();
                 set_platform_playback_activity(true);
                 true
             } else {
@@ -2138,7 +2161,7 @@ impl AudioEngine {
         };
         if let Some(ref f) = *lock_unpoisoned(&self.fading_out) {
             if now_playing {
-                f.player.play();
+                f.player.resume_with_fade();
             } else {
                 f.player.pause();
             }
@@ -2183,10 +2206,10 @@ impl AudioEngine {
         }
         let in_gain = f32::from_bits(self.fade_in_gain_bits.load(Ordering::Acquire));
         if let Some(ref p) = *lock_unpoisoned(&self.player) {
-            p.set_volume((clamped * in_gain).clamp(0.0, 1.0));
+            p.set_smooth_gain((clamped * in_gain).clamp(0.0, 1.0));
         }
         if let Some(ref f) = *lock_unpoisoned(&self.fading_out) {
-            f.player.set_volume((clamped * f.gain).clamp(0.0, 1.0));
+            f.player.set_smooth_gain((clamped * f.gain).clamp(0.0, 1.0));
         }
     }
 
@@ -2287,19 +2310,19 @@ impl AudioEngine {
         let start_gen = self.load_gen.load(Ordering::Acquire);
         self.rt.spawn(async move {
             let base_vol = *lock_unpoisoned(&eng.volume);
-            for step in 1..=16 {
-                tokio::time::sleep(Duration::from_millis(150)).await;
+            for step in 1..=48 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 if eng.load_gen.load(Ordering::Acquire) != start_gen
                     || !eng.has_track.load(Ordering::Acquire)
                 {
                     return;
                 }
-                let g = (1.0 - step as f32 / 16.0).clamp(0.0, 1.0);
+                let g = (1.0 - step as f32 / 48.0).clamp(0.0, 1.0);
                 if let Some(ref p) = *lock_unpoisoned(&eng.player) {
                     if p.is_paused() {
                         break;
                     }
-                    p.set_volume((base_vol * g).clamp(0.0, 1.0));
+                    p.set_smooth_gain((base_vol * g).clamp(0.0, 1.0));
                 }
             }
             if eng.load_gen.load(Ordering::Acquire) == start_gen {
@@ -2390,6 +2413,7 @@ impl AudioEngine {
     fn cleanup_fading_out(&self) {
         self.fx.crossfade_active.store(false, Ordering::Release);
         if let Some(fading) = lock_unpoisoned(&self.fading_out).take() {
+            fading.player.set_smooth_gain(0.0);
             fading.player.set_volume(0.0);
             fading.player.stop();
             drop(fading.player);
@@ -2447,7 +2471,7 @@ impl AudioEngine {
         if restore_active_player {
             let vol = *lock_unpoisoned(&self.volume);
             if let Some(ref p) = *lock_unpoisoned(&self.player) {
-                p.set_volume(vol);
+                p.set_smooth_gain(vol);
             }
         }
     }
@@ -2972,13 +2996,14 @@ impl AudioEngine {
                     let total = live.total();
                     let reader = GrowingReader::open(live)
                         .map_err(|e| format!("Prefetch GrowingReader failed: {e}"))?;
-                    let (mixer, used_mgen) = eng_build.checkout_mixer();
+                    let (mixer, output_sr, used_mgen) = eng_build.checkout_mixer();
                     let (p, d, a) = create_player_from_reader(
                         reader,
                         total,
                         false,
                         opus,
                         &mixer,
+                        output_sr,
                         0.0,
                         nudge_for_build,
                         0.0,
@@ -3229,7 +3254,7 @@ impl AudioEngine {
 
                 let base_vol = *lock_unpoisoned(&engine.volume);
                 if let Some(ref p) = *lock_unpoisoned(&engine.player) {
-                    p.set_volume((base_vol * in_gain).clamp(0.0, 1.0));
+                    p.set_smooth_gain((base_vol * in_gain).clamp(0.0, 1.0));
                 }
 
                 let drop_old_early = {
@@ -3239,7 +3264,8 @@ impl AudioEngine {
                             true
                         } else {
                             f.gain = out_gain;
-                            f.player.set_volume((base_vol * out_gain).clamp(0.0, 1.0));
+                            f.player
+                                .set_smooth_gain((base_vol * out_gain).clamp(0.0, 1.0));
                             false
                         }
                     } else {
@@ -3265,7 +3291,7 @@ impl AudioEngine {
                 *lock_unpoisoned(&engine.fade_in_nudge) = None;
                 let base_vol = *lock_unpoisoned(&engine.volume);
                 if let Some(ref p) = *lock_unpoisoned(&engine.player) {
-                    p.set_volume(base_vol);
+                    p.set_smooth_gain(base_vol);
                 }
                 engine.cleanup_fading_out();
                 engine.notify_hidden_trim(Duration::from_secs(HIDDEN_POST_CROSSFADE_TRIM_SECS));

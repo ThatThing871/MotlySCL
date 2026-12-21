@@ -21,8 +21,12 @@ use rodio::Source;
 
 const TARGET_RMS: f32 = 0.20;
 const MIN_SIGNAL_RMS: f32 = 0.008;
+const HOLD_GATE_RMS: f32 = 0.022;
+const MIN_SIGNAL_RMS_SQ: f32 = MIN_SIGNAL_RMS * MIN_SIGNAL_RMS;
+const HOLD_GATE_RMS_SQ: f32 = HOLD_GATE_RMS * HOLD_GATE_RMS;
 const MIN_GAIN: f32 = 0.45;
 const MAX_GAIN: f32 = 1.85;
+const TOGGLE_RAMP_SECS: f32 = 0.025;
 const CEILING: f32 = 0.98;
 
 #[derive(Default)]
@@ -45,43 +49,86 @@ impl LoudnessParams {
 /// and the unified `MasterFxSource` pipeline.
 pub(crate) struct LoudnessAgc {
     rms_sq: f32,
+    fast_rms_sq: f32,
     gain: f32,
     env_alpha: f32,
+    fast_env_alpha: f32,
     attack_alpha: f32,
     release_alpha: f32,
+    mix: f32,
+    target_mix: f32,
+    mix_step: f32,
 }
 
 impl LoudnessAgc {
+    #[cfg(test)]
     pub(crate) fn new(sample_rate: u32, channels: usize) -> Self {
+        Self::with_initial_enabled(sample_rate, channels, true)
+    }
+
+    pub(crate) fn with_initial_enabled(sample_rate: u32, channels: usize, enabled: bool) -> Self {
         let rate_samples = (sample_rate.max(8_000) as usize * channels.max(1)) as f32;
-        // ~300 ms RMS integration window, ~40 ms attack (duck fast), ~1200 ms release (gentle boost)
+        // ~300 ms loudness RMS window, ~25 ms fast gate detector (catches loud->quiet drops
+        // before the slow RMS tail decays), ~40 ms attack (duck fast), ~1200 ms release.
         let env_alpha = (1.0 / (0.30 * rate_samples)).clamp(1e-5, 0.01);
+        let fast_env_alpha = (1.0 / (0.025 * rate_samples)).clamp(1e-5, 0.05);
         let attack_alpha = (1.0 / (0.04 * rate_samples)).clamp(1e-5, 0.02);
         let release_alpha = (1.0 / (1.20 * rate_samples)).clamp(1e-6, 0.005);
+        let mix_step = (1.0 / (TOGGLE_RAMP_SECS * rate_samples)).clamp(1e-6, 0.05);
+        let init_mix = if enabled { 1.0 } else { 0.0 };
         Self {
             rms_sq: TARGET_RMS * TARGET_RMS,
+            fast_rms_sq: TARGET_RMS * TARGET_RMS,
             gain: 1.0,
             env_alpha,
+            fast_env_alpha,
             attack_alpha,
             release_alpha,
+            mix: init_mix,
+            target_mix: init_mix,
+            mix_step,
         }
+    }
+
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        self.target_mix = if enabled { 1.0 } else { 0.0 };
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.target_mix > 0.0 || self.mix > 0.0
     }
 
     pub(crate) fn reset(&mut self) {
         self.rms_sq = TARGET_RMS * TARGET_RMS;
+        self.fast_rms_sq = TARGET_RMS * TARGET_RMS;
         self.gain = 1.0;
     }
 
     #[inline]
     pub(crate) fn process_sample(&mut self, s: f32) -> f32 {
-        self.rms_sq += self.env_alpha * (s * s - self.rms_sq);
-        let rms = self.rms_sq.max(0.0).sqrt();
+        if self.mix < self.target_mix {
+            self.mix = (self.mix + self.mix_step).min(self.target_mix);
+        } else if self.mix > self.target_mix {
+            self.mix = (self.mix - self.mix_step).max(self.target_mix);
+        }
 
-        let target_gain = if rms > MIN_SIGNAL_RMS {
-            (TARGET_RMS / rms).clamp(MIN_GAIN, MAX_GAIN)
-        } else {
-            1.0
-        };
+        let s2 = s * s;
+        self.rms_sq += self.env_alpha * (s2 - self.rms_sq);
+        self.fast_rms_sq += self.fast_env_alpha * (s2 - self.fast_rms_sq);
+
+        let target_gain =
+            if self.fast_rms_sq >= HOLD_GATE_RMS_SQ && self.rms_sq >= HOLD_GATE_RMS_SQ {
+                let rms = self.rms_sq.max(0.0).sqrt();
+                (TARGET_RMS / rms).clamp(MIN_GAIN, MAX_GAIN)
+            } else if self.fast_rms_sq >= MIN_SIGNAL_RMS_SQ || self.rms_sq >= MIN_SIGNAL_RMS_SQ {
+                // Quiet intro/outro hold gate: freeze current gain immediately via fast RMS
+                // detector so sudden loud->quiet drops never pump noise floor toward MAX_GAIN.
+                self.gain
+            } else {
+                // Silence floor: never boost silence; gently drift any residual boost back toward 1.0.
+                self.gain.min(1.0)
+            };
 
         let alpha = if target_gain < self.gain {
             self.attack_alpha
@@ -89,7 +136,17 @@ impl LoudnessAgc {
             self.release_alpha
         };
         self.gain += alpha * (target_gain - self.gain);
-        s * self.gain
+
+        if self.target_mix <= 0.0 && self.mix <= 0.0 {
+            self.reset();
+            return s;
+        }
+        let eff_gain = if self.mix >= 0.9999 {
+            self.gain
+        } else {
+            1.0 + (self.gain - 1.0) * self.mix
+        };
+        s * eff_gain
     }
 
     #[inline]
@@ -236,5 +293,52 @@ mod tests {
         let out: Vec<f32> =
             LoudnessSource::new(SamplesBuffer::new(nz!(2), nz!(48000), floor), params).collect();
         assert!(out.last().copied().unwrap().abs() <= 0.002);
+    }
+
+    #[test]
+    fn hold_gate_prevents_noise_floor_pumping_during_quiet_outro() {
+        let mut agc = LoudnessAgc::new(48_000, 2);
+        // Prime with loud chorus (0.45 RMS -> gain settles down around ~0.45).
+        for _ in 0..(48_000 * 2) {
+            let _ = agc.process_sample(0.45);
+        }
+        let chorus_gain = agc.gain;
+        assert!(chorus_gain < 0.65, "expected attenuation on loud chorus, got {chorus_gain}");
+
+        // Drop into a quiet outro (0.014, between MIN_SIGNAL_RMS=0.008 and HOLD_GATE_RMS=0.022).
+        for _ in 0..(48_000 * 4) {
+            let _ = agc.process_sample(0.014);
+        }
+        assert!(
+            agc.gain < 0.80,
+            "hold gate must prevent quiet outro from pumping toward MAX_GAIN: got {}",
+            agc.gain
+        );
+    }
+
+    #[test]
+    fn toggle_off_ramps_smoothly_without_step_click() {
+        let mut agc = LoudnessAgc::with_initial_enabled(48_000, 1, true);
+        // Settle gain down on a hot 0.90 signal (~0.45 gain).
+        let mut prev = 0.0_f32;
+        for _ in 0..48_000 {
+            prev = agc.process_sample(0.90);
+        }
+        assert!(prev < 0.55);
+
+        // Disable mid-signal: must ramp smoothly over ~25 ms (1200 samples) without a large step.
+        agc.set_enabled(false);
+        let mut max_step = 0.0_f32;
+        for _ in 0..2_000 {
+            let y = agc.process_sample(0.90);
+            max_step = max_step.max((y - prev).abs());
+            prev = y;
+        }
+        assert!(
+            max_step < 0.01,
+            "toggle-off ramp produced a click step: max_step={max_step:.4}"
+        );
+        assert!(!agc.is_active());
+        assert!((prev - 0.90).abs() < 1e-6);
     }
 }
