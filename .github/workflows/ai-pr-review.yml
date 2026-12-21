@@ -1,0 +1,111 @@
+name: AI PR Review (CodeRabbit-Style)
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to review (e.g. 60)"
+        required: true
+        type: number
+      reviewer_model:
+        description: "Pass 1 reviewer model ID"
+        required: false
+        type: choice
+        default: "deepseek-ai/deepseek-v4.1-flash-1214"
+        options:
+          - deepseek-ai/deepseek-v4.1-flash-1214
+          - zai-org/glm-5.3-flash
+          - deepseek-ai/deepseek-v4.1-flash-1017
+      verifier_model:
+        description: "Pass 2 adversarial verifier model ID"
+        required: false
+        type: choice
+        default: "zai-org/glm-5.3-flash"
+        options:
+          - zai-org/glm-5.3-flash
+          - deepseek-ai/deepseek-v4.1-flash-1214
+          - deepseek-ai/deepseek-v4.1-flash-1017
+      enable_verifier:
+        description: "Run Pass 2 adversarial verifier to filter false positives"
+        required: false
+        type: boolean
+        default: true
+      reasoning_effort:
+        description: "Pass 1 reasoning effort (low=fast/recommended, medium=deeper, high=max)"
+        required: false
+        type: choice
+        default: "low"
+        options:
+          - low
+          - medium
+          - high
+      force_full_review:
+        description: "Review full PR diff even if this commit was already reviewed"
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: ai-pr-review-${{ github.event.pull_request.number || inputs.pr_number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ai-review:
+    name: AI PR Review (DeepSeek 1214 + GLM 5.3)
+    # Never run on untrusted fork PRs or drafts (protects DEPLOY_API_KEY & write tokens).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Checkout target PR source for manual dispatch
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/pull/${{ inputs.pr_number }}/head
+          path: _pr_checkout
+          persist-credentials: false
+
+      - name: Run unit tests for AI PR reviewer
+        run: python3 -m unittest discover -s .github/scripts/ai_review -v
+
+      - name: Run two-pass CodeRabbit-style AI PR review
+        env:
+          DEPLOY_API_KEY: ${{ secrets.DEPLOY_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          REVIEW_BASE_URL: https://api-sf1.deploy.com/api/v1
+          REVIEWER_MODEL: ${{ inputs.reviewer_model || 'deepseek-ai/deepseek-v4.1-flash-1214' }}
+          VERIFIER_MODEL: ${{ inputs.verifier_model || 'zai-org/glm-5.3-flash' }}
+          REVIEW_REASONING_EFFORT: ${{ inputs.reasoning_effort || 'low' }}
+          ENABLE_VERIFIER: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.enable_verifier) || 'true' }}
+          FORCE_FULL_REVIEW: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.force_full_review) || 'false' }}
+          REVIEW_REPO_ROOT: ${{ github.event_name == 'workflow_dispatch' && '_pr_checkout' || '' }}
+          PYTHONPATH: .github/scripts
+        run: python3 -u -m ai_review.cli
+
+      - name: Upload AI PR review markdown artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ai-pr-review-pr-${{ github.event.pull_request.number || inputs.pr_number }}-${{ github.run_number }}
+          path: ai-pr-review.md
+          retention-days: 7
+          if-no-files-found: ignore

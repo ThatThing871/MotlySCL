@@ -32,3 +32,9 @@ Thumbs.db
 .vscode/
 .serena/
 Screenshot*.png
+
+# Python bytecode & local AI review reports
+__pycache__/
+*.pyc
+ai-pr-review.md
+ai-audit-report.md

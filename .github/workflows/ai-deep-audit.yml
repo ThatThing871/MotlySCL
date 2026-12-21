@@ -6,8 +6,12 @@ on:
       model:
         description: "OpenAI-compatible model ID"
         required: false
-        type: string
-        default: "zai-org/glm-5.3-flash"
+        type: choice
+        default: "deepseek-ai/deepseek-v4.1-flash-1214"
+        options:
+          - deepseek-ai/deepseek-v4.1-flash-1214
+          - zai-org/glm-5.3-flash
+          - deepseek-ai/deepseek-v4.1-flash-1017
       base_url:
         description: "Allowed OpenAI-compatible API base URL"
         required: false

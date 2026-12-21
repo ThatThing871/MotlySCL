@@ -18,7 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_MODEL = "zai-org/glm-5.3-flash"
+DEFAULT_MODEL = "deepseek-ai/deepseek-v4.1-flash-1214"
 DEFAULT_BASE_URL = "https://api-sf1.deploy.com/api/v1"
 ALLOWED_BASE_URL_HOSTS = frozenset({"api-sf1.deploy.com"})
 DEFAULT_FOCUS = "full-security-and-logic"
