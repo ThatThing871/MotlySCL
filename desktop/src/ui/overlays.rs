@@ -31,8 +31,8 @@ use crate::ui::icons::{
 use crate::ui::player_bar::PLAYER_BAR_HEIGHT;
 use crate::ui::settings_view::setting_toggle_row;
 use crate::ui::theme::{
-    bold, format_duration_secs, glass, regular, semibold, with_alpha, GREEN_GO, ui_text_muted,
-    ui_text_primary, ui_text_secondary,
+    bold, format_duration_secs, glass, regular, semibold, ui_text_muted, ui_text_primary,
+    ui_text_secondary, with_alpha, ERROR_RED, GREEN_GO,
 };
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
 use crate::ui::widgets::{
@@ -836,27 +836,33 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
     act
 }
 
-pub fn render_shortcuts_modal(
+/// Shared centered Liquid Glass modal shell (dimmed scrim + animated glass panel)
+/// reused by both the Shortcuts modal and the 2-step Reset All Data confirmation modal.
+#[allow(clippy::too_many_arguments)]
+fn render_centered_glass_modal(
     ctx: &egui::Context,
-    accent: Color32,
+    scrim_id: &str,
+    modal_id: &str,
+    max_w: f32,
+    mh: f32,
     dominant_tint: Color32,
-    lang: Language,
     open_t: f32,
+    add_contents: impl FnOnce(&mut Ui),
 ) -> bool {
-    let mut close = false;
+    let mut dismissed_outside = false;
     let t = open_t.clamp(0.0, 1.0);
     if t <= 0.01 {
         return false;
     }
-    let s = tr(lang);
     let screen = ctx.content_rect();
+    let mw = (screen.width() - 48.0).clamp(300.0, max_w);
+    let clamped_h = mh.min((screen.height() - 40.0).max(240.0));
+    let mrect = Rect::from_center_size(
+        screen.center() + vec2(0.0, (1.0 - t) * 14.0),
+        vec2(mw, clamped_h),
+    );
 
-    let mw = (screen.width() - 48.0).clamp(300.0, 480.0);
-    let mh = 390.0;
-    let mrect = Rect::from_center_size(screen.center() + vec2(0.0, (1.0 - t) * 14.0), vec2(mw, mh));
-
-    // Dimmed modal scrim that blocks background clicks and dismisses on outside click
-    Area::new(Id::new("motly_shortcuts_scrim"))
+    Area::new(Id::new(scrim_id))
         .order(Order::Foreground)
         .interactable(t > 0.5)
         .fixed_pos(screen.min)
@@ -879,11 +885,11 @@ pub fn render_shortcuts_modal(
                 && resp.clicked()
                 && !ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| mrect.contains(p)))
             {
-                close = true;
+                dismissed_outside = true;
             }
         });
 
-    Area::new(Id::new("motly_shortcuts_modal"))
+    Area::new(Id::new(modal_id))
         .order(Order::Foreground)
         .interactable(t > 0.5)
         .fixed_pos(mrect.min + vec2(20.0, 18.0))
@@ -892,6 +898,31 @@ pub fn render_shortcuts_modal(
                 ui.multiply_opacity(t);
             }
             ui.set_width(mw - 40.0);
+            ui.set_max_height((clamped_h - 36.0).max(160.0));
+            add_contents(ui);
+        });
+
+    dismissed_outside
+}
+
+pub fn render_shortcuts_modal(
+    ctx: &egui::Context,
+    accent: Color32,
+    dominant_tint: Color32,
+    lang: Language,
+    open_t: f32,
+) -> bool {
+    let mut close = false;
+    let s = tr(lang);
+    let dismissed = render_centered_glass_modal(
+        ctx,
+        "motly_shortcuts_scrim",
+        "motly_shortcuts_modal",
+        480.0,
+        390.0,
+        dominant_tint,
+        open_t,
+        |ui| {
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(s.shortcuts_title)
@@ -1030,9 +1061,144 @@ pub fn render_shortcuts_modal(
                 });
                 ui.add_space(4.0);
             }
-        });
+        },
+    );
 
-    close
+    close || dismissed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetDataModalAction {
+    None,
+    Cancel,
+    Confirm,
+}
+
+/// 2-step confirmation dialog before permanently wiping all local MotlySCL data.
+pub fn render_reset_data_modal(
+    ctx: &egui::Context,
+    dominant_tint: Color32,
+    lang: Language,
+    storage_mode: crate::paths::StorageMode,
+    data_dir: &str,
+    open_t: f32,
+) -> ResetDataModalAction {
+    let mut act = ResetDataModalAction::None;
+    let s = tr(lang);
+    let mode_lbl = match storage_mode {
+        crate::paths::StorageMode::Installed => s.storage_mode_setup,
+        crate::paths::StorageMode::Portable => s.storage_mode_portable,
+    };
+
+    let dismissed = render_centered_glass_modal(
+        ctx,
+        "motly_reset_data_scrim",
+        "motly_reset_data_modal",
+        500.0,
+        408.0,
+        dominant_tint,
+        open_t,
+        |ui| {
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                paint_lucide(ui.ctx(), ui.painter(), LUCIDE_TRASH, ir.center(), 16.0, ERROR_RED);
+                ui.label(
+                    egui::RichText::new(s.reset_modal_title)
+                        .font(bold(16.5))
+                        .color(ui_text_primary()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if popover_circle_icon_btn(
+                        ui,
+                        28.0,
+                        LUCIDE_X,
+                        14.0,
+                        ui_text_secondary(),
+                        0.14,
+                        None,
+                    ) {
+                        act = ResetDataModalAction::Cancel;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(s.reset_modal_intro)
+                        .font(regular(12.5))
+                        .color(ui_text_secondary()),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+
+            egui::Frame::NONE
+                .fill(with_alpha(ERROR_RED, 0.08))
+                .stroke(Stroke::new(1.0_f32, with_alpha(ERROR_RED, 0.28)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(s.reset_modal_items)
+                                .font(regular(12.0))
+                                .color(ui_text_primary()),
+                        )
+                        .wrap(),
+                    );
+                });
+
+            ui.add_space(8.0);
+            egui::Frame::NONE
+                .fill(with_alpha(ui_text_primary(), 0.05))
+                .stroke(Stroke::new(1.0_f32, with_alpha(ui_text_primary(), 0.14)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(mode_lbl)
+                            .font(bold(11.0))
+                            .color(ui_text_secondary()),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(data_dir)
+                                .font(regular(11.5))
+                                .color(ui_text_primary()),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(s.reset_modal_keep_note)
+                        .font(regular(11.5))
+                        .color(ui_text_muted()),
+                )
+                .wrap(),
+            );
+
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if pill_button(ui, s.reset_modal_confirm_btn, true, ERROR_RED).clicked() {
+                    act = ResetDataModalAction::Confirm;
+                }
+                if pill_button(ui, s.reset_modal_cancel_btn, false, ui_text_secondary()).clicked() {
+                    act = ResetDataModalAction::Cancel;
+                }
+            });
+        },
+    );
+
+    if dismissed && act == ResetDataModalAction::None {
+        ResetDataModalAction::Cancel
+    } else {
+        act
+    }
 }
 
 #[derive(Default)]

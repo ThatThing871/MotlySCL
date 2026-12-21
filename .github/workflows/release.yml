@@ -53,13 +53,34 @@ jobs:
         working-directory: desktop
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
-      - name: Prepare Windows portable release files
-        shell: bash
+      - name: Prepare Windows portable release files & Portable ZIP
+        shell: pwsh
         run: |
-          mkdir -p release-dist
-          cp desktop/target/x86_64-pc-windows-msvc/release/motly-scl.exe release-dist/motly-scl.exe
-          cp THIRD_PARTY_NOTICES.md release-dist/THIRD_PARTY_NOTICES.md
-          cp LICENSE release-dist/LICENSE
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path 'release-dist' -Force | Out-Null
+          Copy-Item 'desktop\target\x86_64-pc-windows-msvc\release\motly-scl.exe' 'release-dist\motly-scl.exe' -Force
+          Copy-Item 'THIRD_PARTY_NOTICES.md' 'release-dist\THIRD_PARTY_NOTICES.md' -Force
+          Copy-Item 'LICENSE' 'release-dist\LICENSE' -Force
+
+          $portableStage = Join-Path $env:RUNNER_TEMP 'MotlySCL-Portable'
+          if (Test-Path -LiteralPath $portableStage) {
+            Remove-Item -LiteralPath $portableStage -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $portableStage -Force | Out-Null
+          Copy-Item 'release-dist\motly-scl.exe' (Join-Path $portableStage 'motly-scl.exe') -Force
+          Copy-Item 'LICENSE' (Join-Path $portableStage 'LICENSE') -Force
+          Copy-Item 'THIRD_PARTY_NOTICES.md' (Join-Path $portableStage 'THIRD_PARTY_NOTICES.md') -Force
+          Copy-Item 'desktop\assets\licenses\noto-fonts\LICENSE' (Join-Path $portableStage 'NOTO-FONTS-LICENSE') -Force
+          Set-Content -LiteralPath (Join-Path $portableStage 'portable.flag') -Value 'MotlySCL Portable Mode: delete this file only if you want standard per-user storage.' -Encoding UTF8
+
+          $portableZip = 'release-dist\MotlySCL-Portable-x64.zip'
+          if (Test-Path -LiteralPath $portableZip) {
+            Remove-Item -LiteralPath $portableZip -Force
+          }
+          Compress-Archive -Path $portableStage -DestinationPath $portableZip -CompressionLevel Optimal
+          if (-not (Test-Path -LiteralPath $portableZip)) {
+            throw "Expected $portableZip was not produced"
+          }
 
       - name: Build per-user Windows installer (Inno Setup 6)
         shell: pwsh
@@ -96,6 +117,7 @@ jobs:
           name: MotlySCL-windows-msvc
           path: |
             release-dist/motly-scl.exe
+            release-dist/MotlySCL-Portable-x64.zip
             release-dist/MotlySCL-Setup-x64.exe
             release-dist/THIRD_PARTY_NOTICES.md
             release-dist/LICENSE
@@ -357,6 +379,7 @@ jobs:
             }
           done
           test -s release-dist/motly-scl.exe
+          test -s release-dist/MotlySCL-Portable-x64.zip
           test -s release-dist/MotlySCL-Setup-x64.exe
           test -s release-dist/MotlySCL-x86_64.deb
           test -s release-dist/MotlySCL-x86_64.rpm
@@ -367,6 +390,7 @@ jobs:
             cd release-dist &&
             sha256sum -b \
               motly-scl.exe \
+              MotlySCL-Portable-x64.zip \
               MotlySCL-Setup-x64.exe \
               MotlySCL-x86_64.AppImage \
               MotlySCL-x86_64.deb \
@@ -382,6 +406,7 @@ jobs:
         with:
           subject-path: |
             release-dist/motly-scl.exe
+            release-dist/MotlySCL-Portable-x64.zip
             release-dist/MotlySCL-Setup-x64.exe
             release-dist/MotlySCL-x86_64.AppImage
             release-dist/MotlySCL-x86_64.deb
@@ -449,6 +474,7 @@ jobs:
           if gh release view "$RELEASE_TAG" -R "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" -R "$GH_REPO" \
               release-dist/motly-scl.exe \
+              release-dist/MotlySCL-Portable-x64.zip \
               release-dist/MotlySCL-Setup-x64.exe \
               release-dist/MotlySCL-x86_64.AppImage \
               release-dist/MotlySCL-x86_64.deb \
@@ -468,6 +494,7 @@ jobs:
             if [ -f "$NOTES_FILE" ]; then
               gh release create "$RELEASE_TAG" -R "$GH_REPO" \
                 release-dist/motly-scl.exe \
+                release-dist/MotlySCL-Portable-x64.zip \
                 release-dist/MotlySCL-Setup-x64.exe \
                 release-dist/MotlySCL-x86_64.AppImage \
                 release-dist/MotlySCL-x86_64.deb \
@@ -483,6 +510,7 @@ jobs:
             else
               gh release create "$RELEASE_TAG" -R "$GH_REPO" \
                 release-dist/motly-scl.exe \
+                release-dist/MotlySCL-Portable-x64.zip \
                 release-dist/MotlySCL-Setup-x64.exe \
                 release-dist/MotlySCL-x86_64.AppImage \
                 release-dist/MotlySCL-x86_64.deb \

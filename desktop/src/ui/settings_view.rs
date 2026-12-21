@@ -33,7 +33,7 @@ use crate::ui::login_view::{render_account_login_card, LoginViewProps};
 use crate::ui::performance_view::render_performance_tab;
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, glass, is_light_theme, lerp_color, regular, semibold,
-    ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha, ACCENT, GREEN_GO,
+    ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha, ACCENT, ERROR_RED, GREEN_GO,
 };
 use crate::ui::widgets::{card_divider, chip_toggle, pill_button, toggle_switch};
 use crate::updater::{InstallChannel, UpdateInfo};
@@ -59,8 +59,10 @@ pub struct SettingsViewProps<'a> {
     pub web_boost_error: Option<&'a str>,
     pub discord_id_input: &'a mut String,
     pub cfg_path: &'a str,
+    pub data_dir: &'a str,
     pub cache_path: &'a str,
     pub crash_log_path: &'a str,
+    pub storage_mode: crate::paths::StorageMode,
     pub available_update: Option<&'a UpdateInfo>,
     pub install_channel: InstallChannel,
     pub update_check_busy: bool,
@@ -108,6 +110,7 @@ pub struct SettingsAction {
     pub features_restored_toast: bool,
     pub save_discord_id: bool,
     pub reset_discord_id: bool,
+    pub open_reset_modal: bool,
 }
 
 pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> SettingsAction {
@@ -477,7 +480,9 @@ fn render_settings_detail_scroll(
                     props.config,
                     props.cache_bytes,
                     props.cache_tracks,
+                    props.data_dir,
                     props.cache_path,
+                    props.storage_mode,
                     props.accent,
                 ),
                 SettingsTab::Account => render_account_tab(
@@ -505,8 +510,10 @@ fn render_settings_detail_scroll(
                     action,
                     props.config,
                     props.cfg_path,
+                    props.data_dir,
                     props.cache_path,
                     props.crash_log_path,
+                    props.storage_mode,
                     props.available_update,
                     props.install_channel,
                     props.update_check_busy,
@@ -1840,13 +1847,16 @@ fn render_appearance_tab(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_storage_tab(
     ui: &mut Ui,
     action: &mut SettingsAction,
     config: &mut AppConfig,
     cache_bytes: u64,
     cache_tracks: usize,
+    data_dir: &str,
     cache_path: &str,
+    storage_mode: crate::paths::StorageMode,
     accent: Color32,
 ) {
     let lang = config.language;
@@ -1854,6 +1864,19 @@ fn render_storage_tab(
     let mb = cache_bytes as f64 / (1024.0 * 1024.0);
     let limit_mb = config.audio_cache_limit_mb.max(1) as f64;
     let frac = (mb / limit_mb).clamp(0.0, 1.0) as f32;
+    let mode_lbl = match storage_mode {
+        crate::paths::StorageMode::Installed => s.storage_mode_setup,
+        crate::paths::StorageMode::Portable => s.storage_mode_portable,
+    };
+
+    // ── Storage Mode & Data Location Card ────────────────────────────────────
+    section_card(ui, s.storage_mode_label, "", |ui| {
+        about_kv_row(ui, s.storage_mode_label, mode_lbl, false);
+        card_divider(ui);
+        if about_kv_row(ui, s.storage_data_dir_label, data_dir, true) {
+            action.copy_text = Some(data_dir.to_string());
+        }
+    });
 
     // ── macOS System Settings Storage Meter Card ─────────────────────────────
     section_card(ui, s.cache_title, s.cache_sub, |ui| {
@@ -1939,6 +1962,16 @@ fn render_storage_tab(
         if pill_button(ui, s.clear_cache_btn, false, accent).clicked() {
             action.clear_cache = true;
         }
+    });
+
+    // ── Danger Zone: 1-Click Factory Reset / Delete All Data ─────────────────
+    section_card(ui, s.danger_zone_title, s.danger_zone_sub, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            if pill_button(ui, s.reset_data_btn, true, ERROR_RED).clicked() {
+                action.open_reset_modal = true;
+            }
+        });
     });
 }
 
@@ -2149,8 +2182,10 @@ fn render_about_tab(
     action: &mut SettingsAction,
     config: &mut AppConfig,
     cfg_path: &str,
+    data_dir: &str,
     cache_path: &str,
     crash_log_path: &str,
+    storage_mode: crate::paths::StorageMode,
     available_update: Option<&UpdateInfo>,
     install_channel: InstallChannel,
     update_check_busy: bool,
@@ -2159,6 +2194,10 @@ fn render_about_tab(
 ) {
     let lang = config.language;
     let s = tr(lang);
+    let mode_lbl = match storage_mode {
+        crate::paths::StorageMode::Installed => s.storage_mode_setup,
+        crate::paths::StorageMode::Portable => s.storage_mode_portable,
+    };
     section_card(ui, "", "", |ui| {
         ui.horizontal(|ui| {
             let (mr, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
@@ -2186,6 +2225,12 @@ fn render_about_tab(
 
         card_divider(ui);
         about_kv_row(ui, "Engine", s.about_engine, false);
+        card_divider(ui);
+        about_kv_row(ui, s.storage_mode_label, mode_lbl, false);
+        card_divider(ui);
+        if about_kv_row(ui, s.storage_data_dir_label, data_dir, true) {
+            action.copy_text = Some(data_dir.to_string());
+        }
         card_divider(ui);
         if about_kv_row(ui, s.about_config_prefix.trim_end_matches(':'), cfg_path, true) {
             action.copy_text = Some(cfg_path.to_string());

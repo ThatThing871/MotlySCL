@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -177,6 +178,7 @@ pub fn record_play_entry(stats: &mut WrappedStats, track: &Track, now_secs: u64)
 
 /// Serialized read-modify-write for `listening_stats.json` (0 resident RAM, race-free).
 /// Skips overwriting if an existing file cannot be read/parsed so transient I/O errors never wipe stats.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn record_play_on_disk(cfg_path: &Path, track: &Track) {
     let _guard = wrapped_io_lock().lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mut stats) = load_wrapped_stats_unlocked(cfg_path) else {
@@ -184,6 +186,32 @@ pub fn record_play_on_disk(cfg_path: &Path, track: &Track) {
     };
     record_play_entry(&mut stats, track, now_epoch_secs());
     let _ = save_wrapped_stats_unlocked(cfg_path, &stats);
+}
+
+/// Epoch-guarded variant of [`record_play_on_disk`]: aborts without touching disk if a
+/// Factory Reset bumped `epoch` while this task was queued on the blocking pool.
+pub fn record_play_on_disk_guarded(
+    cfg_path: &Path,
+    track: &Track,
+    epoch: &AtomicU64,
+    expected_epoch: u64,
+) {
+    let _guard = wrapped_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if epoch.load(Ordering::Acquire) != expected_epoch {
+        return;
+    }
+    let Ok(mut stats) = load_wrapped_stats_unlocked(cfg_path) else {
+        return;
+    };
+    record_play_entry(&mut stats, track, now_epoch_secs());
+    let _ = save_wrapped_stats_unlocked(cfg_path, &stats);
+}
+
+/// Acquires `wrapped_io_lock()` to wait for any active `listening_stats.json` writer to finish,
+/// then advances `epoch` so every queued pre-reset writer drops without recreating the file.
+pub fn quiesce_and_drain_wrapped_writes(epoch: &AtomicU64) {
+    let _guard = wrapped_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    epoch.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Builds a [`WrappedSummary`] from persisted stats, falling back to `recent_history`
@@ -559,8 +587,15 @@ pub fn render_wrapped_png(summary: &WrappedSummary) -> Result<Vec<u8>, String> {
     Ok(png_bytes)
 }
 
-/// Resolves the output directory for exported Wrapped PNG cards (Pictures/MotlySCL -> Downloads -> config/exports).
-pub fn wrapped_export_dir(cfg_path: &Path) -> PathBuf {
+/// Resolves the output directory for exported Wrapped PNG cards.
+/// In Portable mode, defaults strictly to `<data_dir>/exports` (never touches host Pictures/Downloads).
+pub fn wrapped_export_dir_for(mode: crate::paths::StorageMode, cfg_path: &Path) -> PathBuf {
+    if mode == crate::paths::StorageMode::Portable {
+        return cfg_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("exports");
+    }
     if let Some(dirs) = directories::UserDirs::new() {
         if let Some(pics) = dirs.picture_dir() {
             return pics.join("MotlySCL");
@@ -576,6 +611,12 @@ pub fn wrapped_export_dir(cfg_path: &Path) -> PathBuf {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("exports")
+}
+
+/// Resolves the output directory for exported Wrapped PNG cards (Setup default).
+#[allow(dead_code)]
+pub fn wrapped_export_dir(cfg_path: &Path) -> PathBuf {
+    wrapped_export_dir_for(crate::paths::StorageMode::Installed, cfg_path)
 }
 
 fn write_unique_png(out_dir: &Path, stamp: u64, png: &[u8]) -> Result<PathBuf, String> {
@@ -605,8 +646,9 @@ fn write_unique_png(out_dir: &Path, stamp: u64, png: &[u8]) -> Result<PathBuf, S
     Err("Failed to allocate unique Wrapped PNG filename".to_string())
 }
 
-/// Generates and writes a local Motly Wrapped PNG card to disk, returning the saved path.
-pub fn export_wrapped_png(
+/// Generates and writes a local Motly Wrapped PNG card to disk, respecting [`crate::paths::StorageMode`].
+pub fn export_wrapped_png_for(
+    mode: crate::paths::StorageMode,
     cfg_path: &Path,
     recent_history: &[Track],
     username: Option<&str>,
@@ -614,8 +656,23 @@ pub fn export_wrapped_png(
     let stats = load_wrapped_stats(cfg_path);
     let summary = summarize_wrapped(&stats, recent_history, username);
     let png = render_wrapped_png(&summary)?;
-    let out_dir = wrapped_export_dir(cfg_path);
+    let out_dir = wrapped_export_dir_for(mode, cfg_path);
     write_unique_png(&out_dir, now_epoch_secs(), &png)
+}
+
+/// Generates and writes a local Motly Wrapped PNG card to disk, returning the saved path.
+#[allow(dead_code)]
+pub fn export_wrapped_png(
+    cfg_path: &Path,
+    recent_history: &[Track],
+    username: Option<&str>,
+) -> Result<PathBuf, String> {
+    export_wrapped_png_for(
+        crate::paths::StorageMode::Installed,
+        cfg_path,
+        recent_history,
+        username,
+    )
 }
 
 // ── Minimal Pure-Rust Raster Primitives & 5x7 Pixel Font ────────────────────
@@ -871,6 +928,51 @@ mod tests {
         );
         clear_wrapped_stats(&cfg_path);
         assert!(!stats_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrapped_export_dir_for_portable_stays_inside_data_dir() {
+        let portable_cfg = PathBuf::from("/media/usb/MotlySCL/data/config.json");
+        let export_dir =
+            wrapped_export_dir_for(crate::paths::StorageMode::Portable, &portable_cfg);
+        assert_eq!(export_dir, PathBuf::from("/media/usb/MotlySCL/data/exports"));
+    }
+
+    #[test]
+    fn guarded_wrapped_write_drops_stale_pre_reset_tasks_after_quiesce() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "motly_wrapped_quiesce_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cfg_path = dir.join("config.json");
+        let epoch = AtomicU64::new(0);
+        let pre_reset_epoch = epoch.load(Ordering::Acquire);
+
+        // Simulate Factory Reset bumping epoch under the serialized wrapped I/O lock.
+        quiesce_and_drain_wrapped_writes(&epoch);
+        assert_eq!(epoch.load(Ordering::Acquire), 1);
+
+        // A stale pre-reset task waking up after purge MUST NOT recreate `listening_stats.json`.
+        record_play_on_disk_guarded(
+            &cfg_path,
+            &sample_track(10, "Stale", "Artist", 180_000),
+            &epoch,
+            pre_reset_epoch,
+        );
+        assert!(!wrapped_stats_path(&cfg_path).exists());
+
+        // A fresh post-reset task with the current epoch writes normally.
+        record_play_on_disk_guarded(
+            &cfg_path,
+            &sample_track(11, "Fresh", "Artist", 180_000),
+            &epoch,
+            epoch.load(Ordering::Acquire),
+        );
+        assert!(wrapped_stats_path(&cfg_path).is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 }

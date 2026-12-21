@@ -46,6 +46,7 @@ LicenseFile=..\..\LICENSE
 SetupIconFile=..\..\desktop\assets\icon.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}
+AppMutex=MotlySCL_Setup_Running
 CloseApplications=yes
 CloseApplicationsFilter={#AppExeName}
 RestartApplications=no
@@ -73,3 +74,90 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function HasCmdSwitch(const SwitchName: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), SwitchName) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  LocalDataDir, LegacyRoamingDir, FailedPaths: String;
+  ShouldDelete, DeletedOk: Boolean;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    LocalDataDir := ExpandConstant('{localappdata}\MotlySCL');
+    LegacyRoamingDir := ExpandConstant('{userappdata}\MotlySCL\MotlySCL');
+    if DirExists(LocalDataDir) or DirExists(LegacyRoamingDir) then
+    begin
+      ShouldDelete := False;
+      if UninstallSilent() then
+      begin
+        ShouldDelete := HasCmdSwitch('/PURGEDATA');
+      end
+      else
+      begin
+        ShouldDelete := MsgBox(
+          'Do you also want to delete all local MotlySCL data (settings, login tokens, history, bookmarks, cache, and logs) from:' + #13#10 +
+          LocalDataDir + #13#10#13#10 +
+          'Choose No to keep your data for future reinstallation.',
+          mbConfirmation,
+          MB_YESNO or MB_DEFBUTTON2
+        ) = IDYES;
+      end;
+
+      if ShouldDelete then
+      begin
+        FailedPaths := '';
+        if DirExists(LocalDataDir) then
+        begin
+          DeletedOk := DelTree(LocalDataDir, True, True, True);
+          if DeletedOk then
+            Log('Deleted local MotlySCL data directory: ' + LocalDataDir)
+          else
+          begin
+            Log('WARNING: Failed to completely delete local MotlySCL data directory: ' + LocalDataDir);
+            FailedPaths := FailedPaths + #13#10 + LocalDataDir;
+          end;
+        end;
+        if DirExists(LegacyRoamingDir) then
+        begin
+          DeletedOk := DelTree(LegacyRoamingDir, True, True, True);
+          if DeletedOk then
+          begin
+            Log('Deleted legacy MotlySCL roaming directory: ' + LegacyRoamingDir);
+            RemoveDir(ExpandConstant('{userappdata}\MotlySCL'));
+          end
+          else
+          begin
+            Log('WARNING: Failed to completely delete legacy MotlySCL roaming directory: ' + LegacyRoamingDir);
+            FailedPaths := FailedPaths + #13#10 + LegacyRoamingDir;
+          end;
+        end;
+
+        if (FailedPaths <> '') and (not UninstallSilent()) then
+        begin
+          MsgBox(
+            'Some MotlySCL data files could not be deleted (files may still be open or locked):' + #13#10 +
+            FailedPaths + #13#10#13#10 +
+            'Please close any running instances and remove the remaining folder(s) manually.',
+            mbError,
+            MB_OK
+          );
+        end;
+      end;
+    end;
+  end;
+end;

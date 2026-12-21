@@ -15,7 +15,9 @@ pub mod win_frameless;
 pub mod win_taskbar;
 
 pub use runner::{run_native_app, HiddenTrimFn, NativeApp, NativeWindowConfig, TraySyncFn};
-pub use single_instance::{acquire_or_activate, ActivateSlot, InstanceOutcome};
+pub use single_instance::{
+    acquire_installed_app_mutex, acquire_or_activate_with_key, ActivateSlot, InstanceOutcome,
+};
 pub use tray::{TrayAction, TrayController, TrayWakeFn};
 
 /// Advises the OS allocator to release unused heap pages back to the kernel

@@ -38,10 +38,19 @@ pub fn library_cache_path(cfg_path: &Path) -> PathBuf {
         .join("library_cache.json")
 }
 
-/// Loads the last cached signed-in library snapshot (if present and valid JSON).
-pub fn load_library_cache(cfg_path: &Path) -> Option<CachedLibrary> {
-    let path = library_cache_path(cfg_path);
-    let raw = read_file_to_string_bounded(&path, MAX_LARGE_JSON_BYTES).ok()?;
+/// Loads the last cached signed-in library snapshot from `cache_path`, falling back
+/// transparently to the legacy `<cfg_dir>/library_cache.json` location during upgrades.
+pub fn load_library_cache_at(cache_path: &Path, legacy_cfg_path: &Path) -> Option<CachedLibrary> {
+    let raw = read_file_to_string_bounded(cache_path, MAX_LARGE_JSON_BYTES)
+        .or_else(|_| {
+            let legacy = library_cache_path(legacy_cfg_path);
+            if legacy != cache_path {
+                read_file_to_string_bounded(&legacy, MAX_LARGE_JSON_BYTES)
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+        })
+        .ok()?;
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let mut cached = serde_json::from_str::<CachedLibrary>(raw).ok()?;
     cached.likes_tracks.truncate(MAX_CACHED_LIKES);
@@ -52,10 +61,15 @@ pub fn load_library_cache(cfg_path: &Path) -> Option<CachedLibrary> {
     Some(cached)
 }
 
-/// Atomically persists a bounded library snapshot from borrowed playlist references,
-/// avoiding redundant intermediate `Vec<Playlist>` clones and UI-blocking `sync_all`.
-pub fn save_library_cache_refs(
-    cfg_path: &Path,
+/// Loads the last cached signed-in library snapshot (if present and valid JSON).
+#[allow(dead_code)]
+pub fn load_library_cache(cfg_path: &Path) -> Option<CachedLibrary> {
+    load_library_cache_at(&library_cache_path(cfg_path), cfg_path)
+}
+
+/// Atomically persists a bounded library snapshot to `cache_path`.
+pub fn save_library_cache_refs_at(
+    cache_path: &Path,
     user: Option<&User>,
     likes: &[Track],
     playlists: &[&Playlist],
@@ -77,10 +91,32 @@ pub fn save_library_cache_refs(
     };
     let bytes = serde_json::to_vec(&payload)
         .map_err(|e| format!("Failed to serialize library cache: {e}"))?;
-    write_atomic_private_opts(&library_cache_path(cfg_path), &bytes, false, false)
+    write_atomic_private_opts(cache_path, &bytes, false, false)
+}
+
+/// Atomically persists a bounded library snapshot from borrowed playlist references,
+/// avoiding redundant intermediate `Vec<Playlist>` clones and UI-blocking `sync_all`.
+#[allow(dead_code)]
+pub fn save_library_cache_refs(
+    cfg_path: &Path,
+    user: Option<&User>,
+    likes: &[Track],
+    playlists: &[&Playlist],
+) -> Result<(), String> {
+    save_library_cache_refs_at(&library_cache_path(cfg_path), user, likes, playlists)
+}
+
+/// Removes both the current and legacy local library cache files from disk (logout / reset).
+pub fn clear_library_cache_at(cache_path: &Path, legacy_cfg_path: &Path) {
+    let _ = fs::remove_file(cache_path);
+    let legacy = library_cache_path(legacy_cfg_path);
+    if legacy != cache_path {
+        let _ = fs::remove_file(legacy);
+    }
 }
 
 /// Removes the local library cache from disk (called on logout).
+#[allow(dead_code)]
 pub fn clear_library_cache(cfg_path: &Path) {
     let _ = fs::remove_file(library_cache_path(cfg_path));
 }

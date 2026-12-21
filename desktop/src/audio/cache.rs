@@ -666,6 +666,11 @@ impl AudioCache {
         cache
     }
 
+    pub fn reset_estimated_bytes(&self) {
+        self.estimated_bytes
+            .store(ESTIMATED_BYTES_UNKNOWN, Ordering::Release);
+    }
+
     pub fn track_path(&self, track_id: u64) -> PathBuf {
         self.dir.join(track_filename(track_id))
     }

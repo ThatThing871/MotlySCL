@@ -51,15 +51,22 @@ impl MotlyApp {
                     }
                     self.auth_busy = false;
                     self.auth_error = None;
+                    let mut should_save = false;
                     if let Some(cid) = client_id {
                         if self.config.client_id.as_deref() != Some(cid.as_str()) {
                             self.config.client_id = Some(cid);
-                            self.save_config();
+                            should_save = true;
                         }
                     }
                     if self.token_pending_persist {
-                        // Token verified: safe to persist now.
+                        // Token verified: invalidate any preserved unreadable credential slots
+                        // from an earlier machine/session so saving does not resurrect old auth.
                         self.token_pending_persist = false;
+                        self.config.unreadable_secrets = false;
+                        self.config.invalidate_secrets_cache();
+                        should_save = true;
+                    }
+                    if should_save {
                         self.save_config();
                     }
                     let welcome = signed_in_toast(self.config.language, &user.username);
@@ -133,8 +140,16 @@ impl MotlyApp {
                         self.token_pending_persist = false;
                         self.config.oauth_token = None;
                         self.config.web_discover_token = None;
-                        crate::platform::secrets::delete_secret("oauth_token");
-                        crate::platform::secrets::delete_secret("web_discover_token");
+                        self.config.unreadable_secrets = false;
+                        self.config.invalidate_secrets_cache();
+                        let _ = crate::platform::secrets::delete_secret_for(
+                            self.paths.mode,
+                            "oauth_token",
+                        );
+                        let _ = crate::platform::secrets::delete_secret_for(
+                            self.paths.mode,
+                            "web_discover_token",
+                        );
                         self.config.oauth_session_id = Some(session_id.clone());
                         self.config.oauth_api_host = Some(api_host.clone());
                         self.save_config();
@@ -549,7 +564,9 @@ impl MotlyApp {
                     self.scan_tracks_scripts(&synced);
                     if merge_remote_history(&mut self.recent_history, synced) {
                         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
-                        let _ = save_recent_history(&self.cfg_path, &self.recent_history);
+                        if !self.migration_failed_read_only {
+                            let _ = save_recent_history(&self.cfg_path, &self.recent_history);
+                        }
                     }
                 }
                 AppEvent::LikesFailed { auth_gen, error } => {
@@ -1011,7 +1028,7 @@ impl MotlyApp {
                         self.drag_seek_secs = None;
                         self.last_media_playing = Some(true);
 
-                        if self.config.enable_playback_progress {
+                        if self.config.enable_playback_progress && !self.migration_failed_read_only {
                             let bytes = {
                                 let mut store =
                                     self.progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -1024,6 +1041,8 @@ impl MotlyApp {
                                 store.serialize_bytes().ok()
                             };
                             if let Some(bytes) = bytes {
+                                self.data_purged_clean = false;
+                                self.progress_saver.resume_writes();
                                 self.progress_saver.schedule(
                                     &self.rt,
                                     self.cfg_path.clone(),
@@ -1293,7 +1312,9 @@ impl MotlyApp {
             {
                 self.selected_playlist_id = None;
             }
-            clear_library_cache(&self.cfg_path);
+            if !self.migration_failed_read_only {
+                clear_library_cache_at(&self.paths.library_cache_path, &self.paths.config_path);
+            }
         }
         self.user = Some(user);
         self.persist_library_cache();

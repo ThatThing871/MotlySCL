@@ -135,7 +135,9 @@ impl MotlyApp {
         self.drag_seek_secs = None;
         self.last_media_playing = Some(true);
 
-        if self.config.enable_playback_progress {
+        if self.config.enable_playback_progress && !self.migration_failed_read_only {
+            self.data_purged_clean = false;
+            self.progress_saver.resume_writes();
             let bytes = {
                 let mut store = self.progress.lock().unwrap_or_else(|e| e.into_inner());
                 store.set_last_session(Some(track.clone()), start_offset_secs);
@@ -194,19 +196,31 @@ impl MotlyApp {
         let wrapped_track = should_log_wrapped.then(|| track.clone());
         record_recent_track(&mut self.recent_history, track);
         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+        if self.migration_failed_read_only {
+            return;
+        }
+        self.data_purged_clean = false;
         let _ = save_recent_history(&self.cfg_path, &self.recent_history);
         if let Some(wrapped_track) = wrapped_track {
             let cfg_path = self.cfg_path.clone();
+            let epoch = self.wrapped_write_epoch.clone();
+            let expected_epoch = epoch.load(Ordering::Acquire);
             self.rt.spawn_blocking(move || {
-                crate::wrapped::record_play_on_disk(&cfg_path, &wrapped_track);
+                crate::wrapped::record_play_on_disk_guarded(
+                    &cfg_path,
+                    &wrapped_track,
+                    &epoch,
+                    expected_epoch,
+                );
             });
         }
     }
 
     pub(super) fn persist_library_cache(&self) {
-        if self.user.is_none()
-            && self.config.oauth_token.is_none()
-            && self.config.oauth_session_id.is_none()
+        if self.migration_failed_read_only
+            || (self.user.is_none()
+                && self.config.oauth_token.is_none()
+                && self.config.oauth_session_id.is_none())
         {
             return;
         }
@@ -215,8 +229,8 @@ impl MotlyApp {
             .iter()
             .filter(|pl| !self.imported_playlists.iter().any(|ip| ip.id == pl.id))
             .collect();
-        let _ = save_library_cache_refs(
-            &self.cfg_path,
+        let _ = save_library_cache_refs_at(
+            &self.paths.library_cache_path,
             self.user.as_ref(),
             &self.likes_tracks,
             &sc_playlists,
@@ -380,6 +394,9 @@ impl MotlyApp {
     }
 
     pub(super) fn persist_window_geometry_on_exit(&mut self, window: &Window) {
+        if self.data_purged_clean || self.migration_failed_read_only {
+            return;
+        }
         let (final_size, final_max) = if self.miniplayer_mode {
             (self.prev_window_size, self.prev_window_maximized)
         } else {
@@ -784,7 +801,13 @@ impl MotlyApp {
             RemoveTrackTarget::RecentHistory(idx) => {
                 if idx < self.recent_history.len() {
                     let removed = self.recent_history.remove(idx);
-                    if let Err(e) = save_recent_history(&self.cfg_path, &self.recent_history) {
+                    if self.migration_failed_read_only {
+                        self.remember_removed_history_id(removed.id);
+                        shrink_excess_capacity(&mut self.recent_history);
+                        self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+                    } else if let Err(e) =
+                        save_recent_history(&self.cfg_path, &self.recent_history)
+                    {
                         self.recent_history.insert(idx, removed);
                         self.show_toast(ctx, ToastKind::Error, e);
                     } else {
@@ -829,7 +852,7 @@ impl MotlyApp {
                 if let Some(tid) = removed_tid.filter(|_| !imported_changed) {
                     self.record_hydrating_playlist_removal(playlist_id, tid);
                 }
-                if !imported_changed {
+                if !imported_changed || self.migration_failed_read_only {
                     return;
                 }
                 if let Err(e) = save_imported_playlists(&self.cfg_path, &self.imported_playlists) {
@@ -997,8 +1020,11 @@ impl MotlyApp {
         self.confirmed_like_rev = self.confirmed_like_rev.wrapping_add(1);
         self.likes_rev = self.likes_rev.wrapping_add(1);
         self.likes_filtered_cache = None;
+        if !self.migration_failed_read_only {
+            self.data_purged_clean = false;
+        }
         self.persist_library_cache();
-        if history_touched {
+        if history_touched && !self.migration_failed_read_only {
             let _ = save_recent_history(&self.cfg_path, &self.recent_history);
         }
         if let Some(uid) = self.user.as_ref().map(|u| u.id).filter(|_| is_own_profile) {

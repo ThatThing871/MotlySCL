@@ -6,11 +6,11 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{BassBoostConfig, SpaceReverbConfig};
 use crate::i18n::Language;
+use crate::paths::StorageMode;
 
 const DEFAULT_VOLUME: f32 = 0.75;
 const DEFAULT_CACHE_LIMIT_MB: u64 = 250;
@@ -430,6 +430,13 @@ struct PersistedSecretsCache {
     oauth_token: Option<([u8; 32], String)>,
     oauth_session_id: Option<([u8; 32], String)>,
     web_discover_token: Option<([u8; 32], String)>,
+    /// Protected credential envelopes that could not be decrypted in this session
+    /// (e.g. DPAPI Portable USB opened on another PC, or temporarily locked Linux keyring).
+    /// Re-emitted on unrelated config saves so original credentials are not destroyed;
+    /// cleared on explicit logout (`clear_all`) or when a new credential is written.
+    preserved_oauth_token: Option<String>,
+    preserved_oauth_session_id: Option<String>,
+    preserved_web_discover_token: Option<String>,
 }
 
 impl PersistedSecretsCache {
@@ -437,9 +444,7 @@ impl PersistedSecretsCache {
         let target = dir.map(Path::to_path_buf);
         if self.cfg_dir != target {
             self.cfg_dir = target;
-            self.oauth_token = None;
-            self.oauth_session_id = None;
-            self.web_discover_token = None;
+            self.clear_all();
         }
     }
 
@@ -452,10 +457,31 @@ impl PersistedSecretsCache {
         }
     }
 
+    fn preserved_slot(&self, slot: &str) -> Option<&str> {
+        match slot {
+            "oauth_token" => self.preserved_oauth_token.as_deref(),
+            "oauth_session_id" => self.preserved_oauth_session_id.as_deref(),
+            "web_discover_token" => self.preserved_web_discover_token.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn preserved_slot_mut(&mut self, slot: &str) -> Option<&mut Option<String>> {
+        match slot {
+            "oauth_token" => Some(&mut self.preserved_oauth_token),
+            "oauth_session_id" => Some(&mut self.preserved_oauth_session_id),
+            "web_discover_token" => Some(&mut self.preserved_web_discover_token),
+            _ => None,
+        }
+    }
+
     fn clear_all(&mut self) {
         self.oauth_token = None;
         self.oauth_session_id = None;
         self.web_discover_token = None;
+        self.preserved_oauth_token = None;
+        self.preserved_oauth_session_id = None;
+        self.preserved_web_discover_token = None;
     }
 }
 
@@ -484,6 +510,12 @@ pub struct AppConfig {
     /// so later UI saves refuse to overwrite the original profile with defaults.
     #[serde(skip)]
     read_only_rejected_path: Option<PathBuf>,
+    /// Set during `hydrate` when one or more persisted encrypted secrets (`dpapi:v1:` /
+    /// `local:v1:` / `secret-service:v1:`) could not be unlocked (e.g., Portable USB moved
+    /// to a different Windows machine), so the UI can notify the user cleanly while keeping
+    /// every non-secret setting intact.
+    #[serde(skip)]
+    pub unreadable_secrets: bool,
     #[serde(default)]
     pub oauth_api_host: Option<String>,
     /// Optional user-configured self-hosted `motly-auth-api` HTTPS origin
@@ -746,6 +778,7 @@ impl Default for AppConfig {
             web_discover_token: None,
             persisted_secrets: Arc::new(Mutex::new(PersistedSecretsCache::default())),
             read_only_rejected_path: None,
+            unreadable_secrets: false,
             oauth_api_host: None,
             custom_oauth_api_host: None,
             client_id: None,
@@ -983,212 +1016,35 @@ pub fn normalize_oauth_token(raw: &str) -> Option<String> {
     }
 }
 
-/// Resolves the config file path and audio cache directory.
-/// Supports portable mode when `config.json` already exists beside the executable.
+/// Resolves the config file path and audio cache directory (compatibility wrapper over
+/// [`crate::paths::resolve_default_app_paths`]).
+#[allow(dead_code)]
 pub fn resolve_app_paths() -> (PathBuf, PathBuf) {
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let portable_cfg = exe_dir.join("config.json");
-            if portable_cfg.exists() {
-                let cache_dir = exe_dir.join("cache").join("audio");
-                return (portable_cfg, cache_dir);
-            }
-        }
-    }
-
-    // CoreFoundation–style bundle identifiers per platform: macOS keeps its
-    // files under `~/Library/Application Support/org.motlysuana.MotlySCL`.
-    #[cfg(target_os = "macos")]
-    let dirs = ProjectDirs::from("org", "motlysuana", "MotlySCL");
-    #[cfg(not(target_os = "macos"))]
-    let dirs = ProjectDirs::from("com", "MotlySCL", "MotlySCL");
-
-    if let Some(proj) = dirs {
-        let cfg = proj.config_dir().join("config.json");
-        let cache = proj.cache_dir().join("audio");
-        #[cfg(target_os = "macos")]
-        if !cfg.exists() {
-            if let Some(legacy_proj) = ProjectDirs::from("com", "MotlySCL", "MotlySCL") {
-                migrate_legacy_config(&legacy_proj.config_dir().join("config.json"), &cfg);
-            }
-        }
-        return (cfg, cache);
-    }
-
-    (
-        PathBuf::from("config.json"),
-        std::env::temp_dir().join("MotlySCL").join("audio"),
-    )
+    let paths = crate::paths::resolve_default_app_paths();
+    (paths.config_path, paths.audio_cache_dir)
 }
 
-#[cfg(target_os = "macos")]
-fn zeroize_secret_bytes(buf: &mut [u8]) {
-    use std::sync::atomic::{Ordering, compiler_fence};
-
-    for byte in buf.iter_mut() {
-        // SAFETY: `byte` points to initialized, exclusively owned memory in `buf`.
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
-/// Carries a pre-rename macOS config directory over to the current bundle id.
-///
-/// Copies `config.json` and, first, the `secrets.key` that decrypts the
-/// `local:v1:` envelopes inside it. Both copies create missing parent
-/// directories and publish via a `0600` temp file + `hard_link` so concurrent
-/// launches cannot overwrite each other. When the key cannot be carried over
-/// the migration stops before touching either file, so the next launch retries
-/// instead of leaving a config whose credentials can never be opened.
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 fn migrate_legacy_config(legacy_cfg: &Path, new_cfg: &Path) {
-    let Ok(raw) = fs::read(legacy_cfg) else {
-        return;
-    };
-    let (Some(legacy_dir), Some(new_dir)) = (legacy_cfg.parent(), new_cfg.parent()) else {
-        return;
-    };
-
-    let legacy_key = legacy_dir.join("secrets.key");
-    let new_key = new_dir.join("secrets.key");
-    if legacy_key.exists() && !new_key.exists() {
-        let Ok(mut key) = fs::read(&legacy_key) else {
-            return;
-        };
-        let copy_res = write_new_private_file(&new_key, &key);
-        zeroize_secret_bytes(&mut key);
-        if matches!(&copy_res, Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists) {
-            return;
-        }
-    }
-
-    if write_new_private_file(new_cfg, &raw).is_err() {
-        return;
-    }
-    scrub_plaintext_credentials(legacy_cfg);
-    // Carry over local history and imported playlists if not yet present in the new dir.
-    for sidecar in ["recent_history.json", "imported_playlists.json"] {
-        let src = legacy_dir.join(sidecar);
-        let dst = new_dir.join(sidecar);
-        if src.exists() && !dst.exists() {
-            if let Ok(bytes) = fs::read(&src) {
-                let _ = write_new_private_file(&dst, &bytes);
-            }
-        }
-    }
-}
-
-/// Creates a `0600` file atomically via temp file + `hard_link`, creating
-/// missing parent directories first and retrying staging-name collisions so
-/// `AlreadyExists` strictly reports a pre-existing destination file.
-#[cfg(target_os = "macos")]
-fn write_new_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind, Write};
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    const MAX_STAGING_ATTEMPTS: usize = 32;
-    static NEW_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent {
-        fs::create_dir_all(dir)?;
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-
-    let mut staged = None;
-    for _ in 0..MAX_STAGING_ATTEMPTS {
-        let seq = NEW_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
-        let tmp_path = match parent {
-            Some(dir) => dir.join(tmp_name),
-            None => PathBuf::from(tmp_name),
-        };
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)
-        {
-            Ok(file) => {
-                staged = Some((tmp_path, file));
-                break;
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-
-    let Some((tmp_path, mut file)) = staged else {
-        return Err(Error::other(format!(
-            "failed to allocate unique staging file for {}",
-            path.display()
-        )));
-    };
-
-    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    let link_res = fs::hard_link(&tmp_path, path);
-    let _ = fs::remove_file(&tmp_path);
-    link_res
-}
-
-/// Blanks `oauth_token` / `oauth_session_id` in the superseded config so the
-/// plaintext original does not outlive the migration (CWE-312). Non-secret
-/// settings stay behind as a backup.
-#[cfg(target_os = "macos")]
-fn scrub_plaintext_credentials(path: &Path) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
-    };
-    // `load_from` tolerates a UTF-8 BOM; the scrubber has to as well, otherwise a
-    // BOM-prefixed legacy file silently keeps its plaintext credentials.
-    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return;
-    };
-    let Some(object) = value.as_object_mut() else {
-        return;
-    };
-    let mut touched = false;
-    for field in ["oauth_token", "oauth_session_id", "web_discover_token"] {
-        if let Some(slot) = object.get_mut(field) {
-            if !slot.is_null() {
-                *slot = serde_json::Value::Null;
-                touched = true;
-            }
-        }
-    }
-    if touched {
-        if let Ok(bytes) = serde_json::to_vec_pretty(&value) {
-            let _ = write_atomic_private(path, &bytes, false);
-        }
-    }
+    let _ = crate::migration::migrate_macos_legacy_config(legacy_cfg, new_cfg);
 }
 
 /// Path of the per-user key that protects credentials at rest on macOS (and on Linux
-/// when no unlocked Secret Service daemon is available). Sits next to `config.json` (`0600`).
+/// when Portable mode is active or no unlocked Secret Service daemon is available).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn secret_key_path() -> PathBuf {
-    let (cfg, _) = resolve_app_paths();
-    cfg.parent()
-        .map(|dir| dir.join("secrets.key"))
-        .unwrap_or_else(|| PathBuf::from("secrets.key"))
+    let paths = crate::paths::resolve_default_app_paths();
+    paths.data_dir.join("secrets.key")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unprotect_optional_secret<F>(
+    mode: StorageMode,
     slot: &str,
     raw: Option<String>,
     normalize: F,
     needs_migration: &mut bool,
+    unreadable_secrets: &mut bool,
     cfg_dir: Option<&Path>,
     cache: &Mutex<PersistedSecretsCache>,
 ) -> Option<String>
@@ -1201,7 +1057,14 @@ where
         return None;
     }
     if crate::platform::secrets::is_protected_secret(trimmed) {
-        let Ok(plain) = crate::platform::secrets::unprotect_secret_at(trimmed, cfg_dir) else {
+        let Ok(plain) = crate::platform::secrets::unprotect_secret_for(mode, trimmed, cfg_dir)
+        else {
+            *unreadable_secrets = true;
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.reset_for_dir(cfg_dir);
+            if let Some(preserved) = guard.preserved_slot_mut(slot) {
+                *preserved = Some(trimmed.to_string());
+            }
             return None;
         };
         let normalized = normalize(&plain)?;
@@ -1209,6 +1072,9 @@ where
         guard.reset_for_dir(cfg_dir);
         if let Some(entry) = guard.slot_mut(slot) {
             *entry = Some((secret_sha256(&normalized), trimmed.to_string()));
+        }
+        if let Some(preserved) = guard.preserved_slot_mut(slot) {
+            *preserved = None;
         }
         Some(normalized)
     } else {
@@ -1225,6 +1091,7 @@ where
 }
 
 fn protect_optional_secret(
+    mode: StorageMode,
     slot: &str,
     val: &mut Option<String>,
     cfg_dir: Option<&Path>,
@@ -1254,7 +1121,7 @@ fn protect_optional_secret(
                 }
             }
             *wrote_secret = true;
-            match crate::platform::secrets::protect_secret_at(slot, plain, cfg_dir) {
+            match crate::platform::secrets::protect_secret_for(mode, slot, plain, cfg_dir) {
                 Ok(envelope) => {
                     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
                     guard.reset_for_dir(cfg_dir);
@@ -1264,6 +1131,9 @@ fn protect_optional_secret(
                         } else {
                             *entry = None;
                         }
+                    }
+                    if let Some(preserved) = guard.preserved_slot_mut(slot) {
+                        *preserved = None;
                     }
                     *val = Some(envelope);
                     return Ok(None);
@@ -1284,6 +1154,13 @@ fn protect_optional_secret(
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = guard.slot_mut(slot) {
         *entry = None;
+    }
+    if guard.cfg_dir.as_deref() == cfg_dir {
+        if let Some(preserved) = guard.preserved_slot(slot) {
+            if crate::platform::secrets::is_protected_secret(preserved) {
+                *val = Some(preserved.to_string());
+            }
+        }
     }
     Ok(None)
 }
@@ -1327,7 +1204,12 @@ impl AppConfig {
         Ok(cfg)
     }
 
+    #[allow(dead_code)]
     pub fn load_from(path: &Path) -> Self {
+        Self::load_from_with_mode(path, StorageMode::Installed)
+    }
+
+    pub fn load_from_with_mode(path: &Path, mode: StorageMode) -> Self {
         let raw = match read_file_to_string_bounded(path, MAX_SMALL_JSON_BYTES) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
@@ -1338,7 +1220,7 @@ impl AppConfig {
                 if !bad.exists() {
                     let _ = copy_private_file_opts(path, &bad, false);
                 }
-                let mut fallback = Self::hydrate(Self::default(), path);
+                let mut fallback = Self::hydrate(Self::default(), path, mode);
                 fallback.read_only_rejected_path = Some(path.to_path_buf());
                 return fallback;
             }
@@ -1348,14 +1230,46 @@ impl AppConfig {
         // whole config parse-fail back to defaults.
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
         match Self::parse_from_str(raw) {
-            Ok(cfg) => Self::hydrate(cfg, path),
+            Ok(cfg) => Self::hydrate(cfg, path, mode),
             Err(_) => {
                 // Keep the damaged file for manual recovery; parsing it to
                 // defaults and saving would destroy the user's settings.
                 let _ = copy_private_file_opts(path, &path.with_extension("json.bad"), false);
-                Self::hydrate(Self::default(), path)
+                Self::hydrate(Self::default(), path, mode)
             }
         }
+    }
+
+    /// Locks `path` as read-only for this session (used when startup migration fails so
+    /// defaults/window-geometry saves never overwrite the destination and block future retries).
+    pub fn lock_read_only(&mut self, path: PathBuf) {
+        self.read_only_rejected_path = Some(path);
+    }
+
+    /// Returns `true` if any cached persisted credential envelope uses Linux Secret Service
+    /// (`secret-service:v1:`), helping Factory Reset distinguish an unused/absent daemon
+    /// (minimal WM fallback to `local:v1:`) from a genuine Secret Service cleanup failure.
+    pub fn any_persisted_secret_uses_secret_service(&self) -> bool {
+        let g = self
+            .persisted_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let is_ss = |entry: &Option<([u8; 32], String)>| {
+            entry
+                .as_ref()
+                .is_some_and(|(_, env)| env.starts_with("secret-service:v1:"))
+        };
+        let is_preserved_ss = |entry: &Option<String>| {
+            entry
+                .as_deref()
+                .is_some_and(|env| env.starts_with("secret-service:v1:"))
+        };
+        is_ss(&g.oauth_token)
+            || is_ss(&g.oauth_session_id)
+            || is_ss(&g.web_discover_token)
+            || is_preserved_ss(&g.preserved_oauth_token)
+            || is_preserved_ss(&g.preserved_oauth_session_id)
+            || is_preserved_ss(&g.preserved_web_discover_token)
     }
 
     /// Forces the next `save_to()` call to re-protect every non-empty credential slot.
@@ -1366,18 +1280,22 @@ impl AppConfig {
             .clear_all();
     }
 
-    fn hydrate(mut cfg: Self, path: &Path) -> Self {
+    fn hydrate(mut cfg: Self, path: &Path, mode: StorageMode) -> Self {
         let mut needs_secret_migration = false;
+        let mut unreadable_secrets = false;
         let cfg_dir = path.parent();
         cfg.oauth_token = unprotect_optional_secret(
+            mode,
             "oauth_token",
             cfg.oauth_token.take(),
             normalize_oauth_token,
             &mut needs_secret_migration,
+            &mut unreadable_secrets,
             cfg_dir,
             &cfg.persisted_secrets,
         );
         cfg.oauth_session_id = unprotect_optional_secret(
+            mode,
             "oauth_session_id",
             cfg.oauth_session_id.take(),
             |s| {
@@ -1389,17 +1307,21 @@ impl AppConfig {
                 }
             },
             &mut needs_secret_migration,
+            &mut unreadable_secrets,
             cfg_dir,
             &cfg.persisted_secrets,
         );
         cfg.web_discover_token = unprotect_optional_secret(
+            mode,
             "web_discover_token",
             cfg.web_discover_token.take(),
             normalize_oauth_token,
             &mut needs_secret_migration,
+            &mut unreadable_secrets,
             cfg_dir,
             &cfg.persisted_secrets,
         );
+        cfg.unreadable_secrets = unreadable_secrets;
         cfg.custom_oauth_api_host = cfg
             .custom_oauth_api_host
             .as_deref()
@@ -1467,14 +1389,14 @@ impl AppConfig {
         }
         if needs_secret_migration {
             // Never copy plaintext credentials into `config.json.bak` during migration.
-            if cfg.save_to_inner(path, false).is_err() && cfg!(target_os = "linux") {
+            if cfg.save_to_inner(path, false, mode).is_err() && cfg!(target_os = "linux") {
                 // Keep the active in-memory session, but never leave a legacy plaintext token
                 // on disk when Secret Service is unavailable during migration.
                 let mut sanitized = cfg.clone();
                 sanitized.oauth_token = None;
                 sanitized.oauth_session_id = None;
                 sanitized.web_discover_token = None;
-                let _ = sanitized.save_to_inner(path, false);
+                let _ = sanitized.save_to_inner(path, false, mode);
             }
             let _ = fs::remove_file(path.with_extension("json.bak"));
         }
@@ -1493,11 +1415,25 @@ impl AppConfig {
     ///   credentials could not be protected (e.g. no Secret Service on Linux),
     ///   so they were left out and the user will be signed out next launch.
     /// - `Err` when the config file itself could not be written.
+    #[allow(dead_code)]
     pub fn save_to(&self, path: &Path) -> Result<Option<String>, String> {
-        self.save_to_inner(path, true)
+        self.save_to_with_mode(path, StorageMode::Installed)
     }
 
-    fn save_to_inner(&self, path: &Path, keep_backup: bool) -> Result<Option<String>, String> {
+    pub fn save_to_with_mode(
+        &self,
+        path: &Path,
+        mode: StorageMode,
+    ) -> Result<Option<String>, String> {
+        self.save_to_inner(path, true, mode)
+    }
+
+    fn save_to_inner(
+        &self,
+        path: &Path,
+        keep_backup: bool,
+        mode: StorageMode,
+    ) -> Result<Option<String>, String> {
         if self.read_only_rejected_path.as_deref() == Some(path) {
             return Err(format!(
                 "Existing {} was rejected on load (exceeds {MAX_SMALL_JSON_BYTES}-byte safety cap or invalid UTF-8); preserving file without overwriting",
@@ -1524,6 +1460,7 @@ impl AppConfig {
         let mut warnings: Vec<String> = Vec::new();
         let mut wrote_secret = false;
         if let Some(warning) = protect_optional_secret(
+            mode,
             "oauth_token",
             &mut persisted.oauth_token,
             cfg_dir,
@@ -1533,6 +1470,7 @@ impl AppConfig {
             warnings.push(warning);
         }
         if let Some(warning) = protect_optional_secret(
+            mode,
             "oauth_session_id",
             &mut persisted.oauth_session_id,
             cfg_dir,
@@ -1542,6 +1480,7 @@ impl AppConfig {
             warnings.push(warning);
         }
         if let Some(warning) = protect_optional_secret(
+            mode,
             "web_discover_token",
             &mut persisted.web_discover_token,
             cfg_dir,
@@ -2683,6 +2622,91 @@ mod tests {
         // Even a fresh AppConfig::default() must not clobber an existing oversized config.json.
         assert!(AppConfig::default().save_to(&cfg_path).is_err());
         assert_eq!(fs::metadata(&cfg_path).unwrap().len(), oversized_len as u64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_mode_roundtrip_and_unreadable_secret_flag_preserve_settings() {
+        use crate::paths::StorageMode;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "motly_portable_cfg_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // 1. Portable save + reload roundtrip preserves token & settings cleanly.
+        let cfg = AppConfig {
+            volume: 0.42,
+            language: Language::Vietnamese,
+            oauth_token: Some("2-portable-roundtrip-token".to_string()),
+            ..AppConfig::default()
+        };
+        let warn = cfg
+            .save_to_with_mode(&cfg_path, StorageMode::Portable)
+            .expect("portable save");
+        assert!(warn.is_none());
+
+        let reloaded = AppConfig::load_from_with_mode(&cfg_path, StorageMode::Portable);
+        assert!(!reloaded.unreadable_secrets);
+        assert_eq!(
+            reloaded.oauth_token.as_deref(),
+            Some("2-portable-roundtrip-token")
+        );
+        assert!((reloaded.volume - 0.42).abs() < 1e-4);
+        assert_eq!(reloaded.language, Language::Vietnamese);
+
+        // 2. Foreign/corrupt protected envelope (e.g. DPAPI token moved to another Windows PC)
+        //    sets `unreadable_secrets = true`, preserves the original envelope across unrelated
+        //    saves (e.g. volume / window geometry on exit), and removes it only on explicit logout.
+        fs::write(
+            &cfg_path,
+            r#"{"volume":0.33,"language":"german","oauth_token":"dpapi:v1:!!!not-valid-on-this-pc!!!"}"#,
+        )
+        .unwrap();
+        let mut foreign = AppConfig::load_from_with_mode(&cfg_path, StorageMode::Portable);
+        assert!(foreign.unreadable_secrets);
+        assert!(foreign.oauth_token.is_none());
+        assert!((foreign.volume - 0.33).abs() < 1e-4);
+        assert_eq!(foreign.language, Language::German);
+
+        foreign.volume = 0.77;
+        foreign
+            .save_to_with_mode(&cfg_path, StorageMode::Portable)
+            .expect("save unrelated settings");
+        let after_save = fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            after_save.contains("dpapi:v1:!!!not-valid-on-this-pc!!!"),
+            "unrelated save must preserve unreadable protected envelope"
+        );
+        assert!(after_save.contains("0.77"));
+
+        // Replacing credentials via a fresh browser OAuth login (`invalidate_secrets_cache` +
+        // setting `oauth_session_id`) drops the old unreadable `oauth_token` envelope instead of
+        // resurrecting it alongside the new session.
+        foreign.invalidate_secrets_cache();
+        foreign.oauth_token = None;
+        foreign.oauth_session_id = Some("new-browser-session-id".to_string());
+        foreign
+            .save_to_with_mode(&cfg_path, StorageMode::Portable)
+            .expect("save after browser login");
+        let after_browser_login = fs::read_to_string(&cfg_path).unwrap();
+        assert!(!after_browser_login.contains("dpapi:v1:!!!not-valid-on-this-pc!!!"));
+        assert!(after_browser_login.contains("oauth_session_id"));
+
+        // Unreadable `secret-service:v1:` envelope is also detected by reset check.
+        fs::write(
+            &cfg_path,
+            r#"{"volume":0.5,"oauth_token":"secret-service:v1:oauth_token"}"#,
+        )
+        .unwrap();
+        let locked_ss = AppConfig::load_from_with_mode(&cfg_path, StorageMode::Portable);
+        assert!(locked_ss.unreadable_secrets);
+        assert!(locked_ss.any_persisted_secret_uses_secret_service());
 
         let _ = fs::remove_dir_all(&dir);
     }

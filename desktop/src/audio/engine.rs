@@ -1354,6 +1354,12 @@ impl AudioEngine {
         self.cache.clear(self.active_track_id())
     }
 
+    /// Invalidates cached byte-count estimates after an external allowlisted purge
+    /// without enumerating or deleting files via [`AudioCache::clear`].
+    pub fn reset_cache_stats(&self) {
+        self.cache.reset_estimated_bytes();
+    }
+
     #[allow(dead_code)]
     pub fn selected_device(&self) -> Option<String> {
         lock_unpoisoned(&self.selected_device).clone()

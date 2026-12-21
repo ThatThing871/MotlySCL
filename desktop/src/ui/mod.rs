@@ -36,7 +36,7 @@ pub mod widgets;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -80,11 +80,15 @@ use crate::i18n::{
     playback_failed_toast, signed_in_oauth_toast, signed_in_toast, skipped_unplayable_track_toast,
     tr, update_available_label, wrapped_export_failed_toast, wrapped_export_saved_toast,
 };
-use crate::library_cache::{clear_library_cache, load_library_cache, save_library_cache_refs};
+use crate::library_cache::{
+    clear_library_cache_at, load_library_cache_at, save_library_cache_refs_at,
+};
+use crate::migration::MigrationOutcome;
 use crate::models::{
     AppEvent, LoginBrowserTab, NavTab, Playlist, ProfileTab, ProfileTrackListKind, RepeatMode,
     SearchMode, SettingsTab, StreamQuality, Toast, ToastKind, Track, User, UserProfile,
 };
+use crate::paths::AppPaths;
 use crate::platform::{NativeApp, TrayAction, TrayController};
 use crate::playback_progress::{
     PlaybackProgressStore, ProgressDiskSaver, MIN_SAVE_POSITION_SECS,
@@ -102,8 +106,8 @@ use crate::ui::main_view::{
 use crate::ui::miniplayer::{render_miniplayer, MiniplayerLayout, MiniplayerProps};
 use crate::ui::overlays::{
     render_bookmarks_popover, render_cast_popover, render_queue_drawer, render_quick_audio_popover,
-    render_shortcuts_modal, BookmarksPopoverProps, BookmarksPopoverState, CastPopoverProps,
-    QueueDrawerProps, QuickAudioProps,
+    render_reset_data_modal, render_shortcuts_modal, BookmarksPopoverProps, BookmarksPopoverState,
+    CastPopoverProps, QueueDrawerProps, QuickAudioProps, ResetDataModalAction,
 };
 use crate::ui::player_bar::{render_player_bar, PlayerBarProps};
 use crate::ui::sidebar::{render_sidebar, SidebarProps};
@@ -137,8 +141,10 @@ pub(super) struct PendingLikeToggle {
 pub struct MotlyApp {
     rt: tokio::runtime::Handle,
     egui_ctx: egui::Context,
+    paths: AppPaths,
     cfg_path: PathBuf,
     cfg_path_str: String,
+    data_dir_str: String,
     cache_dir_str: String,
     crash_log_path_str: String,
     config: AppConfig,
@@ -339,6 +345,20 @@ pub struct MotlyApp {
     shortcuts_open: bool,
     changelog_open: bool,
     changelog_state: changelog_modal::ChangelogModalState,
+    reset_modal_open: bool,
+    /// Set after Factory Reset / Delete All Data so exiting immediately does not recreate
+    /// `config.json` or `playback_progress.json` on disk. Cleared as soon as the user saves
+    /// new settings or plays a track.
+    data_purged_clean: bool,
+    /// Set when startup legacy migration failed: keeps the recovery session read-only so
+    /// default settings/geometry saves never overwrite the destination and block future retries.
+    migration_failed_read_only: bool,
+    /// Set when a prior Factory Reset failed to delete credentials from Linux Secret Service so
+    /// retrying Reset keeps requiring backend deletion even after `config.json` was removed.
+    pending_secret_service_reset: bool,
+    /// Monotonic epoch bumped under `wrapped_io_lock()` during Factory Reset to fence any
+    /// already-queued `listening_stats.json` background writes.
+    wrapped_write_epoch: Arc<AtomicU64>,
     url_resolve_busy: bool,
     url_resolve_gen: u64,
     wrapped_export_busy: bool,
@@ -411,12 +431,18 @@ impl MotlyApp {
         wake_tray: crate::platform::TrayWakeFn,
         sync_tray: crate::platform::TraySyncFn,
         rt: tokio::runtime::Handle,
-        cfg_path: PathBuf,
-        cache_dir: PathBuf,
-        crash_log_path: PathBuf,
-        config: AppConfig,
+        paths: AppPaths,
+        migration_outcome: MigrationOutcome,
+        mut config: AppConfig,
     ) -> Self {
         apply_theme(egui_ctx);
+        let cfg_path = paths.config_path.clone();
+        let cache_dir = paths.audio_cache_dir.clone();
+        let crash_log_path = paths.crash_log_path.clone();
+        let migration_failed_read_only = matches!(migration_outcome, MigrationOutcome::Failed { .. });
+        if migration_failed_read_only {
+            config.lock_read_only(cfg_path.clone());
+        }
 
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let (media_tx, media_rx) = crossbeam_channel::unbounded();
@@ -558,6 +584,9 @@ impl MotlyApp {
         }
         let progress = Arc::new(Mutex::new(initial_progress));
         let progress_saver = ProgressDiskSaver::default();
+        if migration_failed_read_only {
+            progress_saver.begin_quiesce_and_drain();
+        }
 
         let headless = HeadlessController::spawn(
             rt.clone(),
@@ -598,13 +627,16 @@ impl MotlyApp {
         let initial_accent = resolve_accent(config.accent_mode, None);
         set_backdrop_effects_enabled(config.enable_backdrop_effects);
         glass_gl::set_shader_enabled(config.enable_liquid_glass_shader);
-        let (imported_playlists, imported_playlists_read_only) =
+        let (imported_playlists, imported_playlists_read_only) = if migration_failed_read_only {
+            (Vec::new(), true)
+        } else {
             match load_imported_playlists(&cfg_path) {
                 Ok(list) => (list, false),
                 Err(_) => (Vec::new(), true),
-            };
+            }
+        };
         let cached_library = if has_saved_token {
-            load_library_cache(&cfg_path)
+            load_library_cache_at(&paths.library_cache_path, &cfg_path)
         } else {
             None
         };
@@ -619,6 +651,7 @@ impl MotlyApp {
         let recent_history = load_recent_history(&cfg_path);
         let default_recent_tab = !recent_history.is_empty();
         let cfg_path_str = cfg_path.display().to_string();
+        let data_dir_str = paths.data_dir.display().to_string();
         let cache_dir_str = cache_dir.display().to_string();
         let crash_log_path_str = crash_log_path.display().to_string();
 
@@ -632,8 +665,10 @@ impl MotlyApp {
         let mut app = Self {
             rt,
             egui_ctx: egui_ctx.clone(),
+            paths,
             cfg_path,
             cfg_path_str,
+            data_dir_str,
             cache_dir_str,
             crash_log_path_str,
             config,
@@ -814,6 +849,11 @@ impl MotlyApp {
             shortcuts_open: false,
             changelog_open: false,
             changelog_state: changelog_modal::ChangelogModalState::default(),
+            reset_modal_open: false,
+            data_purged_clean: false,
+            migration_failed_read_only,
+            pending_secret_service_reset: false,
+            wrapped_write_epoch: Arc::new(AtomicU64::new(0)),
             url_resolve_busy: false,
             url_resolve_gen: 0,
             wrapped_export_busy: false,
@@ -942,6 +982,19 @@ impl MotlyApp {
                 app.config.last_seen_version.as_deref(),
             );
             app.changelog_open = true;
+        }
+
+        if !is_demo {
+            let s = tr(app.config.language);
+            if let MigrationOutcome::Failed { log_path, .. } = migration_outcome {
+                app.show_toast(
+                    egui_ctx,
+                    ToastKind::Error,
+                    format!("{} ({})", s.toast_migration_failed, log_path.display()),
+                );
+            } else if app.config.unreadable_secrets {
+                app.show_toast(egui_ctx, ToastKind::Info, s.toast_unreadable_secrets);
+            }
         }
 
         app
@@ -1105,6 +1158,9 @@ impl MotlyApp {
             self.remember_removed_history_id(t.id);
         }
         self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+        if self.migration_failed_read_only {
+            return;
+        }
         let _ = save_recent_history(&self.cfg_path, &self.recent_history);
         let cfg_path = self.cfg_path.clone();
         self.rt.spawn_blocking(move || {
@@ -1134,6 +1190,7 @@ impl MotlyApp {
         self.close_bookmarks_popover();
         self.shortcuts_open = false;
         self.changelog_open = false;
+        self.reset_modal_open = false;
         self.update_status_msg = None;
         self.toast = None;
         self.likes_filtered_cache = None;
@@ -1217,9 +1274,19 @@ impl MotlyApp {
     }
 
     fn save_config(&mut self) {
+        if self.migration_failed_read_only {
+            let ctx = self.egui_ctx.clone();
+            let msg = tr(self.config.language).toast_migration_failed;
+            self.show_toast(&ctx, ToastKind::Error, msg);
+            return;
+        }
+        self.data_purged_clean = false;
         let ctx = self.egui_ctx.clone();
         let signed_in = self.config.oauth_token.is_some() || self.config.oauth_session_id.is_some();
-        match self.config.save_to(&self.cfg_path) {
+        match self
+            .config
+            .save_to_with_mode(&self.cfg_path, self.paths.mode)
+        {
             Ok(None) => {
                 // Clean save: credentials persisted, clear any prior warning state.
                 self.secret_store_warned = false;
@@ -1328,7 +1395,10 @@ impl MotlyApp {
             .bookmarks
             .import_tracklist(track_id, raw, duration_secs);
         if count > 0 {
-            let _ = self.bookmarks.save(&self.cfg_path);
+            if !self.migration_failed_read_only {
+                self.data_purged_clean = false;
+                let _ = self.bookmarks.save(&self.cfg_path);
+            }
             let msg = bookmarks_imported_toast(self.config.language, count);
             self.show_toast(ctx, ToastKind::Success, msg);
         } else {
@@ -1407,6 +1477,11 @@ impl MotlyApp {
             }
         };
         if let Some(bytes) = bytes_to_save {
+            if self.migration_failed_read_only {
+                return;
+            }
+            self.data_purged_clean = false;
+            self.progress_saver.resume_writes();
             self.progress_saver
                 .schedule(&self.rt, self.cfg_path.clone(), bytes, durable_fsync);
         }
@@ -1432,7 +1507,10 @@ impl MotlyApp {
     }
 
     fn flush_progress_sync_on_exit(&mut self) {
-        if !self.config.enable_playback_progress {
+        if self.data_purged_clean
+            || self.migration_failed_read_only
+            || !self.config.enable_playback_progress
+        {
             return;
         }
         let snap = self.audio.snapshot();
@@ -1890,8 +1968,10 @@ impl NativeApp for MotlyApp {
     }
 
     fn on_exit(&mut self, window: &Window) {
-        self.persist_window_geometry_on_exit(window);
-        self.flush_progress_sync_on_exit();
+        if !self.data_purged_clean && !self.migration_failed_read_only {
+            self.persist_window_geometry_on_exit(window);
+            self.flush_progress_sync_on_exit();
+        }
         self.presence.shutdown();
         self.audio.stop();
         #[cfg(target_os = "macos")]
@@ -2051,7 +2131,9 @@ impl NativeApp for MotlyApp {
             {
                 self.toggle_miniplayer(ctx, window);
             } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.changelog_open {
+                if self.reset_modal_open {
+                    self.reset_modal_open = false;
+                } else if self.changelog_open {
                     self.dismiss_changelog_modal();
                 } else if self.shortcuts_open {
                     self.shortcuts_open = false;
@@ -2595,8 +2677,10 @@ impl NativeApp for MotlyApp {
                 cache_bytes: self.cache_bytes,
                 cache_tracks: self.cache_tracks,
                 cfg_path: &self.cfg_path_str,
+                data_dir: &self.data_dir_str,
                 cache_path: &self.cache_dir_str,
                 crash_log_path: &self.crash_log_path_str,
+                storage_mode: self.paths.mode,
                 current_track: current_track_cloned.as_ref(),
                 current_quality: self.current_quality,
                 snap: &snap,
@@ -3197,25 +3281,37 @@ impl NativeApp for MotlyApp {
         }
         if st.open_shortcuts {
             self.changelog_open = false;
+            self.reset_modal_open = false;
             self.shortcuts_open = true;
         }
         if st.open_changelog {
             self.shortcuts_open = false;
+            self.reset_modal_open = false;
             self.changelog_state = changelog_modal::ChangelogModalState::for_manual_open(
                 self.config.last_seen_version.as_deref(),
             );
             self.changelog_open = true;
         }
+        if st.open_reset_modal {
+            self.shortcuts_open = false;
+            self.changelog_open = false;
+            self.reset_modal_open = true;
+        }
         if (st.export_wrapped || main_action.export_wrapped) && !self.wrapped_export_busy {
             self.wrapped_export_busy = true;
+            let storage_mode = self.paths.mode;
             let cfg_path = self.cfg_path.clone();
             let history = self.recent_history.clone();
             let username = self.user.as_ref().map(|u| u.username.clone());
             let tx = self.event_tx.clone();
             let wake = self.wake_ui_closure();
             self.rt.spawn_blocking(move || {
-                let res =
-                    crate::wrapped::export_wrapped_png(&cfg_path, &history, username.as_deref());
+                let res = crate::wrapped::export_wrapped_png_for(
+                    storage_mode,
+                    &cfg_path,
+                    &history,
+                    username.as_deref(),
+                );
                 let _ = tx.send(AppEvent::WrappedExported(res));
                 wake();
             });
@@ -3533,7 +3629,10 @@ impl NativeApp for MotlyApp {
                             .bookmarks
                             .add_or_update(track.id, start_s, end_s, &raw_label, dur_opt)
                         {
-                            let _ = self.bookmarks.save(&self.cfg_path);
+                            if !self.migration_failed_read_only {
+                                self.data_purged_clean = false;
+                                let _ = self.bookmarks.save(&self.cfg_path);
+                            }
                             self.bookmarks_ui.label_input.clear();
                             let msg = tr(self.config.language).bookmarks_toast_saved;
                             self.show_toast(ctx, ToastKind::Success, msg);
@@ -3565,17 +3664,26 @@ impl NativeApp for MotlyApp {
                 }
             }
             if let Some((time_ms, new_label)) = bm_act.rename {
-                if self.bookmarks.rename_by_time(track.id, time_ms, &new_label) {
+                if self.bookmarks.rename_by_time(track.id, time_ms, &new_label)
+                    && !self.migration_failed_read_only
+                {
+                    self.data_purged_clean = false;
                     let _ = self.bookmarks.save(&self.cfg_path);
                 }
             }
             if let Some(time_ms) = bm_act.remove_time_ms {
-                if self.bookmarks.remove_by_time(track.id, time_ms) {
+                if self.bookmarks.remove_by_time(track.id, time_ms)
+                    && !self.migration_failed_read_only
+                {
+                    self.data_purged_clean = false;
                     let _ = self.bookmarks.save(&self.cfg_path);
                 }
             }
             if bm_act.clear_all && self.bookmarks.clear_track(track.id) {
-                let _ = self.bookmarks.save(&self.cfg_path);
+                if !self.migration_failed_read_only {
+                    self.data_purged_clean = false;
+                    let _ = self.bookmarks.save(&self.cfg_path);
+                }
                 let msg = tr(self.config.language).bookmarks_toast_cleared;
                 self.show_toast(ctx, ToastKind::Info, msg);
             }
@@ -3634,6 +3742,31 @@ impl NativeApp for MotlyApp {
             }
             if cl_act.close {
                 self.dismiss_changelog_modal();
+            }
+        }
+
+        let reset_t = crate::ui::spring::overlay_open_spring(
+            ctx,
+            "motly_reset_modal_t",
+            self.reset_modal_open && !self.miniplayer_mode,
+        );
+        if !self.miniplayer_mode && (self.reset_modal_open || reset_t > 0.01) {
+            match render_reset_data_modal(
+                ctx,
+                self.dominant_tint,
+                self.config.language,
+                self.paths.mode,
+                &self.data_dir_str,
+                reset_t,
+            ) {
+                ResetDataModalAction::Cancel => {
+                    self.reset_modal_open = false;
+                }
+                ResetDataModalAction::Confirm => {
+                    self.reset_modal_open = false;
+                    self.reset_all_app_data(ctx, window);
+                }
+                ResetDataModalAction::None => {}
             }
         }
 
@@ -3741,6 +3874,258 @@ impl MotlyApp {
                 self.pending_settings_trim_at
                     .map_or(trim_at, |existing| existing.max(trim_at)),
             );
+        }
+    }
+
+    /// Permanently erases all allowlisted local MotlySCL data and resets the running
+    /// session to clean factory defaults without writing `config.json` back to disk.
+    fn reset_all_app_data(&mut self, ctx: &egui::Context, window: &Window) {
+        let toast_lang = self.config.language;
+
+        // 1. Stop playback, casting, and timers to release every active audio file handle
+        //    WITHOUT calling `AudioCache::clear()` (which has no symlink guard and removes wider
+        //    patterns); `purge_all_app_data()` below performs the allowlisted, no-symlink cleanup.
+        self.audio.disconnect_cast(None, None);
+        self.audio.stop();
+        self.audio.clear_sleep_timer();
+        self.audio.clear_ab_loop();
+
+        // 2. Quiesce and fence ALL asynchronous disk writers BEFORE deleting files:
+        //    - FIFO barrier on headless `bg-playback` thread so no pending action schedules writes;
+        //    - stop audio again AFTER the barrier in case a pre-barrier headless action started a
+        //      new playback load right after the initial stop;
+        //    - quiesce + drain `ProgressDiskSaver` so stale progress snapshots are dropped;
+        //    - bump `wrapped_write_epoch` under `wrapped_io_lock()` so stale wrapped tasks abort.
+        let headless_quiesced = self.headless.quiesce_and_wait();
+        self.audio.stop();
+        let progress_drained = self.progress_saver.begin_quiesce_and_drain();
+        crate::wrapped::quiesce_and_drain_wrapped_writes(&self.wrapped_write_epoch);
+
+        // 3. Cancel all background fetches, invalidate stale generations (including `active_load_gen`
+        //    so in-flight track loads/crossfades cannot repopulate state), and strip live client
+        //    tokens BEFORE wiping keyrings/disk so no in-flight task retains credentials.
+        self.oauth_cancel.store(true, Ordering::Release);
+        self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
+        self.auth_session_gen = self.auth_session_gen.wrapping_add(1);
+        self.active_load_gen = self.active_load_gen.wrapping_add(1);
+        self.web_boost_gen = self.web_boost_gen.wrapping_add(1);
+        self.profile_load_gen = self.profile_load_gen.wrapping_add(1);
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.discover_gen = self.discover_gen.wrapping_add(1);
+        self.mfy_gen = self.mfy_gen.wrapping_add(1);
+        self.feed_gen = self.feed_gen.wrapping_add(1);
+        self.radio_gen = self.radio_gen.wrapping_add(1);
+        self.import_cancel.store(true, Ordering::Release);
+        self.import_gen = self.import_gen.wrapping_add(1);
+        self.url_resolve_gen = self.url_resolve_gen.wrapping_add(1);
+        self.cast_scan_cancel.store(true, Ordering::Release);
+        self.cast_scan_gen = self.cast_scan_gen.wrapping_add(1);
+        self.cast_scan_busy = false;
+        self.cast_devices.clear();
+        self.cast_devices.shrink_to_fit();
+
+        let client = self.client.clone();
+        self.rt.block_on(async {
+            client.set_oauth_token(None).await;
+            client.set_oauth_session_id(None).await;
+            client.set_oauth_api_host(None).await;
+            client.set_web_discover_token(None).await;
+        });
+
+        // 4. Delete stored credentials whenever resetting the Installed data directory (including
+        //    when launched via `--data-dir` targeting the exact Installed folder) while keeping
+        //    unrelated Portable / `--data-dir` profiles completely isolated from the host OS
+        //    keyring. Capture every Secret Service backend failure so Reset never reports false
+        //    success (and retain `pending_secret_service_reset` across retries).
+        let expect_secret_service = self.pending_secret_service_reset
+            || self.config.any_persisted_secret_uses_secret_service()
+            || crate::config::read_file_to_string_bounded(
+                &self.cfg_path,
+                crate::config::MAX_SMALL_JSON_BYTES,
+            )
+            .is_ok_and(|raw| raw.contains("secret-service:v1:"));
+        let mut secret_errors: Vec<String> = Vec::new();
+        if self.paths.targets_installed_data_dir() {
+            for slot in ["oauth_token", "oauth_session_id", "web_discover_token"] {
+                if let Err(err) = crate::platform::secrets::delete_secret_for_reset(
+                    crate::paths::StorageMode::Installed,
+                    slot,
+                    expect_secret_service,
+                ) {
+                    secret_errors.push(err);
+                }
+            }
+            self.pending_secret_service_reset = !secret_errors.is_empty();
+        }
+
+        // 5. Delete strictly allowlisted MotlySCL data files, caches, and logs (never traverses
+        //    symlinks, preserves foreign files in `--data-dir`, writes `.migrated_v2` on
+        //    Windows/macOS Setup, and drops `portable.flag` for legacy unmarked Portable).
+        let report = crate::paths::purge_all_app_data(&self.paths);
+        self.audio.reset_cache_stats();
+
+        // 6. Reset in-memory configuration & app state cleanly to factory defaults.
+        self.config = AppConfig::default();
+        self.user = None;
+        self.has_session_auth = false;
+        self.token_pending_persist = false;
+        self.secret_store_warned = false;
+        self.auth_busy = false;
+        self.auth_error = None;
+        self.oauth_waiting_url = None;
+        self.oauth_waiting_host = None;
+        self.show_token_plain = false;
+        self.token_input.clear();
+        self.token_input.shrink_to_fit();
+        self.web_boost_busy = false;
+        self.web_boost_error = None;
+        self.web_boost_input.clear();
+        self.web_boost_input.shrink_to_fit();
+        self.eq_preset_name.clear();
+        self.eq_preset_name.shrink_to_fit();
+        self.discord_id_input.clear();
+        self.discord_id_input.shrink_to_fit();
+
+        self.likes_tracks.clear();
+        self.likes_tracks.shrink_to_fit();
+        self.likes_rev = self.likes_rev.wrapping_add(1);
+        self.likes_filter.clear();
+        self.likes_filtered_cache = None;
+        self.likes_next_href = None;
+        self.likes_last_append_href = None;
+        self.likes_empty_append_pages = 0;
+        self.likes_busy = false;
+        self.likes_error = None;
+        self.like_toggle_gens.clear();
+        self.like_toggle_gens.shrink_to_fit();
+        self.confirmed_like_rev = 0;
+        self.likes_native_paging_shifted = false;
+
+        self.playlists.clear();
+        self.playlists.shrink_to_fit();
+        self.imported_playlists.clear();
+        self.imported_playlists.shrink_to_fit();
+        self.imported_playlists_read_only = false;
+        self.selected_playlist_id = None;
+        self.pending_play_playlist_id = None;
+        self.pending_playlist_removed = None;
+        self.playlists_busy = false;
+        self.playlists_error = None;
+
+        self.search_query.clear();
+        self.search_tracks_query.clear();
+        self.search_users_query.clear();
+        self.search_results.clear();
+        self.search_results.shrink_to_fit();
+        self.search_tracks_offset = 0;
+        self.search_has_more = false;
+        self.search_users.clear();
+        self.search_users.shrink_to_fit();
+        self.search_users_has_more = false;
+        self.search_busy = false;
+        self.search_error = None;
+
+        self.recent_history.clear();
+        self.recent_history.shrink_to_fit();
+        self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+        self.removed_history_ids.clear();
+        self.removed_history_ids.shrink_to_fit();
+        self.play_history_busy = false;
+
+        self.queue.clear();
+        self.queue.shrink_to_fit();
+        self.queue_index = None;
+        self.active_track_meta = None;
+        self.restored_resume_secs = None;
+        self.current_quality = None;
+        self.is_buffering = false;
+        self.shuffle = false;
+        self.repeat = RepeatMode::Off;
+        self.auto_skip_unplayable = false;
+        self.consecutive_unplayable_skips = 0;
+        self.drag_seek_secs = None;
+        self.right_drag_range = None;
+        self.muted_restore = None;
+
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.bookmarks.clear_memory();
+        self.waveform.clear();
+        self.artwork.release_gpu_textures();
+        self.artwork.set_thumb_size_px(match self.config.track_layout {
+            TrackLayout::List => THUMB_SIZE_LIST_PX,
+            TrackLayout::Grid | TrackLayout::Wave => THUMB_SIZE_GRID_PX,
+        });
+        self.cache_bytes = 0;
+        self.cache_tracks = 0;
+        self.available_update = None;
+        self.update_status_msg = None;
+
+        self.now_playing_open = false;
+        self.profile_view_open = false;
+        self.clear_profile_state();
+        self.clear_discover_state();
+        self.clear_feed_state();
+        self.reset_lyrics_state();
+        self.show_lyrics = false;
+        self.quick_audio_open = false;
+        self.queue_drawer_open = false;
+        self.close_cast_popover();
+        self.close_bookmarks_popover();
+        self.shortcuts_open = false;
+        self.changelog_open = false;
+        self.reset_modal_open = false;
+        self.import_open = false;
+        self.import_busy = false;
+        self.import_progress = None;
+        self.import_error = None;
+        self.import_input.clear();
+        self.import_input.shrink_to_fit();
+        self.import_name.clear();
+        self.import_name.shrink_to_fit();
+        self.url_resolve_busy = false;
+        self.radio_busy = false;
+
+        // 7. Re-sync audio engine, theme, fonts, tray/taskbar, and feature flags to defaults.
+        self.audio.set_volume(self.config.volume);
+        self.audio.set_output_device(None);
+        self.media.set_playback(false, 0.0);
+        set_active_theme(self.config.theme_preset);
+        sync_egui_theme(ctx, self.config.theme_preset);
+        let idle_pal = ArtworkPalette::idle();
+        self.backdrop.snap_to(idle_pal);
+        self.dominant_tint = idle_pal.dominant;
+        self.accent_color = resolve_accent(self.config.accent_mode, None);
+        self.apply_ui_zoom(ctx, 1.0);
+        if let Some(ref tray) = self.tray {
+            tray.set_language(self.config.language);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(ref tb) = self.taskbar {
+            tb.set_language(self.config.language);
+        }
+        self.sync_language_fonts(ctx);
+        self.apply_feature_flags(ctx, window, true);
+
+        self.active_tab = NavTab::Search;
+        self.settings_tab = SettingsTab::Audio;
+        self.return_page = None;
+        self.migration_failed_read_only = false;
+        // Keep `data_purged_clean = true` (and `progress_saver` quiesced) so exiting right after
+        // Reset leaves zero files written back to disk.
+        self.data_purged_clean = true;
+
+        let s = tr(toast_lang);
+        if report.errors.is_empty()
+            && secret_errors.is_empty()
+            && headless_quiesced
+            && progress_drained
+        {
+            self.show_toast(ctx, ToastKind::Success, s.toast_reset_done);
+        } else {
+            self.show_toast(ctx, ToastKind::Error, s.toast_reset_partial);
         }
     }
 

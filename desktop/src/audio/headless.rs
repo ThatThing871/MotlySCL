@@ -57,6 +57,9 @@ pub enum BgAction {
     /// Sent FIFO when the window wakes from Tray/Minimize so the mirrored queue buffer
     /// is released after all in-flight background actions drain (zero duplicate queue RAM while open).
     ReleaseQueue,
+    /// FIFO quiesce barrier used during Factory Reset: clears mirrored queue/progress state and
+    /// replies on `ack` once all prior headless actions have finished.
+    Quiesce(Sender<()>),
 }
 
 impl From<MediaAction> for BgAction {
@@ -237,6 +240,32 @@ impl HeadlessController {
     /// ensuring all queued background actions finish before reclaiming memory.
     pub fn release_queue_if_visible(&self) {
         let _ = self.tx.send(BgAction::ReleaseQueue);
+    }
+
+    /// Synchronously fences the headless background playback thread so every already-queued
+    /// background action finishes and mirrored queue/progress state is cleared before a Reset purge.
+    /// Immediately disables `progress_enabled` and clears mirrored state under the shared lock
+    /// BEFORE waiting so even a busy worker that exceeds the 2s barrier cannot write stale
+    /// progress after Reset; returns `true` when the worker acknowledged the barrier in time.
+    pub fn quiesce_and_wait(&self) -> bool {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.queue.clear();
+            g.queue.shrink_to_fit();
+            g.queue_index = None;
+            g.active_load_gen = g.active_load_gen.wrapping_add(1);
+            g.is_buffering = false;
+            g.quality = None;
+            g.load_error = None;
+            g.progress_enabled = false;
+            g.dirty = false;
+        }
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        if self.tx.send(BgAction::Quiesce(ack_tx)).is_ok() {
+            ack_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok()
+        } else {
+            true
+        }
     }
 
     /// Pulls any track changes performed while hidden in System Tray back into the UI.
@@ -784,7 +813,26 @@ fn handle_bg_action(
         BgAction::ReleaseQueue => {
             release_queue_when_visible(state, window_hidden);
         }
+        BgAction::Quiesce(ack) => {
+            quiesce_shared_state(state, ack);
+        }
     }
+}
+
+fn quiesce_shared_state(state: &Arc<Mutex<SharedInner>>, ack: Sender<()>) {
+    {
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+        g.queue.clear();
+        g.queue.shrink_to_fit();
+        g.queue_index = None;
+        g.active_load_gen = g.active_load_gen.wrapping_add(1);
+        g.is_buffering = false;
+        g.quality = None;
+        g.load_error = None;
+        g.progress_enabled = false;
+        g.dirty = false;
+    }
+    let _ = ack.send(());
 }
 
 fn release_queue_when_visible(state: &Arc<Mutex<SharedInner>>, window_hidden: &AtomicBool) {
@@ -890,5 +938,28 @@ mod tests {
         let g = state.lock().unwrap();
         assert!(g.queue.is_empty());
         assert_eq!(g.queue.capacity(), 0);
+    }
+
+    #[test]
+    fn quiesce_clears_mirrored_state_and_disables_progress_writes() {
+        let state = Arc::new(Mutex::new(SharedInner {
+            queue: vec![Track {
+                id: 7,
+                title: "Active".into(),
+                ..Default::default()
+            }],
+            queue_index: Some(0),
+            progress_enabled: true,
+            dirty: true,
+            ..Default::default()
+        }));
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        quiesce_shared_state(&state, ack_tx);
+        assert!(ack_rx.recv_timeout(std::time::Duration::from_millis(50)).is_ok());
+        let g = state.lock().unwrap();
+        assert!(g.queue.is_empty());
+        assert!(g.queue_index.is_none());
+        assert!(!g.progress_enabled);
+        assert!(!g.dirty);
     }
 }

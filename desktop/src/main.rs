@@ -12,7 +12,9 @@ mod config;
 mod history;
 mod i18n;
 mod library_cache;
+mod migration;
 mod models;
+mod paths;
 mod platform;
 mod playback_progress;
 mod presence;
@@ -261,12 +263,13 @@ fn main() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     platform::macos_app::install();
 
-    let (cfg_path, cache_dir) = config::resolve_app_paths();
-    let log_path = cfg_path
-        .parent()
-        .map(|p| p.join("crash.log"))
-        .unwrap_or_else(|| PathBuf::from("crash.log"));
-    install_panic_logger(log_path.clone());
+    let paths = match paths::resolve_and_validate_startup_paths() {
+        Ok(p) => p,
+        Err(err) => {
+            paths::show_fatal_startup_error("MotlySCL", &err);
+            std::process::exit(1);
+        }
+    };
 
     let activate_slot = platform::ActivateSlot::new();
     let demo_capture_active =
@@ -274,14 +277,34 @@ fn main() -> Result<(), String> {
     let _instance_guard = if demo_capture_active {
         None
     } else {
-        match platform::acquire_or_activate(&cfg_path, activate_slot.clone()) {
+        match platform::acquire_or_activate_with_key(
+            &paths.scope_key,
+            &paths.config_path,
+            activate_slot.clone(),
+        ) {
             Ok(platform::InstanceOutcome::Primary(guard)) => Some(guard),
             Ok(platform::InstanceOutcome::ActivatedExisting) => return Ok(()),
             Err(_) => None,
         }
     };
 
-    let cfg = config::AppConfig::load_from(&cfg_path);
+    let _installed_app_mutex = if !demo_capture_active && paths.targets_installed_data_dir() {
+        platform::acquire_installed_app_mutex()
+    } else {
+        None
+    };
+
+    install_panic_logger(paths.crash_log_path.clone());
+    let migration_outcome = migration::run_if_needed(&paths);
+    let cfg = if matches!(migration_outcome, migration::MigrationOutcome::Failed { .. }) {
+        // Keep failed-migration sessions strictly read-only on `paths.config_path` so defaults
+        // or window geometry are never persisted over the destination before migration retries.
+        let mut fallback = config::AppConfig::default();
+        fallback.lock_read_only(paths.config_path.clone());
+        fallback
+    } else {
+        config::AppConfig::load_from_with_mode(&paths.config_path, paths.mode)
+    };
 
     // Compact Tokio pool (1 async worker + up to 4 short-lived blocking threads with 5s
     // keep-alive and 512 KB stacks) avoids blocking-pool starvation on disk/IPC/decode ops
@@ -332,9 +355,8 @@ fn main() -> Result<(), String> {
                 wake_tray,
                 sync_tray,
                 rt_handle,
-                cfg_path,
-                cache_dir,
-                log_path,
+                paths,
+                migration_outcome,
                 cfg,
             ))
         }),

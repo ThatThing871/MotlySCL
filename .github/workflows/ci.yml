@@ -181,9 +181,48 @@ jobs:
           }
 
           $unins = Join-Path $installDir 'unins000.exe'
+          if (-not (Test-Path -LiteralPath $unins)) {
+            throw "Expected uninstaller missing at '$unins'"
+          }
+
+          # Verify silent uninstall preserves %LOCALAPPDATA%\MotlySCL by default.
+          $localDataDir = Join-Path $env:LOCALAPPDATA 'MotlySCL'
+          $sentinelCfg = Join-Path $localDataDir 'config.json'
+          New-Item -ItemType Directory -Path $localDataDir -Force | Out-Null
+          Set-Content -LiteralPath $sentinelCfg -Value '{"volume":0.5}' -Encoding UTF8
+
+          $uproc = Start-Process -FilePath $unins -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+          if ($uproc.ExitCode -ne 0) {
+            throw "Silent uninstall (keep data) failed with exit code $($uproc.ExitCode)"
+          }
+          # Wait for Inno Setup Phase-2 uninstaller stub to finish deleting unins000.exe before reinstalling.
+          for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $unins); $i++) {
+            Start-Sleep -Milliseconds 500
+          }
           if (Test-Path -LiteralPath $unins) {
-            $uproc = Start-Process -FilePath $unins -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
-            if ($uproc.ExitCode -ne 0) {
-              throw "Uninstaller failed with exit code $($uproc.ExitCode)"
-            }
+            throw "Inno Setup Phase-2 uninstaller stub did not remove '$unins' within 15s"
+          }
+          if (-not (Test-Path -LiteralPath $sentinelCfg)) {
+            throw "Silent uninstall without /PURGEDATA unexpectedly deleted '$sentinelCfg'"
+          }
+
+          # Reinstall and verify /VERYSILENT /PURGEDATA removes %LOCALAPPDATA%\MotlySCL cleanly.
+          $reproc = Start-Process -FilePath $setupExe -ArgumentList @(
+            '/VERYSILENT',
+            '/SUPPRESSMSGBOXES',
+            '/NORESTART',
+            "/DIR=$installDir"
+          ) -Wait -PassThru
+          if ($reproc.ExitCode -ne 0) {
+            throw "Reinstall before /PURGEDATA test failed with exit code $($reproc.ExitCode)"
+          }
+          $pproc = Start-Process -FilePath $unins -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/PURGEDATA') -Wait -PassThru
+          if ($pproc.ExitCode -ne 0) {
+            throw "Silent uninstall with /PURGEDATA failed with exit code $($pproc.ExitCode)"
+          }
+          for ($i = 0; $i -lt 20 -and (Test-Path -LiteralPath $localDataDir); $i++) {
+            Start-Sleep -Milliseconds 250
+          }
+          if (Test-Path -LiteralPath $localDataDir) {
+            throw "Silent uninstall with /PURGEDATA failed to delete '$localDataDir'"
           }

@@ -82,7 +82,6 @@ impl DynamicBackdrop {
         }
     }
 
-    #[cfg(feature = "demo-capture")]
     pub fn snap_to(&mut self, palette: ArtworkPalette) {
         self.last_target = palette;
         let rgb = [

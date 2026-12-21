@@ -655,6 +655,25 @@ pub struct Strings {
     pub fx_advanced_open: &'static str,
     pub fx_advanced_closed: &'static str,
     pub fx_reverb_off_hint: &'static str,
+
+    // Unified Storage & Factory Reset (Danger Zone)
+    pub storage_mode_label: &'static str,
+    pub storage_mode_setup: &'static str,
+    pub storage_mode_portable: &'static str,
+    pub storage_data_dir_label: &'static str,
+    pub danger_zone_title: &'static str,
+    pub danger_zone_sub: &'static str,
+    pub reset_data_btn: &'static str,
+    pub reset_modal_title: &'static str,
+    pub reset_modal_intro: &'static str,
+    pub reset_modal_items: &'static str,
+    pub reset_modal_keep_note: &'static str,
+    pub reset_modal_cancel_btn: &'static str,
+    pub reset_modal_confirm_btn: &'static str,
+    pub toast_reset_done: &'static str,
+    pub toast_reset_partial: &'static str,
+    pub toast_unreadable_secrets: &'static str,
+    pub toast_migration_failed: &'static str,
 }
 
 pub const fn tr(lang: Language) -> &'static Strings {

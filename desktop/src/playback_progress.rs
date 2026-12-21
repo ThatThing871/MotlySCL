@@ -9,7 +9,7 @@
 //!   flight at a time, never stalls the UI thread, and avoids forced `fsync` on sparse checkpoints.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -349,16 +349,61 @@ pub fn save_bytes_atomic(cfg_path: &Path, bytes: &[u8], durable_fsync: bool) -> 
 struct SaverState {
     pending: Option<(PathBuf, Vec<u8>, bool)>,
     in_flight: bool,
+    quiesced: bool,
 }
 
 /// Coalesced background disk writer: at most one blocking write task runs at any time,
 /// newer snapshots overwrite pending unstarted snapshots, and zero idle threads exist.
 #[derive(Clone, Default)]
 pub struct ProgressDiskSaver {
-    inner: Arc<Mutex<SaverState>>,
+    inner: Arc<(Mutex<SaverState>, Condvar)>,
 }
 
 impl ProgressDiskSaver {
+    /// Enters quiesced mode (dropping any new `schedule` calls), discards queued unstarted
+    /// snapshots, and waits (bounded to 3s so a stalled volume can never freeze the UI) for any
+    /// in-flight write to finish. Returns `true` if no write remained in flight.
+    pub fn begin_quiesce_and_drain(&self) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.quiesced = true;
+        g.pending = None;
+        while g.in_flight {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+            else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, timeout) = cvar
+                .wait_timeout(g, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            g = guard;
+            if timeout.timed_out() && g.in_flight {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Re-enables background progress persistence after a clean Reset once new playback begins.
+    pub fn resume_writes(&self) {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.quiesced = false;
+    }
+
+    #[cfg(test)]
+    fn wait_until_idle(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while g.in_flight || g.pending.is_some() {
+            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     pub fn schedule(
         &self,
         rt: &tokio::runtime::Handle,
@@ -367,7 +412,11 @@ impl ProgressDiskSaver {
         durable_fsync: bool,
     ) {
         let should_spawn = {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (lock, _) = &*self.inner;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if g.quiesced {
+                return;
+            }
             let merged_fsync = g
                 .pending
                 .as_ref()
@@ -389,11 +438,13 @@ impl ProgressDiskSaver {
         let inner = self.inner.clone();
         rt.spawn_blocking(move || loop {
             let next = {
-                let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                let (lock, cvar) = &*inner;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 match g.pending.take() {
                     Some(job) => Some(job),
                     None => {
                         g.in_flight = false;
+                        cvar.notify_all();
                         None
                     }
                 }
@@ -509,6 +560,36 @@ mod tests {
         assert_eq!(sess.track.id, 42);
         assert!((sess.position_secs - 203.0).abs() < 0.01);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_disk_saver_quiesce_and_drain_blocks_stale_writes_until_resumed() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "motly_progress_drain_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let cfg_path = dir.join("config.json");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let saver = ProgressDiskSaver::default();
+        saver.schedule(rt.handle(), cfg_path.clone(), b"{}".to_vec(), false);
+        saver.begin_quiesce_and_drain();
+        // After quiescing + purging, any late stale schedule MUST be dropped without recreating files.
+        let _ = std::fs::remove_dir_all(&dir);
+        saver.schedule(rt.handle(), cfg_path.clone(), b"{}".to_vec(), true);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(!progress_path(&cfg_path).exists());
+
+        // Once explicitly resumed, new writes persist normally again.
+        saver.resume_writes();
+        saver.schedule(rt.handle(), cfg_path.clone(), b"{}".to_vec(), true);
+        saver.wait_until_idle();
+        assert!(progress_path(&cfg_path).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
