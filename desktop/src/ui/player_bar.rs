@@ -154,6 +154,7 @@ pub struct PlayerBarAction {
     pub open_bookmarks_at: Option<(f64, Option<f64>, Option<egui::Pos2>)>,
     pub time_mode_toggled: bool,
     pub open_artist: Option<u64>,
+    pub copy_link: Option<String>,
 }
 
 const RIGHT_DRAG_MIN_PX: f32 = 6.0;
@@ -197,6 +198,77 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                 crate::ui::glass_gl::GlassPass::Middle,
                 bar_alpha,
             );
+
+            // Registered strictly BEFORE inner controls/sliders so any button, scrubber,
+            // artwork, or artist link wins hit-testing; only empty capsule space reaches here.
+            let bg_resp = ui.interact(dock, Id::new("motly_player_bar_bg"), Sense::click());
+            if bg_resp.clicked() {
+                action.toggle_now_playing = true;
+            }
+            bg_resp.context_menu(|ui| {
+                ui.set_min_width(196.0);
+                let np_lbl = if props.now_playing_open {
+                    s.close_now_playing_tip
+                } else {
+                    s.now_playing_tip
+                };
+                if ui.button(np_lbl).clicked() {
+                    action.toggle_now_playing = true;
+                    ui.close();
+                }
+                if props.enable_lyrics && ui.button(s.lyrics_tab).clicked() {
+                    action.toggle_lyrics = true;
+                    ui.close();
+                }
+                if ui.button(s.queue_title).clicked() {
+                    action.toggle_queue_drawer = true;
+                    ui.close();
+                }
+                ui.separator();
+                let shuf_lbl = if props.shuffle {
+                    format!("✓ {}", s.shuffle_btn)
+                } else {
+                    s.shuffle_btn.to_string()
+                };
+                if ui.button(shuf_lbl).clicked() {
+                    action.toggle_shuffle = true;
+                    ui.close();
+                }
+                if ui.button(props.repeat.label(props.lang)).clicked() {
+                    action.cycle_repeat = true;
+                    ui.close();
+                }
+                if let Some(track) = props.current_track {
+                    ui.separator();
+                    let (liked, _) = effective_track_like(track);
+                    let like_lbl = if liked { s.unlike_tip } else { s.like_tip };
+                    if ui.button(like_lbl).clicked() {
+                        action.toggle_like = Some((track.id, !liked));
+                        ui.close();
+                    }
+                    if let Some(url) = track.permalink_url.as_deref().filter(|u| !u.is_empty()) {
+                        if ui.button(s.ctx_copy_link).clicked() {
+                            action.copy_link = Some(url.to_string());
+                            ui.close();
+                        }
+                    }
+                }
+                if props.enable_miniplayer {
+                    ui.separator();
+                    let mini_lbl = match props.lang {
+                        Language::Vietnamese => "Trình phát thu nhỏ",
+                        Language::German => "Miniplayer",
+                        Language::Russian => "Мини-плеер",
+                        Language::Spanish => "Minireproductor",
+                        Language::ChineseSimplified => "迷你播放器",
+                        Language::English => "Miniplayer",
+                    };
+                    if ui.button(mini_lbl).clicked() {
+                        action.toggle_miniplayer = true;
+                        ui.close();
+                    }
+                }
+            });
 
             let row = geom.row;
             let cy = row.center().y;
@@ -846,33 +918,36 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                 let mut artist_left = meta_left;
                 let mut artist_right = meta_right;
                 if meta_w >= 130.0 {
-                    let eg = ui.painter().layout_no_wrap(
-                        elapsed_str,
-                        regular(10.5),
-                        with_alpha(ui_text_muted(), bar_alpha),
-                    );
-                    let tg = ui.painter().layout_no_wrap(
-                        total_str,
-                        regular(10.5),
-                        with_alpha(ui_text_muted(), bar_alpha),
-                    );
-                    ui.painter().galley(
+                    let time_font = regular(10.5);
+                    let time_col = with_alpha(ui_text_muted(), bar_alpha);
+                    let elapsed_w = crate::ui::theme::paint_tabular_time(
+                        ui.painter(),
                         pos2(meta_left, row2_y + 1.0),
-                        eg.clone(),
-                        with_alpha(ui_text_muted(), bar_alpha),
+                        Align2::LEFT_TOP,
+                        &elapsed_str,
+                        time_font.clone(),
+                        time_col,
                     );
-                    let total_pos = pos2(meta_right - tg.size().x, row2_y + 1.0);
+                    let total_metrics = crate::ui::theme::measure_tabular_time(
+                        ui.painter(),
+                        &total_str,
+                        &time_font,
+                    );
+                    let total_pos = pos2(meta_right - total_metrics.total_w, row2_y + 1.0);
                     let trect = Rect::from_min_size(
                         pos2(total_pos.x - 3.0, row2_y - 2.0),
-                        vec2(tg.size().x + 6.0, 16.0),
+                        vec2(total_metrics.total_w + 6.0, 16.0),
                     );
                     let tresp = ui
                         .interact(trect, Id::new("motly_time_toggle"), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(s.time_remaining_tip);
-                    ui.painter().galley(
-                        total_pos,
-                        tg,
+                    crate::ui::theme::paint_tabular_time_with_metrics(
+                        ui.painter(),
+                        pos2(meta_right, row2_y + 1.0),
+                        Align2::RIGHT_TOP,
+                        &total_str,
+                        time_font,
                         with_alpha(
                             if tresp.hovered() {
                                 ui_text_primary()
@@ -881,12 +956,13 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                             },
                             bar_alpha,
                         ),
+                        total_metrics,
                     );
                     if tresp.clicked() {
                         *props.show_remaining_time = !*props.show_remaining_time;
                         action.time_mode_toggled = true;
                     }
-                    artist_left = meta_left + eg.size().x + 8.0;
+                    artist_left = meta_left + elapsed_w + 8.0;
                     artist_right = total_pos.x - 8.0;
                 }
 

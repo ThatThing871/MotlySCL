@@ -108,7 +108,11 @@ struct SharedInner {
     dirty: bool,
 }
 
-/// Computes the next track hint for AudioEngine prefetch/crossfade without colliding on identical track IDs.
+/// Computes the next track hint for AudioEngine prefetch/crossfade.
+///
+/// Allows `RepeatMode::One` and adjacent duplicate track IDs because `PrefetchState` tracks
+/// `(track_id, queue_index)` and `spawn_prefetch_task` already skips live in-flight downloads
+/// for the same `track_id` (`get_live(hint.track_id).is_some()`), so cached tracks crossfade cleanly.
 pub fn compute_next_track_hint(
     queue: &[Track],
     queue_index: Option<usize>,
@@ -117,21 +121,16 @@ pub fn compute_next_track_hint(
     cache_limit_mb: u64,
     client: &SoundCloudClient,
 ) -> Option<PrefetchTrackHint> {
-    if queue.is_empty() || repeat == RepeatMode::One {
+    if queue.is_empty() {
         return None;
     }
     let next_idx = match queue_index {
+        Some(i) if repeat == RepeatMode::One && i < queue.len() => Some(i),
         Some(i) if i + 1 < queue.len() => Some(i + 1),
         Some(_) if repeat == RepeatMode::All => Some(0),
         _ => None,
     }?;
     let next_track = queue.get(next_idx)?;
-    if queue_index
-        .and_then(|cur| queue.get(cur))
-        .is_some_and(|cur_track| cur_track.id == next_track.id)
-    {
-        return None;
-    }
     Some(PrefetchTrackHint {
         queue_index: next_idx,
         track_id: next_track.id,
@@ -983,5 +982,40 @@ mod tests {
         assert!(g.queue_index.is_none());
         assert!(!g.progress_enabled);
         assert!(!g.dirty);
+    }
+
+    #[test]
+    fn compute_next_track_hint_allows_repeat_one_and_duplicate_adjacent_ids() {
+        let client = SoundCloudClient::new(None, None).expect("client");
+        let queue = vec![
+            Track {
+                id: 42,
+                duration_ms: 180_000,
+                ..Default::default()
+            },
+            Track {
+                id: 42,
+                duration_ms: 180_000,
+                ..Default::default()
+            },
+        ];
+        // Repeat One hints the current track itself.
+        let repeat_one =
+            compute_next_track_hint(&queue, Some(0), RepeatMode::One, false, 128, &client)
+                .expect("repeat one hint");
+        assert_eq!(repeat_one.queue_index, 0);
+        assert_eq!(repeat_one.track_id, 42);
+
+        // Adjacent duplicate track IDs hint the next queue index.
+        let dup = compute_next_track_hint(&queue, Some(0), RepeatMode::Off, false, 128, &client)
+            .expect("duplicate adjacent hint");
+        assert_eq!(dup.queue_index, 1);
+        assert_eq!(dup.track_id, 42);
+
+        // End of queue with Repeat Off returns None.
+        assert!(
+            compute_next_track_hint(&queue, Some(1), RepeatMode::Off, false, 128, &client)
+                .is_none()
+        );
     }
 }

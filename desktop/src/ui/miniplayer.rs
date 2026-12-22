@@ -111,6 +111,7 @@ pub struct MiniplayerAction {
     pub toggle_lyrics: bool,
     pub toggle_shade: bool,
     pub exit_miniplayer: bool,
+    pub copy_link: Option<String>,
     pub next_lyric_change_secs: Option<f64>,
 }
 
@@ -507,6 +508,75 @@ fn render_card(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAct
         if next_resp.clicked() {
             action.next = true;
         }
+
+        // Overflow menu (⋮)
+        let more_c = pos2(
+            if props.current_track.is_some() {
+                inner.right() - 42.0
+            } else {
+                inner.right() - 16.0
+            },
+            ctrl_y,
+        );
+        let more_r = Rect::from_center_size(more_c, Vec2::splat(24.0));
+        let more_resp = ui
+            .interact(more_r, Id::new("mini_more_btn"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if more_resp.hovered() {
+            ui.painter().circle_filled(more_c, 11.0, glass(0.14));
+        }
+        let dot_col = if more_resp.hovered() {
+            Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        };
+        for dy in [-4.0_f32, 0.0, 4.0] {
+            ui.painter()
+                .circle_filled(more_c + vec2(0.0, dy), 1.35, dot_col);
+        }
+        egui::Popup::menu(&more_resp).show(|ui| {
+            let s = tr(props.lang);
+            ui.set_min_width(176.0);
+            let max_menu_h = (ctx.content_rect().height() - 16.0).max(80.0);
+            egui::ScrollArea::vertical()
+                .max_height(max_menu_h)
+                .show(ui, |ui| {
+                    if ui.button(expand_tip(props.lang).as_ref()).clicked() {
+                        action.exit_miniplayer = true;
+                        ui.close();
+                    }
+                    if ui.button(shade_tip(props.lang, false)).clicked() {
+                        action.toggle_shade = true;
+                        ui.close();
+                    }
+                    if props.lyrics_enabled
+                        && ui
+                            .button(lyrics_tip(props.lang, props.show_lyrics))
+                            .clicked()
+                    {
+                        action.toggle_lyrics = true;
+                        ui.close();
+                    }
+                    if let Some(track) = props.current_track {
+                        ui.separator();
+                        let (liked, _) = effective_track_like(track);
+                        if ui
+                            .button(if liked { s.unlike_tip } else { s.like_tip })
+                            .clicked()
+                        {
+                            action.toggle_like = Some((track.id, !liked));
+                            ui.close();
+                        }
+                        if let Some(url) = track.permalink_url.as_deref().filter(|u| !u.is_empty())
+                        {
+                            if ui.button(s.ctx_copy_link).clicked() {
+                                action.copy_link = Some(url.to_string());
+                                ui.close();
+                            }
+                        }
+                    }
+                });
+        });
 
         // Like heart
         if let Some(track) = props.current_track {

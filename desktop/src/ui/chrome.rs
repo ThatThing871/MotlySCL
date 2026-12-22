@@ -214,9 +214,14 @@ impl MotlyApp {
             egui::Order::Foreground,
             egui::Id::new("motly_toast"),
         ));
-        let max_w = (screen.width() * 0.45).clamp(200.0, 420.0);
-        let text_width = max_w - 34.0;
-        let font = semibold(12.5);
+        let compact_window = self.miniplayer_mode || screen.height() < 220.0;
+        let max_w = if compact_window {
+            (screen.width() - 24.0).clamp(140.0, 320.0)
+        } else {
+            (screen.width() * 0.45).clamp(200.0, 420.0)
+        };
+        let text_width = (max_w - 34.0).max(80.0);
+        let font = semibold(if compact_window { 11.5 } else { 12.5 });
         let text = display_text::wrapped_display_text(ctx, &toast.message, &font, text_width);
         let mut job = egui::text::LayoutJob::single_section(
             text,
@@ -224,14 +229,24 @@ impl MotlyApp {
         );
         job.wrap.max_width = text_width;
         let galley = ctx.fonts_mut(|f| f.layout_job(job));
-        let box_size = galley.size() + egui::vec2(34.0, 18.0);
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(
-                screen.right() - box_size.x - 18.0,
-                screen.bottom() - 104.0 - box_size.y,
-            ),
-            box_size,
-        );
+        let box_size = galley.size() + egui::vec2(34.0, if compact_window { 12.0 } else { 18.0 });
+        let rect = if compact_window {
+            egui::Rect::from_min_size(
+                egui::pos2(
+                    (screen.center().x - box_size.x * 0.5).max(screen.left() + 8.0),
+                    (screen.bottom() - box_size.y - 8.0).max(screen.top() + 6.0),
+                ),
+                box_size,
+            )
+        } else {
+            egui::Rect::from_min_size(
+                egui::pos2(
+                    screen.right() - box_size.x - 18.0,
+                    screen.bottom() - 104.0 - box_size.y,
+                ),
+                box_size,
+            )
+        };
 
         soft_shadow(&over, rect, 12.0, 18.0, 0.45 * alpha);
         over.rect_filled(
@@ -250,8 +265,9 @@ impl MotlyApp {
             3.8,
             with_alpha(dot_col, alpha),
         );
+        let pad_y = if compact_window { 6.0 } else { 9.0 };
         over.galley(
-            egui::pos2(rect.left() + 24.0, rect.top() + 9.0),
+            egui::pos2(rect.left() + 24.0, rect.top() + pad_y),
             galley,
             with_alpha(TEXT_PRIMARY, alpha),
         );

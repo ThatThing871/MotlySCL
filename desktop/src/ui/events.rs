@@ -896,6 +896,9 @@ impl MotlyApp {
                             self.queue.iter().map(|t| t.id).collect();
                         for t in tracks {
                             if existing.insert(t.id) {
+                                if let Some(ref mut orig) = self.pre_shuffle_queue {
+                                    orig.push(t.clone());
+                                }
                                 self.queue.push(t);
                             }
                         }

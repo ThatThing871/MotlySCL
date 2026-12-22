@@ -74,6 +74,7 @@ impl MotlyApp {
     }
 
     pub(super) fn replace_queue(&mut self, new_list: Vec<Track>, start_idx: usize) -> usize {
+        self.pre_shuffle_queue = None;
         let (merged, idx, preserved) = crate::queue::replace_queue_preserving_manual(
             &self.queue,
             self.queue_index,
@@ -101,7 +102,9 @@ impl MotlyApp {
         } else {
             Vec::new()
         };
+        let pre_shuffle = list.clone();
         self.queue = list;
+        self.pre_shuffle_queue = Some(pre_shuffle);
         self.queue_index = None;
         self.manual_queue_count = 0;
         self.shuffle = true;
@@ -375,7 +378,14 @@ impl MotlyApp {
             }
         }
         let prev_index = self.queue_index;
+        let removed_id = self.queue[idx].id;
+        let was_manual =
+            crate::queue::manual_queue_range(self.queue.len(), prev_index, self.manual_queue_count)
+                .contains(&idx);
         remove_and_shrink(&mut self.queue, idx);
+        if let Some(orig) = self.pre_shuffle_queue.as_mut().filter(|_| !was_manual) {
+            crate::queue::remove_from_pre_shuffle_snapshot(orig, removed_id);
+        }
         self.manual_queue_count = crate::queue::adjust_manual_on_remove(
             idx,
             prev_index,
@@ -386,6 +396,7 @@ impl MotlyApp {
             if idx == cur {
                 if self.queue.is_empty() {
                     self.audio.stop();
+                    self.pre_shuffle_queue = None;
                     self.queue_index = None;
                     self.manual_queue_count = 0;
                     self.active_track_meta = None;
@@ -421,6 +432,7 @@ impl MotlyApp {
         self.audio.stop();
         self.queue.clear();
         self.queue.shrink_to_fit();
+        self.pre_shuffle_queue = None;
         self.queue_index = None;
         self.manual_queue_count = 0;
         self.auto_skip_unplayable = false;
@@ -1056,6 +1068,11 @@ impl MotlyApp {
         }
         if include_profile_likes {
             for t in &mut self.profile_likes {
+                f(t);
+            }
+        }
+        if let Some(ref mut orig) = self.pre_shuffle_queue {
+            for t in orig.iter_mut() {
                 f(t);
             }
         }

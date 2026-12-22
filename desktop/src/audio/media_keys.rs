@@ -73,6 +73,7 @@ impl MediaController {
         action_tx: Sender<MediaAction>,
         window_hidden: Arc<AtomicBool>,
         repaint: Arc<dyn Fn() + Send + Sync>,
+        _raise_window: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         use std::time::Duration;
 
@@ -230,6 +231,7 @@ impl MediaController {
         action_tx: Sender<MediaAction>,
         window_hidden: Arc<AtomicBool>,
         repaint: Arc<dyn Fn() + Send + Sync>,
+        raise_window: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         use souvlaki::{
             MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition,
@@ -251,6 +253,10 @@ impl MediaController {
                     };
                     if let Ok(mut controls) = MediaControls::new(config) {
                         let _ = controls.attach(move |event| {
+                            if matches!(event, MediaControlEvent::Raise) {
+                                raise_window();
+                                return;
+                            }
                             let action = match event {
                                 MediaControlEvent::Play => Some(MediaAction::Play),
                                 MediaControlEvent::Pause | MediaControlEvent::Stop => {
@@ -345,6 +351,7 @@ impl MediaController {
         action_tx: Sender<MediaAction>,
         window_hidden: Arc<AtomicBool>,
         repaint: Arc<dyn Fn() + Send + Sync>,
+        _raise_window: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         use souvlaki::{
             MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition,
@@ -461,6 +468,7 @@ impl MediaController {
         _action_tx: Sender<MediaAction>,
         _window_hidden: Arc<AtomicBool>,
         _repaint: Arc<dyn Fn() + Send + Sync>,
+        _raise_window: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         Self {
             tx: None,
