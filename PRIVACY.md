@@ -35,7 +35,7 @@ Because software cannot work without network requests, below is the exact data p
 - **Rate limiters:** Client IP addresses are processed ephemerally in server memory strictly to prevent abuse and DDoS bursts (`/auth/login`, `/auth/login/status`), not stored as permanent user profiles.
 
 ### C. Local Data Stored on Your Computer
-Everything below stays strictly on your own machine inside your config/cache directory (`%APPDATA%\MotlySCL\MotlySCL\` on Windows, `~/.config/MotlySCL/` or `~/.cache/MotlySCL/` on Linux, `~/Library/Application Support/org.motlysuana.MotlySCL/` or `~/Library/Caches/org.motlysuana.MotlySCL/` on macOS, or next to the binary in portable mode):
+Everything below stays strictly on your own machine inside your config/cache directory (`%LOCALAPPDATA%\MotlySCL\` for Windows Setup or `<root>/data/` in Portable mode, `~/.config/MotlySCL/` or `~/.cache/MotlySCL/` on Linux, `~/Library/Application Support/org.motlysuana.MotlySCL/` or `~/Library/Caches/org.motlysuana.MotlySCL/` on macOS):
 - **Protected Credentials (`desktop/src/platform/secrets.rs`):**
   - On **Windows**, `oauth_token` and `oauth_session_id` in `config.json` are encrypted using **Windows DPAPI** (`CryptProtectData`, tied to your Windows user account).
   - On **Linux**, credentials are stored in your desktop **Secret Service** (GNOME Keyring / KWallet under `org.motlysuana.MotlySCL`). When no unlocked Secret Service daemon is available (e.g., minimal WMs or headless sessions), MotlySCL automatically falls back to sealing credentials with **ChaCha20-Poly1305** (`ring`, `local:v1:` format) using a CSPRNG `0o600` `secrets.key` beside `config.json` rather than dropping sessions or writing plaintext to disk.
