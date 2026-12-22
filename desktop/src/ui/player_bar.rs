@@ -177,6 +177,8 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
     egui::Area::new(Id::new("motly_player_bar"))
         .order(egui::Order::Middle)
         .fixed_pos(dock.min)
+        .movable(false)
+        .fade_in(false)
         .interactable(bar_alpha > 0.20)
         .show(ctx, |ui| {
             ui.set_min_size(dock.size());
@@ -190,7 +192,7 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                 34,
                 (164.0 * bar_alpha).round() as u8,
                 props.dominant_tint,
-                bar_alpha > 0.25,
+                true,
                 crate::ui::glass_gl::GlassVariant::ClearCapsule,
                 crate::ui::glass_gl::GlassPass::Middle,
                 bar_alpha,

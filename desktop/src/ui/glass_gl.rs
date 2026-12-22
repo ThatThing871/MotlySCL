@@ -338,6 +338,33 @@ impl GlassSurfaceSpec {
     }
 }
 
+/// Builds an `egui::Shape::Callback` that captures the framebuffer and runs Dual Kawase blur
+/// at most once per `(pass, frame_id)`. Emit this strictly BEFORE a panel's drop shadow / aura
+/// so the first panel in a `GlassPass` never bakes its own shadow into the shared refraction FBO.
+pub fn glass_capture_shape(rect: Rect, pass: GlassPass) -> Option<Shape> {
+    if !should_use_shader() || !rect.is_positive() {
+        return None;
+    }
+    let cb = egui_glow::CallbackFn::new(move |info, glow_painter| {
+        let frame_id = CURRENT_FRAME_ID.load(Ordering::Acquire);
+        render_glass_capture_callback(info, glow_painter, pass, frame_id);
+    });
+    Some(Shape::Callback(PaintCallback {
+        rect,
+        callback: Arc::new(cb),
+    }))
+}
+
+/// Schedules a pre-shadow framebuffer capture callback onto `painter`. Returns `true` if scheduled.
+pub fn paint_glass_capture(painter: &Painter, rect: Rect, pass: GlassPass) -> bool {
+    if let Some(shape) = glass_capture_shape(rect, pass) {
+        painter.add(shape);
+        true
+    } else {
+        false
+    }
+}
+
 /// Builds an `egui::Shape::Callback` for a floating OpenGL Liquid Glass surface at `rect`.
 /// Returns `None` when the shader is disabled/unsupported so callers fall back cleanly to 2D glass.
 pub fn glass_surface_shape(rect: Rect, spec: GlassSurfaceSpec) -> Option<Shape> {
@@ -413,6 +440,20 @@ struct GlassEngine {
 }
 
 impl GlassEngine {
+    fn needs_capture(&self, pass: GlassPass, frame_id: u64) -> bool {
+        match pass {
+            GlassPass::Middle => self.captured_middle_frame != frame_id,
+            GlassPass::Foreground => self.captured_fg_frame != frame_id,
+        }
+    }
+
+    fn mark_captured(&mut self, pass: GlassPass, frame_id: u64) {
+        match pass {
+            GlassPass::Middle => self.captured_middle_frame = frame_id,
+            GlassPass::Foreground => self.captured_fg_frame = frame_id,
+        }
+    }
+
     fn mark_unsupported(&mut self, reason: &str) {
         self.failed = true;
         GPU_SUPPORTED.store(false, Ordering::Release);
@@ -593,6 +634,110 @@ impl GlassEngine {
     }
 }
 
+unsafe fn run_capture_and_blur(
+    gl: &glow::Context,
+    target_fbo: Option<glow::Framebuffer>,
+    screen_w: u32,
+    screen_h: u32,
+    progs: &GlassPrograms,
+    fbos: &GlassFbos,
+) {
+    // Lock #2: disable egui's widget scissor before blitting/blurring offscreen FBOs.
+    gl.disable(glow::SCISSOR_TEST);
+    gl.disable(glow::BLEND);
+    gl.bind_vertex_array(Some(progs.vao));
+
+    // Hardware linear downscale from current target framebuffer (FBO 0 / intermediate_fbo)
+    // directly into the capped <= 960x540 Capture FBO (zero glCopyTexSubImage2D).
+    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target_fbo);
+    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbos.capture_fbo));
+    gl.blit_framebuffer(
+        0,
+        0,
+        screen_w as i32,
+        screen_h as i32,
+        0,
+        0,
+        fbos.dims.cap_w as i32,
+        fbos.dims.cap_h as i32,
+        glow::COLOR_BUFFER_BIT,
+        glow::LINEAR,
+    );
+
+    // Kawase Downsample 1: capture_tex -> blur_fbo_a (W/2 x H/2)
+    run_blur_pass(
+        gl,
+        &progs.kawase_down,
+        fbos.capture_tex,
+        fbos.blur_fbo_a,
+        fbos.dims.cap_w,
+        fbos.dims.cap_h,
+        fbos.dims.blur_a_w,
+        fbos.dims.blur_a_h,
+        1.35,
+    );
+    // Kawase Downsample 2: blur_tex_a -> blur_fbo_b (W/4 x H/4)
+    run_blur_pass(
+        gl,
+        &progs.kawase_down,
+        fbos.blur_tex_a,
+        fbos.blur_fbo_b,
+        fbos.dims.blur_a_w,
+        fbos.dims.blur_a_h,
+        fbos.dims.blur_b_w,
+        fbos.dims.blur_b_h,
+        1.85,
+    );
+    // Kawase Upsample: blur_tex_b -> blur_fbo_a (W/2 x H/2, smooth 8-tap filter)
+    run_blur_pass(
+        gl,
+        &progs.kawase_up,
+        fbos.blur_tex_b,
+        fbos.blur_fbo_a,
+        fbos.dims.blur_b_w,
+        fbos.dims.blur_b_h,
+        fbos.dims.blur_a_w,
+        fbos.dims.blur_a_h,
+        1.15,
+    );
+}
+
+fn render_glass_capture_callback(
+    info: PaintCallbackInfo,
+    painter: &egui_glow::Painter,
+    pass: GlassPass,
+    frame_id: u64,
+) {
+    let gl = painter.gl();
+    let target_fbo = painter.intermediate_fbo();
+    let screen_w = info.screen_size_px[0];
+    let screen_h = info.screen_size_px[1];
+    if screen_w == 0 || screen_h == 0 {
+        return;
+    }
+
+    let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.ensure_programs(gl) || !guard.ensure_fbos(gl, info.screen_size_px, target_fbo) {
+        return;
+    }
+    if !guard.needs_capture(pass, frame_id) {
+        return;
+    }
+    let (Some(progs), Some(fbos)) = (&guard.programs, &guard.fbos) else {
+        return;
+    };
+
+    unsafe {
+        run_capture_and_blur(gl, target_fbo, screen_w, screen_h, progs, fbos);
+        // Restore target FBO, intersected scissor/viewport, premultiplied blend, and GL bindings.
+        let _ = setup_egui_callback_pass(gl, &info, target_fbo);
+        restore_egui_callback_state(gl, target_fbo);
+    }
+
+    guard.last_drawn_frame = frame_id;
+    guard.mark_captured(pass, frame_id);
+}
+
 fn render_glass_callback(
     info: PaintCallbackInfo,
     painter: &egui_glow::Painter,
@@ -612,75 +757,16 @@ fn render_glass_callback(
         return;
     }
 
-    let need_capture = match spec.pass {
-        GlassPass::Middle => guard.captured_middle_frame != frame_id,
-        GlassPass::Foreground => guard.captured_fg_frame != frame_id,
-    };
+    let need_capture = guard.needs_capture(spec.pass, frame_id);
     let (Some(progs), Some(fbos)) = (&guard.programs, &guard.fbos) else {
         return;
     };
 
     unsafe {
-        // ── Pass 1: Capture-once-per-layer-pass + 2-stage Dual Kawase Blur ───
+        // ── Pass 1: Fallback capture-once-per-layer-pass + 2-stage Dual Kawase Blur ──
+        // When `paint_glass_capture` ran before shadows, `need_capture` is already `false`.
         if need_capture {
-            // Lock #2: disable egui's widget scissor before blitting/blurring offscreen FBOs.
-            gl.disable(glow::SCISSOR_TEST);
-            gl.disable(glow::BLEND);
-            gl.bind_vertex_array(Some(progs.vao));
-
-            // Hardware linear downscale from current target framebuffer (FBO 0 / intermediate_fbo)
-            // directly into the capped <= 960x540 Capture FBO (zero glCopyTexSubImage2D).
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target_fbo);
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbos.capture_fbo));
-            gl.blit_framebuffer(
-                0,
-                0,
-                screen_w as i32,
-                screen_h as i32,
-                0,
-                0,
-                fbos.dims.cap_w as i32,
-                fbos.dims.cap_h as i32,
-                glow::COLOR_BUFFER_BIT,
-                glow::LINEAR,
-            );
-
-            // Kawase Downsample 1: capture_tex -> blur_fbo_a (W/2 x H/2)
-            run_blur_pass(
-                gl,
-                &progs.kawase_down,
-                fbos.capture_tex,
-                fbos.blur_fbo_a,
-                fbos.dims.cap_w,
-                fbos.dims.cap_h,
-                fbos.dims.blur_a_w,
-                fbos.dims.blur_a_h,
-                1.35,
-            );
-            // Kawase Downsample 2: blur_tex_a -> blur_fbo_b (W/4 x H/4)
-            run_blur_pass(
-                gl,
-                &progs.kawase_down,
-                fbos.blur_tex_a,
-                fbos.blur_fbo_b,
-                fbos.dims.blur_a_w,
-                fbos.dims.blur_a_h,
-                fbos.dims.blur_b_w,
-                fbos.dims.blur_b_h,
-                1.85,
-            );
-            // Kawase Upsample: blur_tex_b -> blur_fbo_a (W/2 x H/2, smooth 8-tap filter)
-            run_blur_pass(
-                gl,
-                &progs.kawase_up,
-                fbos.blur_tex_b,
-                fbos.blur_fbo_a,
-                fbos.dims.blur_b_w,
-                fbos.dims.blur_b_h,
-                fbos.dims.blur_a_w,
-                fbos.dims.blur_a_h,
-                1.15,
-            );
+            run_capture_and_blur(gl, target_fbo, screen_w, screen_h, progs, fbos);
         }
 
         // ── Pass 2: Composite Liquid Glass surface into painter target FBO ───
@@ -761,10 +847,7 @@ fn render_glass_callback(
 
     guard.last_drawn_frame = frame_id;
     if need_capture {
-        match spec.pass {
-            GlassPass::Middle => guard.captured_middle_frame = frame_id,
-            GlassPass::Foreground => guard.captured_fg_frame = frame_id,
-        }
+        guard.mark_captured(spec.pass, frame_id);
     }
 }
 
@@ -1316,5 +1399,35 @@ mod tests {
         assert!(!theme_supports_glass(ThemePreset::OledBlack));
         assert!(!theme_supports_glass(ThemePreset::FlatMinimal));
         assert!(!theme_supports_glass(ThemePreset::NordDark));
+    }
+
+    #[test]
+    fn capture_once_per_pass_prevents_duplicate_blits_and_resets_next_frame() {
+        let mut engine = GlassEngine::default();
+        // Frame 1: both Middle and Foreground passes initially need capture.
+        assert!(engine.needs_capture(GlassPass::Middle, 1));
+        assert!(engine.needs_capture(GlassPass::Foreground, 1));
+
+        // Pre-shadow capture for Middle marks Middle captured; composite & 2nd Middle panel skip blit.
+        engine.mark_captured(GlassPass::Middle, 1);
+        assert!(!engine.needs_capture(GlassPass::Middle, 1));
+        // Foreground remains independent and still captures once on frame 1.
+        assert!(engine.needs_capture(GlassPass::Foreground, 1));
+        engine.mark_captured(GlassPass::Foreground, 1);
+        assert!(!engine.needs_capture(GlassPass::Foreground, 1));
+
+        // Next frame resets capture eligibility for both passes independently.
+        assert!(engine.needs_capture(GlassPass::Middle, 2));
+        assert!(engine.needs_capture(GlassPass::Foreground, 2));
+    }
+
+    #[test]
+    fn glass_capture_shape_rejects_empty_rect() {
+        assert!(glass_capture_shape(Rect::NOTHING, GlassPass::Middle).is_none());
+        assert!(glass_capture_shape(
+            Rect::from_min_size(Pos2::ZERO, egui::Vec2::ZERO),
+            GlassPass::Foreground
+        )
+        .is_none());
     }
 }

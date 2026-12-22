@@ -556,6 +556,8 @@ pub fn render_changelog_modal(
     // Dimmed backdrop scrim + floating Liquid Glass card
     Area::new(Id::new("motly_changelog_scrim"))
         .order(Order::Foreground)
+        .movable(false)
+        .fade_in(false)
         .interactable(t > 0.5)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
@@ -571,7 +573,7 @@ pub fn render_changelog_modal(
                 22,
                 236,
                 props.dominant_tint,
-                t > 0.2,
+                true,
                 crate::ui::glass_gl::GlassVariant::RegularPanel,
                 crate::ui::glass_gl::GlassPass::Foreground,
                 t,
@@ -591,6 +593,8 @@ pub fn render_changelog_modal(
 
     Area::new(Id::new("motly_changelog_modal"))
         .order(Order::Foreground)
+        .movable(false)
+        .fade_in(false)
         .interactable(t > 0.5)
         .fixed_pos(mrect.min + vec2(pad_x, pad_y))
         .show(ctx, |ui| {

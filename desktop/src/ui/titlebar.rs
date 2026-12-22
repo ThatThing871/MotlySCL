@@ -116,6 +116,8 @@ pub fn render_window_controls(
     egui::Area::new(Id::new("motly_window_controls"))
         .order(egui::Order::Foreground)
         .fixed_pos(notch_rect.min)
+        .movable(false)
+        .fade_in(false)
         .show(ctx, |ui| {
             ui.set_clip_rect(screen);
             ui.allocate_rect(notch_rect, Sense::hover());

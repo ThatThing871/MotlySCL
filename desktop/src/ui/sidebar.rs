@@ -114,6 +114,8 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
     egui::Area::new(Id::new("motly_sidebar"))
         .order(sidebar_order)
         .fixed_pos(glass_rect.min)
+        .movable(false)
+        .fade_in(false)
         .interactable(panel_alpha > 0.05)
         .show(ctx, |ui| {
             ui.set_min_size(glass_rect.size());
@@ -128,7 +130,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 26,
                 base_a,
                 props.dominant_tint,
-                panel_alpha > 0.25,
+                true,
                 crate::ui::glass_gl::GlassVariant::RegularPanel,
                 glass_pass,
                 panel_alpha,

@@ -313,9 +313,39 @@ fn resolve_2d_panel_style(
     }
 }
 
+pub const GLASS_HOVER_FALLOFF_PTS: f32 = 96.0;
+
+/// Smoothly interpolates Liquid Glass pointer hover caustic intensity using cubic smoothstep
+/// over `0.0..=falloff_pts` Euclidean distance from `rect` (`0 B` state, zero idle repaints,
+/// and no hard step when panels shrink or expand past a stationary pointer).
+pub fn glass_hover_intensity(
+    rect: Rect,
+    pointer: Option<Pos2>,
+    min_intensity: f32,
+    max_intensity: f32,
+    falloff_pts: f32,
+) -> f32 {
+    let Some(p) = pointer else {
+        return min_intensity;
+    };
+    if !falloff_pts.is_finite() || falloff_pts <= 0.0 {
+        return if rect.contains(p) {
+            max_intensity
+        } else {
+            min_intensity
+        };
+    }
+    let dist = rect.distance_to_pos(p);
+    let u = (1.0 - (dist / falloff_pts).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let smooth = u * u * (3.0 - 2.0 * u);
+    min_intensity + (max_intensity - min_intensity) * smooth
+}
+
 /// Paints a floating Liquid Glass functional surface (`apple-design` / `liquid-glass.md`):
-/// - When the OpenGL Liquid Glass shader is active, draws a subtle ambient outer drop shadow
-///   plus the real-time optical refraction/blur/Fresnel specular callback for `(variant, pass)`.
+/// - When the OpenGL Liquid Glass shader is active, captures the clean backdrop BEFORE painting
+///   the subtle outer drop shadow / ambient aura, then runs the real-time optical refraction/blur/
+///   Fresnel specular callback for `(variant, pass)` so no panel ever bakes its own shadow into
+///   the shared refraction FBO.
 /// - When disabled, unsupported, or on non-glass themes (`DeezerDark`, `OledBlack`, `FlatMinimal`,
 ///   `NordDark`), falls back smoothly to crisp 2D glass or opaque surfaces with zero FBO cost.
 #[allow(clippy::too_many_arguments)]
@@ -337,21 +367,27 @@ pub fn paint_floating_glass_panel(
     let r = eff_radius as f32;
     let op = opacity_mul.clamp(0.0, 1.0);
 
-    let shadow_alpha = if crate::ui::theme::is_light_theme() {
-        0.14 * op
-    } else {
-        0.34 * op
-    };
-    if effects
+    let will_draw_shadow = effects
         && draw_shadow
-        && op > 0.05
+        && op > 0.01
         && !matches!(
             theme,
             crate::config::ThemePreset::OledBlack
                 | crate::config::ThemePreset::FlatMinimal
                 | crate::config::ThemePreset::DeezerDark
-        )
-    {
+        );
+    let use_shader = op > 0.01 && crate::ui::glass_gl::should_use_shader();
+
+    if use_shader && will_draw_shadow {
+        crate::ui::glass_gl::paint_glass_capture(painter, rect, pass);
+    }
+
+    let shadow_alpha = if crate::ui::theme::is_light_theme() {
+        0.14 * op
+    } else {
+        0.34 * op
+    };
+    if will_draw_shadow {
         soft_shadow(painter, rect, r, 24.0, shadow_alpha);
         if !crate::ui::theme::is_light_theme() {
             let aura = egui::epaint::Shadow {
@@ -364,13 +400,10 @@ pub fn paint_floating_glass_panel(
         }
     }
 
-    if crate::ui::glass_gl::should_use_shader() {
+    if use_shader {
         let pointer = painter.ctx().input(|i| i.pointer.latest_pos());
-        let hover_intensity = if pointer.is_some_and(|p| rect.expand(56.0).contains(p)) {
-            0.90
-        } else {
-            0.26
-        };
+        let hover_intensity =
+            glass_hover_intensity(rect, pointer, 0.26, 0.90, GLASS_HOVER_FALLOFF_PTS);
         let spec = crate::ui::glass_gl::GlassSurfaceSpec::for_surface(
             variant,
             pass,
@@ -454,15 +487,30 @@ pub fn paint_liquid_glass_panel(
     );
 }
 
-/// Deferred two-slot foreground glass painter for auto-sized `Order::Foreground` popovers:
-/// caller reserves `(shadow_slot, glass_slot)` via `painter.add(Shape::Noop)` BEFORE rendering
-/// popover contents, then fills them once `panel_rect` is known — keeping the `Shape::Callback`
-/// strictly outside `Shape::Vec` and strictly behind popover controls / above `Order::Middle`.
-#[allow(clippy::too_many_arguments)]
+/// Pre-allocated paint slots for an auto-sized `Order::Foreground` Liquid Glass popover:
+/// `capture` runs strictly before `shadow`, and `shadow` strictly before `glass`, keeping all
+/// `Shape::Callback`s outside `Shape::Vec` and strictly behind popover controls / above `Middle`.
+#[derive(Clone, Copy)]
+pub struct ForegroundGlassSlots {
+    pub capture: egui::layers::ShapeIdx,
+    pub shadow: egui::layers::ShapeIdx,
+    pub glass: egui::layers::ShapeIdx,
+}
+
+pub fn reserve_foreground_glass_slots(painter: &Painter) -> ForegroundGlassSlots {
+    ForegroundGlassSlots {
+        capture: painter.add(Shape::Noop),
+        shadow: painter.add(Shape::Noop),
+        glass: painter.add(Shape::Noop),
+    }
+}
+
+/// Deferred three-slot foreground glass painter for auto-sized `Order::Foreground` popovers:
+/// caller reserves slots via [`reserve_foreground_glass_slots`] BEFORE rendering popover contents,
+/// then fills them once `panel_rect` is known so the pre-shadow capture never bakes the drop shadow.
 pub fn fill_foreground_glass_slots(
     painter: &Painter,
-    shadow_slot: egui::layers::ShapeIdx,
-    glass_slot: egui::layers::ShapeIdx,
+    slots: ForegroundGlassSlots,
     rect: Rect,
     radius: u8,
     base_alpha: u8,
@@ -479,30 +527,34 @@ pub fn fill_foreground_glass_slots(
         return;
     }
 
-    if effects
+    let will_draw_shadow = effects
         && !matches!(
             theme,
             crate::config::ThemePreset::OledBlack
                 | crate::config::ThemePreset::FlatMinimal
                 | crate::config::ThemePreset::DeezerDark
-        )
-    {
+        );
+
+    if will_draw_shadow {
+        if let Some(cap_shape) = crate::ui::glass_gl::glass_capture_shape(
+            rect,
+            crate::ui::glass_gl::GlassPass::Foreground,
+        ) {
+            painter.set(slots.capture, cap_shape);
+        }
         let drop = egui::epaint::Shadow {
             offset: [0, 8],
             blur: 28,
             spread: 0,
             color: shade(0.42 * op),
         };
-        painter.set(shadow_slot, Shape::from(drop.as_shape(rect, cr)));
+        painter.set(slots.shadow, Shape::from(drop.as_shape(rect, cr)));
     }
 
     if crate::ui::glass_gl::should_use_shader() {
         let pointer = painter.ctx().input(|i| i.pointer.latest_pos());
-        let hover_intensity = if pointer.is_some_and(|p| rect.expand(48.0).contains(p)) {
-            0.85
-        } else {
-            0.25
-        };
+        let hover_intensity =
+            glass_hover_intensity(rect, pointer, 0.25, 0.85, GLASS_HOVER_FALLOFF_PTS);
         let spec = crate::ui::glass_gl::GlassSurfaceSpec::for_surface(
             crate::ui::glass_gl::GlassVariant::RegularPanel,
             crate::ui::glass_gl::GlassPass::Foreground,
@@ -513,14 +565,14 @@ pub fn fill_foreground_glass_slots(
             hover_intensity,
         );
         if let Some(cb_shape) = crate::ui::glass_gl::glass_surface_shape(rect, spec) {
-            painter.set(glass_slot, cb_shape);
+            painter.set(slots.glass, cb_shape);
             return;
         }
     }
 
     let (fill, rim, _) = resolve_2d_panel_style(theme, effects, base_alpha.max(220), op);
     painter.set(
-        glass_slot,
+        slots.glass,
         Shape::Vec(vec![
             egui::epaint::RectShape::filled(rect, cr, fill).into(),
             egui::epaint::RectShape::stroke(rect, cr, Stroke::new(1.0_f32, rim), StrokeKind::Inside)
@@ -2899,5 +2951,89 @@ mod tests {
         assert!(!is_scroll_near_bottom(f32::NAN, 600.0, 2000.0, 360.0));
         assert!(!is_scroll_near_bottom(100.0, 0.0, 2000.0, 360.0));
         assert!(!is_scroll_near_bottom(100.0, 600.0, 0.0, 360.0));
+    }
+
+    #[test]
+    fn glass_hover_intensity_smoothly_interpolates_without_step_discontinuity() {
+        let rect = Rect::from_min_max(pos2(12.0, 12.0), pos2(86.0, 700.0));
+        let min_i = 0.26_f32;
+        let max_i = 0.90_f32;
+        let falloff = GLASS_HOVER_FALLOFF_PTS;
+
+        // No pointer -> minimum ambient caustic intensity.
+        assert!((glass_hover_intensity(rect, None, min_i, max_i, falloff) - min_i).abs() < 1e-6);
+
+        // Inside rect and right on edge -> maximum intensity.
+        assert!(
+            (glass_hover_intensity(rect, Some(pos2(40.0, 200.0)), min_i, max_i, falloff) - max_i)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (glass_hover_intensity(rect, Some(pos2(86.0, 200.0)), min_i, max_i, falloff) - max_i)
+                .abs()
+                < 1e-6
+        );
+
+        // Midpoint of cubic smoothstep (`u = 0.5`) equals exact midpoint `(min + max) / 2`.
+        let mid = glass_hover_intensity(
+            rect,
+            Some(pos2(86.0 + falloff * 0.5, 200.0)),
+            min_i,
+            max_i,
+            falloff,
+        );
+        assert!((mid - (min_i + max_i) * 0.5).abs() < 1e-5);
+
+        // At and beyond `falloff_pts` -> settles cleanly at `min_intensity`.
+        assert!(
+            (glass_hover_intensity(
+                rect,
+                Some(pos2(86.0 + falloff, 200.0)),
+                min_i,
+                max_i,
+                falloff
+            ) - min_i)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (glass_hover_intensity(rect, Some(pos2(400.0, 200.0)), min_i, max_i, falloff) - min_i)
+                .abs()
+                < 1e-6
+        );
+
+        // Monotonic non-increasing across every 1px step with bounded derivative (no jump).
+        let mut prev = max_i;
+        for step in 1..=(falloff as i32) {
+            let cur = glass_hover_intensity(
+                rect,
+                Some(pos2(86.0 + step as f32, 200.0)),
+                min_i,
+                max_i,
+                falloff,
+            );
+            assert!(
+                cur <= prev + 1e-6,
+                "hover intensity must not increase with distance"
+            );
+            assert!(
+                (prev - cur) < 0.02,
+                "hover intensity must not jump abruptly across 1px ({prev} -> {cur})"
+            );
+            prev = cur;
+        }
+
+        // Degenerate / non-finite falloff stays finite and safe.
+        assert!(
+            (glass_hover_intensity(rect, Some(pos2(40.0, 200.0)), min_i, max_i, f32::NAN) - max_i)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (glass_hover_intensity(rect, Some(pos2(120.0, 200.0)), min_i, max_i, 0.0) - min_i)
+                .abs()
+                < 1e-6
+        );
     }
 }

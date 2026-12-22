@@ -37,7 +37,8 @@ use crate::ui::theme::{
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
 use crate::ui::widgets::{
     card_divider, chip_toggle, effective_track_like, empty_state, fill_foreground_glass_slots,
-    paint_floating_glass_panel, paint_spinner, pill_button, text_elided, track_row,
+    paint_floating_glass_panel, paint_spinner, pill_button, reserve_foreground_glass_slots,
+    text_elided, track_row,
 };
 
 #[derive(Default)]
@@ -87,6 +88,8 @@ pub fn render_quick_audio_popover(
     let mut panel_rect = Rect::NOTHING;
     Area::new(Id::new("motly_quick_audio_popover"))
         .order(Order::Foreground)
+        .movable(false)
+        .fade_in(false)
         .interactable(t > 0.5)
         .anchor(
             Align2::RIGHT_BOTTOM,
@@ -95,8 +98,7 @@ pub fn render_quick_audio_popover(
         .constrain_to(screen)
         .show(ctx, |ui| {
             let unclipped = ui.painter().with_clip_rect(screen);
-            let shadow_slot = unclipped.add(egui::Shape::Noop);
-            let glass_slot = unclipped.add(egui::Shape::Noop);
+            let glass_slots = reserve_foreground_glass_slots(&unclipped);
             if t < 0.995 {
                 ui.multiply_opacity(t);
             }
@@ -519,8 +521,7 @@ pub fn render_quick_audio_popover(
             if panel_rect.width() > 10.0 {
                 fill_foreground_glass_slots(
                     &unclipped,
-                    shadow_slot,
-                    glass_slot,
+                    glass_slots,
                     panel_rect,
                     20,
                     224,
@@ -601,6 +602,8 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
 
     Area::new(Id::new("motly_queue_drawer"))
         .order(Order::Foreground)
+        .movable(false)
+        .fade_in(false)
         .interactable(t > 0.5)
         .fixed_pos(rect.min + vec2(14.0, 14.0))
         .show(ctx, |ui| {
@@ -611,7 +614,7 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
                 24,
                 220,
                 props.dominant_tint,
-                t > 0.2,
+                true,
                 crate::ui::glass_gl::GlassVariant::RegularPanel,
                 crate::ui::glass_gl::GlassPass::Foreground,
                 t,
@@ -864,6 +867,8 @@ fn render_centered_glass_modal(
 
     Area::new(Id::new(scrim_id))
         .order(Order::Foreground)
+        .movable(false)
+        .fade_in(false)
         .interactable(t > 0.5)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
@@ -876,7 +881,7 @@ fn render_centered_glass_modal(
                 22,
                 232,
                 dominant_tint,
-                t > 0.2,
+                true,
                 crate::ui::glass_gl::GlassVariant::RegularPanel,
                 crate::ui::glass_gl::GlassPass::Foreground,
                 t,
@@ -891,6 +896,8 @@ fn render_centered_glass_modal(
 
     Area::new(Id::new(modal_id))
         .order(Order::Foreground)
+        .movable(false)
+        .fade_in(false)
         .interactable(t > 0.5)
         .fixed_pos(mrect.min + vec2(20.0, 18.0))
         .show(ctx, |ui| {
@@ -1238,6 +1245,8 @@ pub fn render_cast_popover(
     let mut panel_rect = Rect::NOTHING;
     Area::new(Id::new("motly_cast_popover"))
         .order(Order::Foreground)
+        .movable(false)
+        .fade_in(false)
         .interactable(t > 0.5)
         .anchor(
             Align2::RIGHT_BOTTOM,
@@ -1246,8 +1255,7 @@ pub fn render_cast_popover(
         .constrain_to(screen)
         .show(ctx, |ui| {
             let unclipped = ui.painter().with_clip_rect(screen);
-            let shadow_slot = unclipped.add(egui::Shape::Noop);
-            let glass_slot = unclipped.add(egui::Shape::Noop);
+            let glass_slots = reserve_foreground_glass_slots(&unclipped);
             if t < 0.995 {
                 ui.multiply_opacity(t);
             }
@@ -1533,8 +1541,7 @@ pub fn render_cast_popover(
             if panel_rect.width() > 10.0 {
                 fill_foreground_glass_slots(
                     &unclipped,
-                    shadow_slot,
-                    glass_slot,
+                    glass_slots,
                     panel_rect,
                     20,
                     224,
@@ -1690,6 +1697,8 @@ pub fn render_bookmarks_popover(
 
     let area = Area::new(Id::new("motly_bookmarks_popover"))
         .order(Order::Foreground)
+        .movable(false)
+        .fade_in(false)
         .interactable(t > 0.5)
         .constrain_to(screen);
     let area = if let Some(ax) = props.state.anchor_x {
@@ -1708,8 +1717,7 @@ pub fn render_bookmarks_popover(
     let mut panel_rect = Rect::NOTHING;
     area.show(ctx, |ui| {
         let unclipped = ui.painter().with_clip_rect(screen);
-        let shadow_slot = unclipped.add(egui::Shape::Noop);
-        let glass_slot = unclipped.add(egui::Shape::Noop);
+        let glass_slots = reserve_foreground_glass_slots(&unclipped);
         if t < 0.995 {
             ui.multiply_opacity(t);
         }
@@ -2163,8 +2171,7 @@ pub fn render_bookmarks_popover(
         if panel_rect.width() > 10.0 {
             fill_foreground_glass_slots(
                 &unclipped,
-                shadow_slot,
-                glass_slot,
+                glass_slots,
                 panel_rect,
                 20,
                 224,
