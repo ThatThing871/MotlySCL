@@ -5,14 +5,100 @@
 //! friendly endpoint naming, and resilient stream recovery helpers.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU16;
 #[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait};
-use cpal::{BufferSize, DeviceDescription, StreamError};
+use cpal::{BufferSize, DeviceDescription, SampleFormat, StreamError};
 use rodio::stream::{supported_output_configs, DeviceSinkBuilder, MixerDeviceSink};
+
+/// Preferred output channel count for music playback.
+///
+/// Opening virtual 5.1/7.1 surround endpoints (e.g. Razer 7.1 Surround Sound) at 2 channels
+/// lets Windows/APO apply surround virtualization cleanly without 8-bit driver distortion.
+pub const PREFERRED_OUTPUT_CHANNELS: u16 = 2;
+
+/// Pure metadata describing one supported output stream configuration for deterministic ranking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputConfigCandidate {
+    pub index: usize,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub is_f32: bool,
+    pub is_i16: bool,
+}
+
+/// Returns `true` when the device's OS default configuration exposes more than 2 channels
+/// (e.g. virtual 5.1/7.1 headsets), indicating we should try opening 2-channel stereo first.
+pub fn should_prefer_stereo_override(default_channels: u16) -> bool {
+    default_channels > PREFERRED_OUTPUT_CHANNELS
+}
+
+/// Ranks supported output configurations, preferring 2-channel stereo configs (matching
+/// `target_sample_rate`, then 48 kHz / 44.1 kHz, F32 > I16 > other) ahead of mono and >2ch
+/// surround configs. Zero-channel entries are ignored.
+pub fn rank_output_configs_stereo_first(
+    candidates: &[OutputConfigCandidate],
+    target_sample_rate: Option<u32>,
+) -> Vec<usize> {
+    let mut ranked: Vec<((u8, u8, u8, usize), usize)> = candidates
+        .iter()
+        .filter(|c| c.channels > 0)
+        .map(|c| {
+            let channel_rank = match c.channels {
+                PREFERRED_OUTPUT_CHANNELS => 0,
+                1 => 1,
+                _ => 2,
+            };
+            let rate_rank = match target_sample_rate {
+                Some(target) if c.sample_rate == target => 0,
+                _ if c.sample_rate == 48_000 => 1,
+                _ if c.sample_rate == 44_100 => 2,
+                _ if (48_001..=96_000).contains(&c.sample_rate) => 3,
+                _ => 4,
+            };
+            let format_rank = if c.is_f32 {
+                0
+            } else if c.is_i16 {
+                1
+            } else {
+                2
+            };
+            ((channel_rank, rate_rank, format_rank, c.index), c.index)
+        })
+        .collect();
+
+    ranked.sort_by_key(|&(key, _)| key);
+    ranked.into_iter().map(|(_, idx)| idx).collect()
+}
+
+/// Formats an actionable error message when Linux audio output cannot be opened.
+#[cfg(any(target_os = "linux", test))]
+pub fn format_linux_no_output_error(
+    server: SoundServerState,
+    has_pipewire_hint: bool,
+    has_pulse_hint: bool,
+) -> String {
+    if server.pipewire && !has_pipewire_hint {
+        "PipeWire is running, but no ALSA PipeWire bridge was found. Install 'pipewire-alsa' \
+         (e.g. 'sudo pacman -S pipewire-alsa' on Arch/CachyOS or 'sudo apt install pipewire-alsa' \
+         on Debian/Ubuntu) and restart MotlySCL."
+            .to_string()
+    } else if server.pipewire {
+        "PipeWire audio output is temporarily unavailable; waiting to reconnect.".to_string()
+    } else if server.pulse && !has_pulse_hint {
+        "PulseAudio is running, but no ALSA PulseAudio bridge was found. Install 'alsa-plugins' / \
+         'pulseaudio-alsa' and restart MotlySCL."
+            .to_string()
+    } else if server.pulse {
+        "PulseAudio sound server output unavailable; waiting to reconnect.".to_string()
+    } else {
+        "No usable audio output device available.".to_string()
+    }
+}
 
 /// Detected user-space sound servers in the active Linux desktop session.
 #[cfg(any(target_os = "linux", test))]
@@ -368,10 +454,85 @@ where
     }
 }
 
+fn try_open_ranked_configs<F>(
+    dev: &cpal::Device,
+    target_sr: Option<u32>,
+    stereo_only: bool,
+    on_fatal: &F,
+) -> Option<MixerDeviceSink>
+where
+    F: Fn() + Send + Sync + Clone + 'static,
+{
+    let configs: Vec<_> = supported_output_configs(dev).ok()?.collect();
+    let cands: Vec<OutputConfigCandidate> = configs
+        .iter()
+        .enumerate()
+        .filter(|(_, cfg)| !stereo_only || cfg.channels() == PREFERRED_OUTPUT_CHANNELS)
+        .map(|(index, cfg)| OutputConfigCandidate {
+            index,
+            channels: cfg.channels(),
+            sample_rate: cfg.sample_rate(),
+            is_f32: matches!(cfg.sample_format(), SampleFormat::F32),
+            is_i16: matches!(cfg.sample_format(), SampleFormat::I16),
+        })
+        .collect();
+    for idx in rank_output_configs_stereo_first(&cands, target_sr) {
+        if let Some(cfg) = configs.get(idx) {
+            let cb = make_error_cb(on_fatal.clone());
+            if let Ok(mut sink) = DeviceSinkBuilder::default()
+                .with_device(dev.clone())
+                .with_supported_config(cfg)
+                .with_buffer_size(BufferSize::Default)
+                .with_error_callback(cb)
+                .open_stream()
+            {
+                sink.log_on_drop(false);
+                return Some(sink);
+            }
+        }
+    }
+    None
+}
+
 fn try_open_device<F>(dev: cpal::Device, on_fatal: &F) -> Result<MixerDeviceSink, String>
 where
     F: Fn() + Send + Sync + Clone + 'static,
 {
+    let default_cfg = dev.default_output_config().ok();
+    let target_sr = default_cfg.as_ref().map(|c| c.sample_rate());
+    let prefer_stereo = default_cfg
+        .as_ref()
+        .is_some_and(|c| should_prefer_stereo_override(c.channels()));
+
+    if prefer_stereo {
+        if let Some(stereo_ch) = NonZeroU16::new(PREFERRED_OUTPUT_CHANNELS) {
+            let cb = make_error_cb(on_fatal.clone());
+            if let Ok(mut sink) = DeviceSinkBuilder::from_device(dev.clone()).and_then(|b| {
+                b.with_channels(stereo_ch)
+                    .with_error_callback(cb)
+                    .open_stream()
+            }) {
+                sink.log_on_drop(false);
+                return Ok(sink);
+            }
+
+            let cb_def = make_error_cb(on_fatal.clone());
+            if let Ok(mut sink) = DeviceSinkBuilder::from_device(dev.clone()).and_then(|b| {
+                b.with_channels(stereo_ch)
+                    .with_buffer_size(BufferSize::Default)
+                    .with_error_callback(cb_def)
+                    .open_stream()
+            }) {
+                sink.log_on_drop(false);
+                return Ok(sink);
+            }
+        }
+
+        if let Some(sink) = try_open_ranked_configs(&dev, target_sr, true, on_fatal) {
+            return Ok(sink);
+        }
+    }
+
     let cb = make_error_cb(on_fatal.clone());
     if let Ok(mut sink) = DeviceSinkBuilder::from_device(dev.clone())
         .and_then(|b| b.with_error_callback(cb).open_sink_or_fallback())
@@ -381,21 +542,10 @@ where
     }
 
     // Fallback when `default_output_config()` fails or Fixed buffer size is rejected by a
-    // USB DAC / Bluetooth profile / virtual node: walk `supported_output_configs` directly
-    // with `BufferSize::Default`.
-    let configs = supported_output_configs(&dev).map_err(|e| format!("{e}"))?;
-    for cfg in configs {
-        let cb2 = make_error_cb(on_fatal.clone());
-        if let Ok(mut sink) = DeviceSinkBuilder::default()
-            .with_device(dev.clone())
-            .with_supported_config(&cfg)
-            .with_buffer_size(BufferSize::Default)
-            .with_error_callback(cb2)
-            .open_stream()
-        {
-            sink.log_on_drop(false);
-            return Ok(sink);
-        }
+    // USB DAC / Bluetooth profile / virtual node: walk `supported_output_configs` ranked
+    // stereo-first with `BufferSize::Default`.
+    if let Some(sink) = try_open_ranked_configs(&dev, target_sr, false, on_fatal) {
+        return Ok(sink);
     }
 
     Err("Could not open audio output stream on device".to_string())
@@ -469,12 +619,15 @@ where
     }
 
     let ranked = rank_linux_auto_devices(&descriptors, server);
-    let has_server_hint = descriptors.iter().any(|d| {
-        matches!(
-            classify_linux_device(&d.driver_id, &d.name, &d.extended_lower),
-            LinuxDeviceClass::PipeWireServer | LinuxDeviceClass::PulseServer
-        )
+    let has_pipewire_hint = descriptors.iter().any(|d| {
+        classify_linux_device(&d.driver_id, &d.name, &d.extended_lower)
+            == LinuxDeviceClass::PipeWireServer
     });
+    let has_pulse_hint = descriptors.iter().any(|d| {
+        classify_linux_device(&d.driver_id, &d.name, &d.extended_lower)
+            == LinuxDeviceClass::PulseServer
+    });
+    let has_server_hint = has_pipewire_hint || has_pulse_hint;
     let has_default_hint = descriptors
         .iter()
         .any(|d| d.driver_id.trim().eq_ignore_ascii_case("default"));
@@ -497,11 +650,11 @@ where
         }
     }
 
-    Err(if server.any_active() {
-        "PipeWire/PulseAudio sound server output unavailable; waiting to reconnect".to_string()
-    } else {
-        "No usable audio output device available".to_string()
-    })
+    Err(format_linux_no_output_error(
+        server,
+        has_pipewire_hint,
+        has_pulse_hint,
+    ))
 }
 
 /// Opens the preferred output device or falls back cleanly without bypassing active Linux sound servers.
@@ -728,5 +881,130 @@ mod tests {
         assert_eq!(fallback_sig, Some((String::new(), "Headphones".to_string())));
 
         assert_eq!(select_output_signature(String::new(), String::new), None);
+    }
+
+    #[test]
+    fn stereo_override_triggers_only_for_multichannel_surround_defaults() {
+        assert!(!should_prefer_stereo_override(0));
+        assert!(!should_prefer_stereo_override(1));
+        assert!(!should_prefer_stereo_override(2));
+        assert!(should_prefer_stereo_override(4));
+        assert!(should_prefer_stereo_override(6));
+        assert!(should_prefer_stereo_override(8));
+    }
+
+    #[test]
+    fn rank_output_configs_prefers_stereo_over_surround_and_matches_sample_rate() {
+        let cands = vec![
+            OutputConfigCandidate {
+                index: 0,
+                channels: 8,
+                sample_rate: 48_000,
+                is_f32: true,
+                is_i16: false,
+            },
+            OutputConfigCandidate {
+                index: 1,
+                channels: 6,
+                sample_rate: 48_000,
+                is_f32: true,
+                is_i16: false,
+            },
+            OutputConfigCandidate {
+                index: 2,
+                channels: 2,
+                sample_rate: 44_100,
+                is_f32: false,
+                is_i16: true,
+            },
+            OutputConfigCandidate {
+                index: 3,
+                channels: 2,
+                sample_rate: 48_000,
+                is_f32: false,
+                is_i16: true,
+            },
+            OutputConfigCandidate {
+                index: 4,
+                channels: 2,
+                sample_rate: 48_000,
+                is_f32: true,
+                is_i16: false,
+            },
+            OutputConfigCandidate {
+                index: 5,
+                channels: 1,
+                sample_rate: 48_000,
+                is_f32: true,
+                is_i16: false,
+            },
+            OutputConfigCandidate {
+                index: 6,
+                channels: 0,
+                sample_rate: 48_000,
+                is_f32: true,
+                is_i16: false,
+            },
+        ];
+
+        // With 48 kHz target (e.g. Razer 7.1 default 8ch @ 48 kHz):
+        // 2ch 48k F32 -> 2ch 48k I16 -> 2ch 44.1k I16 -> 1ch -> 8ch/6ch surround (0ch dropped).
+        assert_eq!(
+            rank_output_configs_stereo_first(&cands, Some(48_000)),
+            vec![4, 3, 2, 5, 0, 1]
+        );
+
+        // If device target is 44.1 kHz, stereo 44.1 kHz jumps ahead of stereo 48 kHz.
+        assert_eq!(
+            rank_output_configs_stereo_first(&cands, Some(44_100)),
+            vec![2, 4, 3, 5, 0, 1]
+        );
+
+        // Surround-only device still falls back cleanly in stable order.
+        let surround_only = &cands[0..2];
+        assert_eq!(
+            rank_output_configs_stereo_first(surround_only, Some(48_000)),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn linux_no_output_error_guides_pipewire_alsa_installation_when_bridge_missing() {
+        // Even if a stale Pulse ALSA hint exists, PipeWire without a PipeWire ALSA bridge
+        // still guides users to install `pipewire-alsa`.
+        let missing_pw_alsa = format_linux_no_output_error(
+            SoundServerState {
+                pipewire: true,
+                pulse: false,
+            },
+            false,
+            true,
+        );
+        assert!(missing_pw_alsa.contains("pipewire-alsa"));
+        assert!(missing_pw_alsa.contains("pacman"));
+
+        let pw_busy = format_linux_no_output_error(
+            SoundServerState {
+                pipewire: true,
+                pulse: true,
+            },
+            true,
+            true,
+        );
+        assert!(!pw_busy.contains("pipewire-alsa"));
+        assert!(pw_busy.contains("PipeWire"));
+
+        let missing_pulse_alsa = format_linux_no_output_error(
+            SoundServerState {
+                pipewire: false,
+                pulse: true,
+            },
+            false,
+            false,
+        );
+        assert!(missing_pulse_alsa.contains("pulseaudio-alsa"));
+
+        let bare_alsa = format_linux_no_output_error(SoundServerState::default(), false, false);
+        assert!(bare_alsa.contains("No usable audio output device"));
     }
 }

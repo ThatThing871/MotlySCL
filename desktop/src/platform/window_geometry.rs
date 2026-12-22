@@ -58,6 +58,25 @@ pub fn compute_miniplayer_corner_pos(
     [max_x.max(min_x), max_y.max(min_y)]
 }
 
+/// Computes `(ptMaxPosition, ptMaxSize)` for Win32 `WM_GETMINMAXINFO` relative to the monitor
+/// currently hosting the window so maximizing on a secondary display larger than (or at a
+/// different DPI from) the primary display fits `rc_work` cleanly without overflowing.
+#[cfg(any(target_os = "windows", test))]
+pub fn compute_maximized_minmax_bounds(
+    rc_work: WorkAreaPx,
+    rc_monitor: WorkAreaPx,
+) -> ([i32; 2], [i32; 2]) {
+    let pos_x = rc_work.left.saturating_sub(rc_monitor.left);
+    let pos_y = rc_work.top.saturating_sub(rc_monitor.top);
+    let width = rc_work.right.saturating_sub(rc_work.left).max(1);
+    let mut height = rc_work.bottom.saturating_sub(rc_work.top).max(1);
+    // Auto-hide taskbar spans the full monitor rect; reserve 1px at bottom so hover still reveals it.
+    if rc_work == rc_monitor {
+        height = height.saturating_sub(1).max(1);
+    }
+    ([pos_x, pos_y], [width, height])
+}
+
 /// Clamps a saved window outer position `[x, y]` so the window stays fully inside `work`
 /// (e.g., after monitor disconnect or layout change).
 pub fn clamp_pos_to_work_area(pos: [i32; 2], win_size_px: [i32; 2], work: WorkAreaPx) -> [i32; 2] {
@@ -283,6 +302,51 @@ mod tests {
         assert_eq!(
             sanitize_window_size([10_000.0, 9_000.0]),
             Some(MAX_SAVED_WINDOW_SIZE)
+        );
+    }
+
+    #[test]
+    fn maximized_minmax_bounds_fit_secondary_and_autohide_monitors() {
+        // Primary 1080p with 40px bottom taskbar.
+        let mon1 = WorkAreaPx {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let work1 = WorkAreaPx {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(
+            compute_maximized_minmax_bounds(work1, mon1),
+            ([0, 0], [1920, 1040])
+        );
+
+        // Larger secondary 1440p monitor placed to the left (negative coordinates) with 48px top bar.
+        let mon2 = WorkAreaPx {
+            left: -2560,
+            top: -180,
+            right: 0,
+            bottom: 1260,
+        };
+        let work2 = WorkAreaPx {
+            left: -2560,
+            top: -132,
+            right: 0,
+            bottom: 1260,
+        };
+        assert_eq!(
+            compute_maximized_minmax_bounds(work2, mon2),
+            ([0, 48], [2560, 1392])
+        );
+
+        // Auto-hide taskbar (`rc_work == rc_monitor`) reserves 1px at the bottom edge.
+        assert_eq!(
+            compute_maximized_minmax_bounds(mon1, mon1),
+            ([0, 0], [1920, 1079])
         );
     }
 }

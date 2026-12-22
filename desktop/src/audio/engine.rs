@@ -408,15 +408,19 @@ impl AudioEngine {
         let tx_thread = cmd_tx.clone();
         let dev_thread = selected_device.clone();
         let hidden_thread = window_hidden.clone();
+        let ev_out_thread = event_tx.clone();
+        let rep_out_thread = repaint_notify.clone();
 
         let _ = std::thread::Builder::new()
             .name("audio-output".into())
             .spawn(move || {
+                crate::audio::priority::promote_audio_worker_thread();
                 let mut sink: Option<MixerDeviceSink> = None;
                 let mut need_open = true;
                 let mut is_reconnect_open = false;
                 let mut fail_streak: u32 = 0;
                 let mut last_reconnect = Instant::now() - Duration::from_secs(10);
+                let mut last_reported_err: Option<String> = None;
 
                 loop {
                     if sink.is_none() && need_open && !suspended_thread.load(Ordering::Acquire) {
@@ -445,6 +449,7 @@ impl AudioEngine {
                                 need_open = false;
                                 is_reconnect_open = false;
                                 fail_streak = 0;
+                                last_reported_err = None;
                                 suspended_thread.store(false, Ordering::Release);
                                 err_thread.store(false, Ordering::Release);
                                 ready_thread.store(true, Ordering::Release);
@@ -452,12 +457,21 @@ impl AudioEngine {
                                 let _g = lock_unpoisoned(&wake_thread.0);
                                 wake_thread.1.notify_all();
                             }
-                            Err(_) => {
+                            Err(err_msg) => {
                                 ready_thread.store(false, Ordering::Release);
                                 err_thread.store(true, Ordering::Release);
                                 need_open = true;
                                 is_reconnect_open = false;
                                 fail_streak = fail_streak.saturating_add(1);
+                                if last_reported_err.as_deref() != Some(err_msg.as_str()) {
+                                    eprintln!("[audio] {err_msg}");
+                                    last_reported_err = Some(err_msg.clone());
+                                    let _ = ev_out_thread
+                                        .send(AppEvent::AudioOutputError(err_msg));
+                                    if !hidden_thread.load(Ordering::Acquire) {
+                                        (rep_out_thread)();
+                                    }
+                                }
                             }
                         }
                     }
@@ -1179,6 +1193,10 @@ impl AudioEngine {
     ) -> Result<(ManagedPlayer, Option<f64>, f64, u64), String> {
         let vol = *lock_unpoisoned(&self.volume);
         self.build_player_from_file_with_params(path, start_paused, initial_seek_secs, vol, None)
+    }
+
+    pub fn has_device_error(&self) -> bool {
+        self.device_error.load(Ordering::Acquire)
     }
 
     pub fn set_output_device(&self, device_name: Option<String>) {

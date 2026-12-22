@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
     DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -27,12 +27,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetShellWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
     IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER,
-    SM_CXSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WM_ERASEBKGND,
-    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WNDPROC, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, MINMAXINFO, NCCALCSIZE_PARAMS,
+    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WNDPROC,
+    WS_CAPTION, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
+
+use crate::platform::window_geometry::{compute_maximized_minmax_bounds, WorkAreaPx};
 
 #[derive(Clone, Copy)]
 struct WindowProcEntry {
@@ -314,6 +317,34 @@ fn lookup_entry(hwnd: HWND) -> Option<WindowProcEntry> {
         .copied()
 }
 
+unsafe fn monitor_info_for_window(hwnd: HWND) -> Option<MONITORINFO> {
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if monitor.is_null() {
+        return None;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rcWork: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dwFlags: 0,
+    };
+    if GetMonitorInfoW(monitor, &mut mi) != 0 {
+        Some(mi)
+    } else {
+        None
+    }
+}
+
 unsafe fn call_orig(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let prev = lookup_entry(hwnd).map(|e| e.orig_proc).unwrap_or(0);
     if prev != 0 {
@@ -350,36 +381,47 @@ unsafe extern "system" fn frameless_wndproc(
     }
 
     match msg {
+        WM_GETMINMAXINFO => {
+            // Let winit / DefWindowProc populate `ptMinTrackSize` / `ptMaxTrackSize` first.
+            let res = call_orig(hwnd, msg, wparam, lparam);
+            if lparam == 0 {
+                return res;
+            }
+            let Some(mi) = monitor_info_for_window(hwnd) else {
+                return res;
+            };
+            let rc_work = WorkAreaPx {
+                left: mi.rcWork.left,
+                top: mi.rcWork.top,
+                right: mi.rcWork.right,
+                bottom: mi.rcWork.bottom,
+            };
+            let rc_monitor = WorkAreaPx {
+                left: mi.rcMonitor.left,
+                top: mi.rcMonitor.top,
+                right: mi.rcMonitor.right,
+                bottom: mi.rcMonitor.bottom,
+            };
+            let ([px, py], [sx, sy]) = compute_maximized_minmax_bounds(rc_work, rc_monitor);
+            let mmi = &mut *(lparam as *mut MINMAXINFO);
+            mmi.ptMaxPosition = POINT { x: px, y: py };
+            mmi.ptMaxSize = POINT { x: sx, y: sy };
+            0
+        }
         WM_NCCALCSIZE => {
             if wparam != 0 && lparam != 0 {
                 let params = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
                 if IsZoomed(hwnd) != 0 {
-                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                    let mut mi = MONITORINFO {
-                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                        rcMonitor: RECT {
-                            left: 0,
-                            top: 0,
-                            right: 0,
-                            bottom: 0,
-                        },
-                        rcWork: RECT {
-                            left: 0,
-                            top: 0,
-                            right: 0,
-                            bottom: 0,
-                        },
-                        dwFlags: 0,
+                    let Some(mi) = monitor_info_for_window(hwnd) else {
+                        return 0;
                     };
-                    if GetMonitorInfoW(monitor, &mut mi) != 0 {
-                        params.rgrc[0] = mi.rcWork;
-                        if mi.rcWork.left == mi.rcMonitor.left
-                            && mi.rcWork.top == mi.rcMonitor.top
-                            && mi.rcWork.right == mi.rcMonitor.right
-                            && mi.rcWork.bottom == mi.rcMonitor.bottom
-                        {
-                            params.rgrc[0].bottom -= 1;
-                        }
+                    params.rgrc[0] = mi.rcWork;
+                    if mi.rcWork.left == mi.rcMonitor.left
+                        && mi.rcWork.top == mi.rcMonitor.top
+                        && mi.rcWork.right == mi.rcMonitor.right
+                        && mi.rcWork.bottom == mi.rcMonitor.bottom
+                    {
+                        params.rgrc[0].bottom -= 1;
                     }
                 }
                 return 0;

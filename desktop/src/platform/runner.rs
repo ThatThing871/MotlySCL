@@ -38,6 +38,10 @@ use glutin_winit::{ApiPreference, DisplayBuilder};
 use raw_window_handle::HasWindowHandle as _;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
+#[cfg(any(target_os = "linux", test))]
+use winit::dpi::PhysicalPosition;
+#[cfg(any(target_os = "linux", test))]
+use winit::event::MouseScrollDelta;
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Icon, UserAttentionType, Window, WindowAttributes, WindowId};
@@ -50,6 +54,31 @@ use winit::platform::x11::WindowAttributesExtX11;
 use crate::platform::tray::{TrayWakeFn, TrayWakeIntent};
 #[cfg(target_os = "windows")]
 use crate::platform::win_frameless;
+
+/// Touchpad pixel-scroll multiplier on Linux (Wayland/X11) to match GTK 4 feel without
+/// over-amplifying discrete mouse-wheel `LineDelta` detents.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const LINUX_TOUCHPAD_SCROLL_MULTIPLIER: f64 = 2.5;
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn scale_mouse_scroll_delta(
+    delta: MouseScrollDelta,
+    is_linux: bool,
+) -> MouseScrollDelta {
+    if !is_linux {
+        return delta;
+    }
+    match delta {
+        MouseScrollDelta::PixelDelta(pos) => {
+            let sx = pos.x * LINUX_TOUCHPAD_SCROLL_MULTIPLIER;
+            let sx = if sx.is_finite() { sx } else { 0.0 };
+            let sy = pos.y * LINUX_TOUCHPAD_SCROLL_MULTIPLIER;
+            let sy = if sy.is_finite() { sy } else { 0.0 };
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(sx, sy))
+        }
+        line @ MouseScrollDelta::LineDelta(_, _) => line,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum RunnerEvent {
@@ -909,6 +938,15 @@ impl MotlyRunner {
         st.gl_state.window.request_redraw();
     }
 
+    fn sync_maximized_state(st: &mut ActiveRunner) {
+        let max =
+            crate::platform::window_geometry::is_window_actually_maximized(&st.gl_state.window);
+        if st.is_maximized != max {
+            st.is_maximized = max;
+            crate::ui::titlebar::set_window_maximized(max);
+        }
+    }
+
     fn restore_from_tray(st: &mut ActiveRunner, hidden: &Arc<AtomicBool>) {
         st.minimized_sleep = false;
         st.occluded = false;
@@ -1678,6 +1716,20 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             st.next_repaint = Some(Instant::now());
         }
 
+        #[cfg(target_os = "linux")]
+        let event = match event {
+            WindowEvent::MouseWheel {
+                device_id,
+                delta,
+                phase,
+            } => WindowEvent::MouseWheel {
+                device_id,
+                delta: scale_mouse_scroll_delta(delta, true),
+                phase,
+            },
+            other => other,
+        };
+
         if let WindowEvent::Resized(size) = &event {
             if (size.width == 0 && size.height == 0)
                 || st.gl_state.window.is_minimized() == Some(true)
@@ -1686,24 +1738,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 return;
             }
             st.gl_state.resize(*size);
-            #[cfg(target_os = "windows")]
-            if let Ok(wh) = st.gl_state.window.window_handle() {
-                if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
-                    let max = win_frameless::is_maximized(h.hwnd.get() as *mut std::ffi::c_void);
-                    if st.is_maximized != max {
-                        st.is_maximized = max;
-                        crate::ui::titlebar::set_window_maximized(max);
-                    }
-                }
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let max = st.gl_state.window.is_maximized();
-                if st.is_maximized != max {
-                    st.is_maximized = max;
-                    crate::ui::titlebar::set_window_maximized(max);
-                }
-            }
+            Self::sync_maximized_state(st);
             if !st.occluded {
                 st.redraw_queued_at = None;
                 st.next_repaint = Some(Instant::now());
@@ -1718,8 +1753,22 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             return;
         }
 
+        let is_scale_changed = matches!(event, WindowEvent::ScaleFactorChanged { .. });
         let resp = st.egui_winit.on_window_event(&st.gl_state.window, &event);
-        if resp.repaint && !st.occluded && st.gl_state.window.is_minimized() != Some(true) {
+        if is_scale_changed {
+            let inner = st.gl_state.window.inner_size();
+            if inner.width > 0 && inner.height > 0 {
+                st.gl_state.ensure_surface_size(inner);
+            }
+            Self::sync_maximized_state(st);
+            if !st.occluded && st.gl_state.window.is_minimized() != Some(true) {
+                st.covered_by_foreground = false;
+                let now = Instant::now();
+                st.next_repaint = Some(now);
+                st.redraw_queued_at = Some(now);
+                st.gl_state.window.request_redraw();
+            }
+        } else if resp.repaint && !st.occluded && st.gl_state.window.is_minimized() != Some(true) {
             st.next_repaint = Some(Instant::now());
         }
     }
@@ -2180,6 +2229,35 @@ mod tests {
         assert_eq!(
             covered_aware_repaint_delay(Duration::from_millis(120), true, true),
             None
+        );
+    }
+
+    #[test]
+    fn linux_touchpad_scroll_scales_pixel_delta_only_and_leaves_line_delta_untouched() {
+        let px = MouseScrollDelta::PixelDelta(PhysicalPosition::new(2.0, -4.0));
+        assert_eq!(
+            scale_mouse_scroll_delta(px, true),
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(5.0, -10.0))
+        );
+        // Non-Linux platforms keep PixelDelta 1:1.
+        assert_eq!(scale_mouse_scroll_delta(px, false), px);
+
+        // Discrete mouse wheel detents (LineDelta) must stay untouched on Linux.
+        let line = MouseScrollDelta::LineDelta(0.0, -3.0);
+        assert_eq!(scale_mouse_scroll_delta(line, true), line);
+        assert_eq!(scale_mouse_scroll_delta(line, false), line);
+
+        // Non-finite inputs and post-multiplication overflows sanitize safely to 0.0.
+        let bad = MouseScrollDelta::PixelDelta(PhysicalPosition::new(f64::NAN, f64::INFINITY));
+        assert_eq!(
+            scale_mouse_scroll_delta(bad, true),
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0))
+        );
+        let overflow =
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(f64::MAX, -f64::MAX));
+        assert_eq!(
+            scale_mouse_scroll_delta(overflow, true),
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0))
         );
     }
 }

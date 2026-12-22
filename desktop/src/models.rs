@@ -526,5 +526,6 @@ pub enum AppEvent {
         bytes: u64,
         tracks: usize,
     },
+    AudioOutputError(String),
     AudioEnded,
 }
