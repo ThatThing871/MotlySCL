@@ -20,7 +20,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::{ColorImage, PaintCallback, PaintCallbackInfo, Painter, Rect, Shape};
@@ -33,15 +33,52 @@ pub const AMBIENT_RGBA_LEN: usize = AMBIENT_TEX_SIDE * AMBIENT_TEX_SIDE * 4;
 const CROSSFADE_SECS: f64 = 1.25;
 
 static AMBIENT_GPU_OK: AtomicBool = AtomicBool::new(true);
+static CURRENT_FRAME_ID: AtomicU64 = AtomicU64::new(0);
 static ENGINE: OnceLock<Mutex<AmbientEngine>> = OnceLock::new();
 
 fn engine() -> &'static Mutex<AmbientEngine> {
     ENGINE.get_or_init(|| Mutex::new(AmbientEngine::default()))
 }
 
+/// Advances the monotonic painted-frame counter once per rendered frame in `runner.rs`
+/// so idle Living Light GPU resources can be released cleanly after leaving Now Playing.
+pub fn begin_frame() -> u64 {
+    CURRENT_FRAME_ID.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub(crate) const fn should_release_unused_gpu(
+    has_gpu: bool,
+    current_frame: u64,
+    last_drawn_frame: u64,
+    idle_frames: u64,
+) -> bool {
+    has_gpu && current_frame.saturating_sub(last_drawn_frame) >= idle_frames
+}
+
 /// Returns `true` when the GPU supports OpenGL 3.2+ / GLES 3.0+ for the Living Light shader.
 pub fn is_supported() -> bool {
     AMBIENT_GPU_OK.load(Ordering::Acquire) && crate::ui::glass_gl::gpu_supported()
+}
+
+/// Releases Living Light OpenGL resources (program, VAO, `32×32` textures) after `idle_frames`
+/// consecutive painted frames without rendering Now Playing (symmetric with
+/// `glass_gl::release_unused_fbos`). Returns `true` if GPU objects were freed.
+pub fn release_unused_gpu_resources(
+    gl: &glow::Context,
+    current_frame: u64,
+    idle_frames: u64,
+) -> bool {
+    let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
+    if should_release_unused_gpu(
+        guard.gpu.is_some(),
+        current_frame,
+        guard.last_drawn_frame,
+        idle_frames,
+    ) {
+        guard.release_all_gpu(gl, false)
+    } else {
+        false
+    }
 }
 
 /// Releases all OpenGL resources owned by the Living Light shader (program, VAO, `32×32` textures)
@@ -376,6 +413,7 @@ struct AmbientProgram {
 
 struct AmbientEngine {
     gpu: Option<AmbientProgram>,
+    last_drawn_frame: u64,
     source_key: u64,
     has_uploaded: bool,
     crossfade_start: f64,
@@ -393,6 +431,7 @@ impl Default for AmbientEngine {
         let idle = palette_to_norm_rgb(ArtworkPalette::idle());
         Self {
             gpu: None,
+            last_drawn_frame: 0,
             source_key: 0,
             has_uploaded: false,
             crossfade_start: -1.0,
@@ -543,6 +582,7 @@ impl AmbientEngine {
         let Some(gpu) = self.gpu.take() else {
             return false;
         };
+        self.last_drawn_frame = 0;
         self.has_uploaded = false;
         self.source_key = 0;
         self.crossfade_start = -1.0;
@@ -723,6 +763,7 @@ fn render_ambient_callback(
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
         crate::ui::glass_gl::restore_egui_callback_state(gl, target_fbo);
     }
+    guard.last_drawn_frame = CURRENT_FRAME_ID.load(Ordering::Acquire);
 }
 
 // Apple Music-inspired Hybrid Living Mesh ambient shader:
@@ -973,5 +1014,14 @@ mod tests {
         );
         assert!(eng.pal_fade_start < 0.0);
         assert!((p_end[0][2] - 240.0 / 255.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ambient_unused_gpu_release_triggers_after_idle_hysteresis() {
+        assert!(!should_release_unused_gpu(false, 20, 1, 8));
+        assert!(!should_release_unused_gpu(true, 10, 10, 8));
+        assert!(!should_release_unused_gpu(true, 17, 10, 8));
+        assert!(should_release_unused_gpu(true, 18, 10, 8));
+        assert!(should_release_unused_gpu(true, 100, 10, 8));
     }
 }

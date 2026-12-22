@@ -353,7 +353,7 @@ pub fn render_daily_mix_hero(
             pos2(card_r.center().x - 16.0, card_r.center().y + 4.0),
             egui::Align2::CENTER_CENTER,
             watermark,
-            bold(72.0),
+            bold(30.0),
             wm_col,
         );
     }

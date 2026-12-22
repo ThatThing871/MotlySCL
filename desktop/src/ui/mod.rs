@@ -132,7 +132,101 @@ use crate::updater::{
 use crate::waveform::WaveformCache;
 
 const SEARCH_PAGE_SIZE: usize = 25;
-const HIDDEN_LIST_EVICT_DELAY: Duration = Duration::from_secs(28);
+const HIDDEN_LIST_EVICT_DELAY: Duration = Duration::from_secs(7);
+const LIBRARY_KAWARP_IDLE_DELAY: Duration = Duration::from_secs(6);
+const OPEN_IDLE_TRIM_DELAY: Duration = Duration::from_secs(20);
+
+/// One-shot debounced open-window heap trim schedule: fires exactly ONCE ~20s after the
+/// most recent artwork decode burst or overlay/drawer/playlist close, then stays completely
+/// silent until another burst occurs (zero periodic polling or page-fault thrash).
+#[derive(Default)]
+struct OpenIdleTrimSchedule {
+    due_at: Option<Instant>,
+}
+
+impl OpenIdleTrimSchedule {
+    fn note_activity(&mut self, now: Instant) {
+        self.due_at = Some(now + OPEN_IDLE_TRIM_DELAY);
+    }
+
+    fn clear(&mut self) {
+        self.due_at = None;
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.due_at
+    }
+
+    fn poll_due(&mut self, now: Instant) -> bool {
+        if self.due_at.is_some_and(|due| now >= due) {
+            self.due_at = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TabLeaveCleanupPlan {
+    clear_animations_and_media_caches: bool,
+    clear_discover: bool,
+    clear_feed: bool,
+    clear_search: bool,
+    clear_playlist_tracks: bool,
+    clear_output_devices: bool,
+    clear_likes_filter: bool,
+    arm_font_atlas_reclaim: bool,
+}
+
+fn plan_tab_leave_cleanup(prev_tab: NavTab, next_tab: NavTab) -> TabLeaveCleanupPlan {
+    if prev_tab == next_tab {
+        return TabLeaveCleanupPlan::default();
+    }
+    TabLeaveCleanupPlan {
+        clear_animations_and_media_caches: true,
+        clear_discover: prev_tab == NavTab::Discover,
+        clear_feed: prev_tab == NavTab::Following,
+        clear_search: prev_tab == NavTab::Search,
+        clear_playlist_tracks: prev_tab == NavTab::Playlists,
+        clear_output_devices: prev_tab == NavTab::Settings,
+        clear_likes_filter: prev_tab == NavTab::Likes,
+        arm_font_atlas_reclaim: prev_tab == NavTab::Discover,
+    }
+}
+
+fn evict_non_imported_playlist_tracks(
+    playlists: &mut [Playlist],
+    imported_playlists: &[Playlist],
+    keep_playlist_id: Option<u64>,
+) -> usize {
+    let mut cleared_playlists = 0usize;
+    for pl in playlists {
+        if keep_playlist_id != Some(pl.id)
+            && !imported_playlists.iter().any(|ip| ip.id == pl.id)
+            && !pl.tracks.is_empty()
+        {
+            pl.tracks.clear();
+            pl.tracks.shrink_to_fit();
+            cleared_playlists += 1;
+        }
+    }
+    cleared_playlists
+}
+
+/// Returns `true` when an async `PlaylistTracksLoaded` response should populate
+/// `self.playlists` in RAM (the playlist is still open on the Playlists tab, or it is a
+/// locally imported playlist). Late responses after closing a playlist or leaving the
+/// Playlists tab must not re-populate evicted library track buffers.
+pub(super) fn should_cache_loaded_library_playlist(
+    active_tab: NavTab,
+    selected_playlist_id: Option<u64>,
+    imported_playlists: &[Playlist],
+    playlist_id: u64,
+) -> bool {
+    (active_tab == NavTab::Playlists && selected_playlist_id == Some(playlist_id))
+        || imported_playlists.iter().any(|ip| ip.id == playlist_id)
+}
 
 pub(super) struct PendingLikeToggle {
     pub req_gen: u64,
@@ -402,16 +496,22 @@ pub struct MotlyApp {
     bg_time: f64,
     last_frame_time: f64,
     /// Tracks how long library lists have been hidden (Now Playing / Settings / Miniplayer)
-    /// so offscreen thumbnails are evicted after a ~28s debounce without flashing on quick visits.
+    /// so offscreen thumbnails are evicted after a short ~7s debounce without flashing on quick visits.
     hidden_list_since: Option<Instant>,
-    /// True once the 28s hidden-list thumbnail eviction has already run for the current visit.
+    /// True once the hidden-list thumbnail eviction has already run for the current visit.
     hidden_list_evicted: bool,
     /// One-shot flag telling `runner.rs` to reclaim process pages AFTER `paint_and_update_textures`
     /// + `swap_buffers` finish deleting freed GPU textures / FBOs.
     post_paint_trim_requested: bool,
-    /// Tracks whether the giant Lyrics view was open so closing Now Playing can run a single
-    /// bounded check to reclaim an oversized glyph atlas (> 4 MiB).
-    lyrics_session_rendered: bool,
+    /// Armed whenever a high-glyph view (Lyrics, Discover, Artist Profile) was rendered or left
+    /// so the next quiet transition runs a single bounded check (`>= 4 MiB`) to reclaim the atlas.
+    font_atlas_reclaim_armed: bool,
+    /// One-shot debounced open-window heap trim (~20s after artwork decodes or closing overlays).
+    open_idle_trim: OpenIdleTrimSchedule,
+    /// Tracks whether any floating overlay/drawer/modal was open on the prior frame.
+    had_overlay_open: bool,
+    /// Last genuine pointer/scroll/keyboard interaction timestamp for idle Library `Kawarp` pacing.
+    last_user_input_at: Instant,
 
     toast: Option<Toast>,
     /// Set while the credential-store warning is active so we do not re-toast on
@@ -904,7 +1004,10 @@ impl MotlyApp {
             hidden_list_since: None,
             hidden_list_evicted: false,
             post_paint_trim_requested: false,
-            lyrics_session_rendered: false,
+            font_atlas_reclaim_armed: false,
+            open_idle_trim: OpenIdleTrimSchedule::default(),
+            had_overlay_open: false,
+            last_user_input_at: Instant::now(),
             toast: None,
             secret_store_warned: false,
             token_pending_persist: false,
@@ -1069,27 +1172,53 @@ impl MotlyApp {
     }
 
     pub(super) fn cleanup_on_tab_leave(&mut self, prev_tab: NavTab, next_tab: NavTab) -> bool {
+        let plan = plan_tab_leave_cleanup(prev_tab, next_tab);
         let mut freed_heavy = false;
-        if prev_tab != next_tab {
+        if plan.clear_animations_and_media_caches {
             // Bound `egui::AnimationManager` growth across scrolled virtualized track lists
             // without ever clearing animations mid-frame (which would jitter hover transitions).
-            // Deliberately preserves `search_results` across short-term tab switches.
             self.egui_ctx.clear_animations();
+            let active_art = self
+                .current_track()
+                .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()))
+                .map(str::to_string);
+            if self.artwork.evict_all_except_active(active_art.as_deref()) > 0 {
+                freed_heavy = true;
+            }
+            self.waveform.clear();
         }
-        if prev_tab == NavTab::Discover && next_tab != NavTab::Discover {
+        if plan.clear_discover {
             self.clear_discover_state();
             freed_heavy = true;
         }
-        if prev_tab == NavTab::Following && next_tab != NavTab::Following {
+        if plan.clear_feed {
             self.clear_feed_state();
             freed_heavy = true;
         }
-        if prev_tab == NavTab::Settings && next_tab != NavTab::Settings {
+        if plan.clear_search {
+            let had_results = !self.search_results.is_empty() || !self.search_users.is_empty();
+            // Always bump `search_gen` & clear `search_busy` so an in-flight first-page
+            // search response cannot populate `search_results` or keep the spinner running
+            // after leaving the Search tab.
+            self.clear_search_state();
+            freed_heavy |= had_results;
+        }
+        if plan.clear_playlist_tracks {
+            self.selected_playlist_id = None;
+            if self.clear_cached_playlist_tracks(None) {
+                freed_heavy = true;
+            }
+        }
+        if plan.clear_output_devices {
             self.output_devices.clear();
             self.output_devices.shrink_to_fit();
         }
-        if prev_tab == NavTab::Likes && next_tab != NavTab::Likes {
+        if plan.clear_likes_filter {
+            // Preserve `likes_tracks` pagination for large Likes libraries; drop only filter cache.
             self.likes_filtered_cache = None;
+        }
+        if plan.arm_font_atlas_reclaim {
+            self.font_atlas_reclaim_armed = true;
         }
         freed_heavy
     }
@@ -1186,19 +1315,21 @@ impl MotlyApp {
         });
     }
 
+    /// Releases tracks of non-imported SoundCloud playlists (optionally keeping one open
+    /// playlist by ID) so closing a playlist or leaving Playlists frees track buffers cleanly.
+    pub(super) fn clear_cached_playlist_tracks(&mut self, keep_playlist_id: Option<u64>) -> bool {
+        evict_non_imported_playlist_tracks(
+            &mut self.playlists,
+            &self.imported_playlists,
+            keep_playlist_id,
+        ) > 0
+    }
+
     /// Releases tracks of older SoundCloud playlists when opening a new playlist, keeping at most
     /// the most recently opened playlist in RAM (plus locally imported playlists) so Back/re-open
     /// stays instant while browsing multiple playlists never accumulates stale track buffers.
     pub(super) fn retain_single_cached_playlist(&mut self, keep_playlist_id: u64) {
-        for pl in &mut self.playlists {
-            if pl.id != keep_playlist_id
-                && !self.imported_playlists.iter().any(|ip| ip.id == pl.id)
-                && !pl.tracks.is_empty()
-            {
-                pl.tracks.clear();
-                pl.tracks.shrink_to_fit();
-            }
-        }
+        let _ = self.clear_cached_playlist_tracks(Some(keep_playlist_id));
     }
 
     fn release_idle_ui_resources(&mut self, ctx: &egui::Context) {
@@ -1218,7 +1349,9 @@ impl MotlyApp {
         self.hidden_list_since = None;
         self.hidden_list_evicted = false;
         self.post_paint_trim_requested = false;
-        self.lyrics_session_rendered = false;
+        self.font_atlas_reclaim_armed = false;
+        self.open_idle_trim.clear();
+        self.had_overlay_open = false;
         self.pending_settings_trim_at = None;
         self.output_devices.clear();
         self.output_devices.shrink_to_fit();
@@ -1235,10 +1368,6 @@ impl MotlyApp {
         if !self.profile_view_open {
             self.clear_profile_state();
         }
-        self.abort_inflight_lyrics();
-        if !self.show_lyrics {
-            self.reset_lyrics_state();
-        }
         if self.active_tab != NavTab::Search {
             self.clear_search_state();
         }
@@ -1247,15 +1376,7 @@ impl MotlyApp {
         }
         // Always release Following Feed buffer on tray/minimize idle (zero background RAM).
         self.clear_feed_state();
-        for pl in &mut self.playlists {
-            if Some(pl.id) != self.selected_playlist_id
-                && !self.imported_playlists.iter().any(|ip| ip.id == pl.id)
-                && !pl.tracks.is_empty()
-            {
-                pl.tracks.clear();
-                pl.tracks.shrink_to_fit();
-            }
-        }
+        let _ = self.clear_cached_playlist_tracks(self.selected_playlist_id);
     }
 
     fn restore_visible_ui(&mut self) {
@@ -2040,8 +2161,26 @@ impl NativeApp for MotlyApp {
         if self.hide_requested || self.explicit_quit_requested() {
             return;
         }
+        let saw_user_input = ctx.input(|i| {
+            i.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::MouseWheel { .. }
+                        | egui::Event::Key { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Touch { .. }
+                )
+            })
+        });
+        if saw_user_input {
+            self.last_user_input_at = Instant::now();
+        }
         self.artwork.begin_frame();
-        self.artwork.drain_ready(ctx);
+        if self.artwork.drain_ready(ctx) > 0 {
+            self.open_idle_trim.note_activity(Instant::now());
+        }
         if self.config.track_layout == TrackLayout::Wave {
             self.waveform.poll(ctx);
         }
@@ -3064,6 +3203,10 @@ impl NativeApp for MotlyApp {
         }
         if main_action.close_playlist {
             self.selected_playlist_id = None;
+            if self.clear_cached_playlist_tracks(None) {
+                self.post_paint_trim_requested = true;
+            }
+            self.open_idle_trim.note_activity(Instant::now());
         }
         if main_action.refresh_playlists {
             self.trigger_playlists();
@@ -3086,6 +3229,8 @@ impl NativeApp for MotlyApp {
         if main_action.profile.back {
             self.profile_view_open = false;
             self.clear_profile_state();
+            self.font_atlas_reclaim_armed = true;
+            self.open_idle_trim.note_activity(Instant::now());
         }
         if main_action.profile.refresh {
             if let Some(uid) = self.active_profile.as_ref().map(|p| p.id) {
@@ -3896,11 +4041,23 @@ impl NativeApp for MotlyApp {
         let active_art_url = current_track_cloned
             .as_ref()
             .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()));
+        let any_overlay_open = self.queue_drawer_open
+            || self.quick_audio_open
+            || self.cast_popover_open
+            || self.bookmarks_open
+            || self.shortcuts_open
+            || self.changelog_open
+            || self.reset_modal_open;
+        if self.had_overlay_open && !any_overlay_open {
+            self.open_idle_trim.note_activity(Instant::now());
+        }
+        self.had_overlay_open = any_overlay_open;
+
         let lyrics_active = self.now_playing_open && self.show_lyrics && self.config.enable_lyrics;
         let synced_lyrics_active =
             lyrics_active && self.lyrics.as_ref().is_some_and(|l| !l.synced.is_empty());
-        if lyrics_active {
-            self.lyrics_session_rendered = true;
+        if lyrics_active || self.profile_view_open {
+            self.font_atlas_reclaim_armed = true;
         } else if !self.now_playing_open && now_playing_t <= 0.01 {
             self.reclaim_lyrics_font_atlas_if_left(ctx);
         }
@@ -3942,6 +4099,7 @@ impl NativeApp for MotlyApp {
         let living_backdrop_active = self.config.enable_backdrop_effects
             && chrome::living_backdrop_motion_scale(self.config.backdrop_style, in_now_playing)
                 > 0.0;
+        let user_idle = self.last_user_input_at.elapsed() >= LIBRARY_KAWARP_IDLE_DELAY;
         let mut delay = compute_repaint_delay(FramePacingInput {
             window_focused,
             is_playing: snap.is_playing,
@@ -3951,6 +4109,7 @@ impl NativeApp for MotlyApp {
             kawarp_backdrop: living_backdrop_active,
             now_playing_active: self.now_playing_open && !lyrics_smooth_needed,
             synced_lyrics_active: lyrics_smooth_needed,
+            user_idle,
         });
         if let Some(wake_secs) = main_action.now_playing.lyrics_next_wake_secs {
             if wake_secs.is_finite() {
@@ -3966,8 +4125,8 @@ impl NativeApp for MotlyApp {
 
 impl MotlyApp {
     fn poll_deferred_trim(&mut self, ctx: &egui::Context) {
+        let now_inst = Instant::now();
         if let Some(trim_at) = self.pending_settings_trim_at {
-            let now_inst = Instant::now();
             if now_inst >= trim_at {
                 self.pending_settings_trim_at = None;
                 self.post_paint_trim_requested = true;
@@ -3975,13 +4134,18 @@ impl MotlyApp {
                 ctx.request_repaint_after(trim_at.saturating_duration_since(now_inst));
             }
         }
+        if self.open_idle_trim.poll_due(now_inst) {
+            self.post_paint_trim_requested = true;
+        } else if let Some(due) = self.open_idle_trim.next_deadline() {
+            ctx.request_repaint_after(due.saturating_duration_since(now_inst));
+        }
     }
 
     fn reclaim_lyrics_font_atlas_if_left(&mut self, ctx: &egui::Context) {
-        if !self.lyrics_session_rendered {
+        if !self.font_atlas_reclaim_armed {
             return;
         }
-        self.lyrics_session_rendered = false;
+        self.font_atlas_reclaim_armed = false;
         if reclaim_bloated_font_atlas_if_needed(
             ctx,
             self.loaded_script_fonts,
@@ -4418,14 +4582,19 @@ struct FramePacingInput {
     kawarp_backdrop: bool,
     now_playing_active: bool,
     synced_lyrics_active: bool,
+    user_idle: bool,
 }
 
 fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
     if p.is_playing && p.synced_lyrics_active {
-        // Keep visible Lyrics locked to native VSync even if another small window
-        // (e.g. Task Manager) opens/closes without returning focus; `runner.rs`
-        // automatically pauses GPU work when minimized, hidden in Tray, or fully covered.
-        Some(Duration::ZERO)
+        // Cap visible synced Lyrics / Karaoke to <= 60 FPS focused and <= 30 FPS unfocused
+        // so high-refresh displays (144–240 Hz) stay cool; `runner.rs` pauses GPU work
+        // completely when minimized, hidden in Tray, or fully covered.
+        if p.window_focused {
+            Some(Duration::from_millis(16))
+        } else {
+            Some(Duration::from_millis(33))
+        }
     } else if !p.window_focused {
         if p.is_playing {
             Some(Duration::from_millis(1000))
@@ -4443,6 +4612,9 @@ fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
             if p.now_playing_active {
                 // ~30 fps silky Apple Music Living Light flow in Cover Focus / Queue (50% less GPU than 60 fps)
                 Some(Duration::from_millis(33))
+            } else if p.user_idle {
+                // ~3 fps gentle ambient drift in Library once pointer/keyboard is idle (~65% less Liquid Glass GPU load)
+                Some(Duration::from_millis(333))
             } else {
                 Some(Duration::from_millis(120))
             }
@@ -4487,6 +4659,7 @@ mod tests {
             kawarp_backdrop: false,
             now_playing_active: false,
             synced_lyrics_active: false,
+            user_idle: false,
         });
         assert_eq!(spinner_delay, Some(Duration::from_millis(16)));
 
@@ -4499,6 +4672,7 @@ mod tests {
             kawarp_backdrop: false,
             now_playing_active: false,
             synced_lyrics_active: false,
+            user_idle: false,
         });
         assert_eq!(idle_delay, None);
 
@@ -4511,6 +4685,7 @@ mod tests {
             kawarp_backdrop: true,
             now_playing_active: true,
             synced_lyrics_active: true,
+            user_idle: false,
         });
         assert_eq!(unfocused_idle, None);
 
@@ -4524,10 +4699,38 @@ mod tests {
             kawarp_backdrop: true,
             now_playing_active: true,
             synced_lyrics_active: false,
+            user_idle: false,
         });
         assert_eq!(np_cover_live, Some(Duration::from_millis(33)));
 
-        // Focused playing Lyrics stays locked to native VSync even when the mouse is still
+        // Focused playing Library Kawarp runs ~8.3 fps while active and slows to ~3 fps when mouse/keyboard is idle
+        let library_kawarp_active = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: true,
+            now_playing_active: false,
+            synced_lyrics_active: false,
+            user_idle: false,
+        });
+        assert_eq!(library_kawarp_active, Some(Duration::from_millis(120)));
+
+        let library_kawarp_idle = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: true,
+            now_playing_active: false,
+            synced_lyrics_active: false,
+            user_idle: true,
+        });
+        assert_eq!(library_kawarp_idle, Some(Duration::from_millis(333)));
+
+        // Focused playing Lyrics is capped at <= 60 FPS (16ms) instead of burning 144-240 Hz
         let lyrics_live = compute_repaint_delay(FramePacingInput {
             window_focused: true,
             is_playing: true,
@@ -4537,12 +4740,12 @@ mod tests {
             kawarp_backdrop: true,
             now_playing_active: false,
             synced_lyrics_active: true,
+            user_idle: true,
         });
-        assert_eq!(lyrics_live, Some(Duration::ZERO));
+        assert_eq!(lyrics_live, Some(Duration::from_millis(16)));
 
-        // Visible playing Lyrics stays locked to native VSync even when unfocused
-        // (e.g. Task Manager side-by-side or closed without returning focus);
-        // runner.rs gates GPU work when minimized, hidden in Tray, or fully covered.
+        // Unfocused visible playing Lyrics is capped at <= 30 FPS (33ms);
+        // runner.rs drops to 0% GPU whenever minimized, hidden in Tray, or fully covered.
         let lyrics_unfocused = compute_repaint_delay(FramePacingInput {
             window_focused: false,
             is_playing: true,
@@ -4552,8 +4755,9 @@ mod tests {
             kawarp_backdrop: true,
             now_playing_active: false,
             synced_lyrics_active: true,
+            user_idle: true,
         });
-        assert_eq!(lyrics_unfocused, Some(Duration::ZERO));
+        assert_eq!(lyrics_unfocused, Some(Duration::from_millis(33)));
 
         // Unfocused playing on non-Lyrics tabs still drops back to 1 Hz power-saving
         let library_unfocused = compute_repaint_delay(FramePacingInput {
@@ -4565,6 +4769,7 @@ mod tests {
             kawarp_backdrop: true,
             now_playing_active: true,
             synced_lyrics_active: false,
+            user_idle: true,
         });
         assert_eq!(library_unfocused, Some(Duration::from_millis(1000)));
     }
@@ -4583,6 +4788,7 @@ mod tests {
             kawarp_backdrop: true,
             now_playing_active: true,
             synced_lyrics_active: false,
+            user_idle: false,
         });
         assert_eq!(plain_focused_kawarp, Some(Duration::from_millis(33)));
 
@@ -4595,6 +4801,7 @@ mod tests {
             kawarp_backdrop: false,
             now_playing_active: true,
             synced_lyrics_active: false,
+            user_idle: false,
         });
         assert_eq!(plain_focused_static, Some(Duration::from_millis(500)));
 
@@ -4607,6 +4814,7 @@ mod tests {
             kawarp_backdrop: true,
             now_playing_active: true,
             synced_lyrics_active: false,
+            user_idle: true,
         });
         assert_eq!(plain_unfocused, Some(Duration::from_millis(1000)));
     }
@@ -4645,6 +4853,7 @@ mod tests {
                 > 0.0,
             now_playing_active: true,
             synced_lyrics_active: false,
+            user_idle: false,
         });
         assert_eq!(glow_np, Some(Duration::from_millis(33)));
 
@@ -4660,6 +4869,7 @@ mod tests {
             ) > 0.0,
             now_playing_active: false,
             synced_lyrics_active: false,
+            user_idle: false,
         });
         assert_eq!(glow_library, Some(Duration::from_millis(500)));
 
@@ -4673,6 +4883,7 @@ mod tests {
                 > 0.0,
             now_playing_active: true,
             synced_lyrics_active: false,
+            user_idle: false,
         });
         assert_eq!(static_np, Some(Duration::from_millis(500)));
 
@@ -4686,6 +4897,7 @@ mod tests {
                 > 0.0,
             now_playing_active: true,
             synced_lyrics_active: false,
+            user_idle: false,
         });
         assert_eq!(glow_np_paused, None);
     }
@@ -4724,5 +4936,132 @@ mod tests {
             classify_global_paste("just plain notes", false, Some(300.0)),
             GlobalPasteAction::None
         );
+    }
+
+    #[test]
+    fn open_idle_trim_schedule_debounces_and_fires_strictly_once() {
+        let t0 = Instant::now();
+        let mut sched = OpenIdleTrimSchedule::default();
+        assert_eq!(sched.next_deadline(), None);
+        assert!(!sched.poll_due(t0));
+
+        // Burst activity pushes the single trim deadline out by OPEN_IDLE_TRIM_DELAY (20s).
+        sched.note_activity(t0);
+        assert_eq!(sched.next_deadline(), Some(t0 + OPEN_IDLE_TRIM_DELAY));
+        assert!(!sched.poll_due(t0 + Duration::from_secs(10)));
+
+        let t_burst2 = t0 + Duration::from_secs(12);
+        sched.note_activity(t_burst2);
+        assert_eq!(sched.next_deadline(), Some(t_burst2 + OPEN_IDLE_TRIM_DELAY));
+        assert!(!sched.poll_due(t0 + OPEN_IDLE_TRIM_DELAY));
+
+        // Fires strictly once when due, then disarms completely (never repeats while idle).
+        assert!(sched.poll_due(t_burst2 + OPEN_IDLE_TRIM_DELAY));
+        assert_eq!(sched.next_deadline(), None);
+        assert!(!sched.poll_due(t_burst2 + OPEN_IDLE_TRIM_DELAY + Duration::from_secs(60)));
+
+        // Clearing on hide/sleep cancels any pending open-window trim.
+        sched.note_activity(t_burst2);
+        sched.clear();
+        assert_eq!(sched.next_deadline(), None);
+    }
+
+    #[test]
+    fn tab_leave_cleanup_plan_clears_heavy_caches_and_preserves_likes() {
+        assert_eq!(
+            plan_tab_leave_cleanup(NavTab::Likes, NavTab::Likes),
+            TabLeaveCleanupPlan::default()
+        );
+
+        let from_discover = plan_tab_leave_cleanup(NavTab::Discover, NavTab::Likes);
+        assert!(from_discover.clear_animations_and_media_caches);
+        assert!(from_discover.clear_discover);
+        assert!(from_discover.arm_font_atlas_reclaim);
+        assert!(!from_discover.clear_search);
+
+        let from_search = plan_tab_leave_cleanup(NavTab::Search, NavTab::Discover);
+        assert!(from_search.clear_animations_and_media_caches);
+        assert!(from_search.clear_search);
+
+        let from_playlists = plan_tab_leave_cleanup(NavTab::Playlists, NavTab::Likes);
+        assert!(from_playlists.clear_animations_and_media_caches);
+        assert!(from_playlists.clear_playlist_tracks);
+
+        let from_likes = plan_tab_leave_cleanup(NavTab::Likes, NavTab::Queue);
+        assert!(from_likes.clear_animations_and_media_caches);
+        assert!(from_likes.clear_likes_filter);
+        assert!(!from_likes.clear_search);
+        assert!(!from_likes.clear_playlist_tracks);
+    }
+
+    #[test]
+    fn evict_non_imported_playlist_tracks_frees_remote_tracks_and_preserves_imported() {
+        let mk_track = |id: u64| Track {
+            id,
+            title: format!("Track {id}"),
+            ..Track::default()
+        };
+        let mk_playlist = |id: u64, title: &str, tracks: Vec<Track>| Playlist {
+            id,
+            title: title.to_string(),
+            creator: "Tester".to_string(),
+            creator_id: None,
+            is_album: false,
+            artwork_url: None,
+            track_count: tracks.len(),
+            tracks,
+        };
+        let imported = mk_playlist(9001, "Imported", vec![mk_track(1), mk_track(2)]);
+        let mut playlists = vec![
+            mk_playlist(10, "Remote A", vec![mk_track(10), mk_track(11)]),
+            mk_playlist(20, "Remote B", vec![mk_track(20)]),
+            imported.clone(),
+        ];
+
+        // Keeping playlist 10 clears only Remote B while preserving Remote A and Imported.
+        assert_eq!(
+            evict_non_imported_playlist_tracks(&mut playlists, std::slice::from_ref(&imported), Some(10)),
+            1
+        );
+        assert_eq!(playlists[0].tracks.len(), 2);
+        assert!(playlists[1].tracks.is_empty());
+        assert_eq!(playlists[1].tracks.capacity(), 0);
+        assert_eq!(playlists[2].tracks.len(), 2);
+
+        // Closing playlist (`None`) clears remaining remote tracks while keeping Imported intact.
+        assert_eq!(
+            evict_non_imported_playlist_tracks(&mut playlists, std::slice::from_ref(&imported), None),
+            1
+        );
+        assert!(playlists[0].tracks.is_empty());
+        assert_eq!(playlists[0].tracks.capacity(), 0);
+        assert_eq!(playlists[2].tracks.len(), 2);
+
+        // Late PlaylistTracksLoaded responses are retained only while that playlist stays open
+        // on the Playlists tab (or when it is an imported playlist).
+        assert!(should_cache_loaded_library_playlist(
+            NavTab::Playlists,
+            Some(10),
+            std::slice::from_ref(&imported),
+            10,
+        ));
+        assert!(!should_cache_loaded_library_playlist(
+            NavTab::Playlists,
+            None,
+            std::slice::from_ref(&imported),
+            10,
+        ));
+        assert!(!should_cache_loaded_library_playlist(
+            NavTab::Likes,
+            Some(10),
+            std::slice::from_ref(&imported),
+            10,
+        ));
+        assert!(should_cache_loaded_library_playlist(
+            NavTab::Likes,
+            None,
+            std::slice::from_ref(&imported),
+            imported.id,
+        ));
     }
 }

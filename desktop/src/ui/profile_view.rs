@@ -438,7 +438,7 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                         av_rect.center(),
                         Align2::CENTER_CENTER,
                         ch,
-                        bold(38.0),
+                        bold(30.0),
                         Color32::WHITE,
                     );
                 }

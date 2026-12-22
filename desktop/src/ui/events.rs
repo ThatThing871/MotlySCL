@@ -618,10 +618,25 @@ impl MotlyApp {
                     }
                     self.stamp_confirmed_likes(&mut tracks);
                     self.scan_tracks_scripts(&tracks);
+                    let retain_in_library = super::should_cache_loaded_library_playlist(
+                        self.active_tab,
+                        self.selected_playlist_id,
+                        &self.imported_playlists,
+                        playlist_id,
+                    );
+                    if retain_in_library {
+                        for pl in &mut self.playlists {
+                            if pl.id == playlist_id {
+                                pl.tracks = tracks.clone();
+                                if !tracks.is_empty() {
+                                    pl.track_count = tracks.len();
+                                }
+                            }
+                        }
+                    }
                     for pl in self
-                        .playlists
+                        .discover_playlists
                         .iter_mut()
-                        .chain(self.discover_playlists.iter_mut())
                         .chain(self.selected_discover_playlist.iter_mut())
                         .chain(self.profile_playlists.iter_mut())
                         .chain(self.profile_selected_playlist.iter_mut())
@@ -633,7 +648,9 @@ impl MotlyApp {
                             }
                         }
                     }
-                    self.persist_library_cache();
+                    if retain_in_library {
+                        self.persist_library_cache();
+                    }
                     if self.pending_play_playlist_id == Some(playlist_id) {
                         self.pending_play_playlist_id = None;
                         if !tracks.is_empty() {

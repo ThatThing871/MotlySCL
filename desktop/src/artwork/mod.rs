@@ -259,15 +259,17 @@ impl ArtworkCache {
         }
     }
 
-    /// Drops only the `320×320` Now Playing hero texture when the Now Playing sheet closes.
-    /// Returns `true` if a resident GPU hero texture was actually freed.
+    /// Drops the `320×320` Now Playing hero texture and the shared single-slot `32×32`
+    /// ambient cover seed (used exclusively by Now Playing's Living Light shader) when the
+    /// Now Playing sheet closes. Returns `true` if a resident hero/ambient resource was freed.
     pub fn release_hero(&mut self) -> bool {
         let had_hero = self.hero.take().is_some();
+        let had_ambient = self.active_ambient.take().is_some();
         if had_hero || self.hero_inflight.is_some() {
             self.hero_gen.fetch_add(1, Ordering::AcqRel);
             self.hero_inflight = None;
         }
-        had_hero
+        had_hero || had_ambient
     }
 
     /// Drops all decoded thumbnail & hero GPU textures (plus any unread decoded images in the
@@ -287,7 +289,9 @@ impl ArtworkCache {
     }
 
     /// Uploads newly decoded images onto GPU textures; evicted LRU entries drop immediately.
-    pub fn drain_ready(&mut self, ctx: &Context) {
+    /// Returns the count of newly decoded images uploaded on this frame.
+    pub fn drain_ready(&mut self, ctx: &Context) -> usize {
+        let mut uploaded = 0usize;
         while let Ok(item) = self.rx.try_recv() {
             if item.is_hero {
                 let current_hero_gen = self.hero_gen.load(Ordering::Acquire);
@@ -308,6 +312,7 @@ impl ArtworkCache {
                         TextureOptions::LINEAR,
                     );
                     self.hero = Some((item.url.clone(), handle));
+                    uploaded = uploaded.saturating_add(1);
                     if let Some(amb) = item.ambient_32 {
                         self.active_ambient = Some((item.url.clone(), amb));
                     }
@@ -337,6 +342,7 @@ impl ArtworkCache {
                         self.accents.pop(&evicted_url);
                     }
                 }
+                uploaded = uploaded.saturating_add(1);
                 if let Some(amb) = item.ambient_32 {
                     self.active_ambient = Some((item.url.clone(), amb));
                 }
@@ -345,6 +351,7 @@ impl ArtworkCache {
                 self.record_failed(item.url);
             }
         }
+        uploaded
     }
 
     fn record_failed(&mut self, url: String) {
@@ -1339,5 +1346,15 @@ mod tests {
         assert!(!cache.textures.contains(&hidden_a));
         assert!(!cache.textures.contains(&hidden_b));
         assert!(cache.hero.is_some());
+
+        // Closing Now Playing releases both hero texture and 32x32 ambient seed cleanly.
+        cache.active_ambient = Some((
+            active_key.clone(),
+            Arc::new([0u8; crate::ui::ambient_gl::AMBIENT_RGBA_LEN]),
+        ));
+        assert!(cache.release_hero());
+        assert!(cache.hero.is_none());
+        assert!(cache.active_ambient.is_none());
+        assert!(!cache.release_hero());
     }
 }

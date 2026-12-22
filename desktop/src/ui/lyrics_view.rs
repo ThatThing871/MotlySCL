@@ -1501,7 +1501,11 @@ fn render_synced_depth_lyrics(
 
     action.needs_smooth_pacing = needs_smooth;
     if needs_smooth {
-        lyr_ui.ctx().request_repaint();
+        let focused = lyr_ui.ctx().input(|i| i.focused);
+        let frame_ms = if props.is_playing && !focused { 33 } else { 16 };
+        lyr_ui
+            .ctx()
+            .request_repaint_after(std::time::Duration::from_millis(frame_ms));
     } else if props.is_playing {
         if let Some(wait_secs) =
             next_lyric_wake_secs(&lyr.synced, effective_pos, props.playback_speed)
