@@ -694,6 +694,13 @@ pub struct Strings {
     pub toast_reset_partial: &'static str,
     pub toast_unreadable_secrets: &'static str,
     pub toast_migration_failed: &'static str,
+
+    // Smart Queue
+    pub queue_section_manual: &'static str,
+    pub queue_section_from_list: &'static str,
+    pub settings_queue_title: &'static str,
+    pub settings_keep_manual_queue: &'static str,
+    pub settings_keep_manual_queue_sub: &'static str,
 }
 
 pub const fn tr(lang: Language) -> &'static Strings {

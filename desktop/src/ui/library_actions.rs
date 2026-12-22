@@ -851,12 +851,15 @@ impl MotlyApp {
         self.lyrics_error = None;
     }
 
-    pub(super) fn ensure_visible_lyrics_loaded(&mut self) {
-        if self.config.enable_lyrics
-            && self.now_playing_open
-            && self.show_lyrics
+    pub(super) fn is_lyrics_visible(&self) -> bool {
+        self.config.enable_lyrics
             && !self.window_hidden.load(Ordering::Acquire)
-        {
+            && ((self.now_playing_open && self.show_lyrics && !self.miniplayer_mode)
+                || (self.miniplayer_mode && self.config.miniplayer_show_lyrics))
+    }
+
+    pub(super) fn ensure_visible_lyrics_loaded(&mut self) {
+        if self.is_lyrics_visible() {
             self.trigger_lyrics();
         }
     }
@@ -866,11 +869,7 @@ impl MotlyApp {
     }
 
     pub(super) fn trigger_lyrics_with_options(&mut self, bypass_negative_cache: bool) {
-        if !self.config.enable_lyrics
-            || !self.now_playing_open
-            || !self.show_lyrics
-            || self.window_hidden.load(Ordering::Acquire)
-        {
+        if !self.is_lyrics_visible() {
             return;
         }
         let Some(track) = self.current_track().cloned() else {

@@ -649,6 +649,15 @@ pub struct AppConfig {
     /// Positive shifts lyrics earlier (when lyrics lag behind vocals); negative shifts later.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lyrics_offsets: Vec<(u64, f32)>,
+
+    /// When enabled, manually queued tracks ("Play Next" / "Add to Queue") carry over after the
+    /// newly selected song whenever you start playing another playlist or track (OFF by default).
+    #[serde(default)]
+    pub keep_manual_queue_on_play: bool,
+
+    /// Shows compact 1-2 line synced lyrics on the floating Miniplayer (OFF by default; 0 RAM when off).
+    #[serde(default)]
+    pub miniplayer_show_lyrics: bool,
 }
 
 pub const PERF_FEATURE_COUNT: usize = 20;
@@ -845,6 +854,8 @@ impl Default for AppConfig {
             enable_bookmarks: true,
             discord_client_id: None,
             lyrics_offsets: Vec::new(),
+            keep_manual_queue_on_play: false,
+            miniplayer_show_lyrics: false,
         }
     }
 }

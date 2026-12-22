@@ -9,13 +9,14 @@ use egui::{
     ViewportCommand,
 };
 
+use crate::api::lyrics::{resolve_active_lyric_pair, TrackLyrics};
 use crate::artwork::ArtworkCache;
 use crate::audio::PlaybackSnapshot;
 use crate::i18n::{tr, Language};
 use crate::models::Track;
 use crate::ui::icons::{
     paint_heart, paint_lucide, paint_pause, paint_play, LUCIDE_CHEVRON_DOWN, LUCIDE_CHEVRON_UP,
-    LUCIDE_PIP, LUCIDE_SKIP_BACK, LUCIDE_SKIP_FORWARD, LUCIDE_X,
+    LUCIDE_MIC, LUCIDE_PIP, LUCIDE_SKIP_BACK, LUCIDE_SKIP_FORWARD, LUCIDE_X,
 };
 use crate::ui::theme::{
     anim_bool, format_duration_secs, glass, lerp_color, regular, semibold, with_dark_surface,
@@ -40,16 +41,34 @@ impl MiniplayerLayout {
     pub const FULL_MIN_SIZE: [f32; 2] = [620.0, 400.0];
     pub const CARD_MIN_SIZE: [f32; 2] = [320.0, 124.0];
     pub const CARD_DEFAULT_SIZE: [f32; 2] = [380.0, 134.0];
-    pub const SHADE_MIN_SIZE: [f32; 2] = [300.0, 52.0];
-    pub const SHADE_DEFAULT_SIZE: [f32; 2] = [380.0, 56.0];
+    pub const CARD_LYRICS_EXTRA_H: f32 = 46.0;
+    pub const SHADE_MIN_SIZE: [f32; 2] = [320.0, 52.0];
+    pub const SHADE_DEFAULT_SIZE: [f32; 2] = [400.0, 56.0];
 
-    /// Returns `(min_inner_size, default_inner_size)` for this layout.
+    /// Returns `(min_inner_size, default_inner_size)` for this layout without lyrics strip.
+    #[cfg(test)]
     pub const fn window_sizes(self) -> (Vec2, Vec2) {
+        self.window_sizes_with_lyrics(false)
+    }
+
+    /// Returns `(min_inner_size, default_inner_size)` for this layout, expanding the Card height
+    /// cleanly when compact 1-2 line lyrics are enabled (Shade stays ultra-slim).
+    pub const fn window_sizes_with_lyrics(self, show_lyrics: bool) -> (Vec2, Vec2) {
         match self {
-            Self::Card => (
-                vec2(Self::CARD_MIN_SIZE[0], Self::CARD_MIN_SIZE[1]),
-                vec2(Self::CARD_DEFAULT_SIZE[0], Self::CARD_DEFAULT_SIZE[1]),
-            ),
+            Self::Card => {
+                let extra = if show_lyrics {
+                    Self::CARD_LYRICS_EXTRA_H
+                } else {
+                    0.0
+                };
+                (
+                    vec2(Self::CARD_MIN_SIZE[0], Self::CARD_MIN_SIZE[1] + extra),
+                    vec2(
+                        Self::CARD_DEFAULT_SIZE[0],
+                        Self::CARD_DEFAULT_SIZE[1] + extra,
+                    ),
+                )
+            }
             Self::Shade => (
                 vec2(Self::SHADE_MIN_SIZE[0], Self::SHADE_MIN_SIZE[1]),
                 vec2(Self::SHADE_DEFAULT_SIZE[0], Self::SHADE_DEFAULT_SIZE[1]),
@@ -71,6 +90,11 @@ pub struct MiniplayerProps<'a> {
     pub snap: &'a PlaybackSnapshot,
     pub volume: f32,
     pub layout: MiniplayerLayout,
+    pub lyrics_enabled: bool,
+    pub show_lyrics: bool,
+    pub lyrics: Option<&'a TrackLyrics>,
+    pub lyrics_busy: bool,
+    pub lyrics_offset_secs: f64,
     pub accent: Color32,
     pub dominant_tint: Color32,
     pub lang: Language,
@@ -84,8 +108,10 @@ pub struct MiniplayerAction {
     pub seek_secs: Option<f64>,
     pub volume_changed: Option<f32>,
     pub toggle_like: Option<(u64, bool)>,
+    pub toggle_lyrics: bool,
     pub toggle_shade: bool,
     pub exit_miniplayer: bool,
+    pub next_lyric_change_secs: Option<f64>,
 }
 
 pub fn render_miniplayer(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAction {
@@ -136,6 +162,66 @@ fn shade_tip(lang: Language, shaded: bool) -> &'static str {
             Language::ChineseSimplified => "收起为 Winamp 精简条（双击）",
             Language::English => "Roll up to Winamp shade bar (double-click)",
         }
+    }
+}
+
+fn lyrics_tip(lang: Language, active: bool) -> &'static str {
+    if active {
+        match lang {
+            Language::Vietnamese => "Ẩn lời bài hát trên Miniplayer",
+            Language::German => "Songtext im Miniplayer ausblenden",
+            Language::Russian => "Скрыть текст песни в мини-плеере",
+            Language::Spanish => "Ocultar letra en el minireproductor",
+            Language::ChineseSimplified => "隐藏迷你播放器歌词",
+            Language::English => "Hide Miniplayer lyrics",
+        }
+    } else {
+        match lang {
+            Language::Vietnamese => "Hiện 1-2 dòng lời bài hát trên Miniplayer",
+            Language::German => "1-2 Zeilen Songtext im Miniplayer anzeigen",
+            Language::Russian => "Показать 1-2 строки текста в мини-плеере",
+            Language::Spanish => "Mostrar 1-2 líneas de letra en el minireproductor",
+            Language::ChineseSimplified => "在迷你播放器中显示 1-2 行歌词",
+            Language::English => "Show 1-2 lines of lyrics in Miniplayer",
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_mini_like_button(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    track: &Track,
+    center: egui::Pos2,
+    hit_size: f32,
+    icon_size: f32,
+    id_key: &str,
+    accent: Color32,
+    lang: Language,
+    action: &mut MiniplayerAction,
+) {
+    let (liked, likes_count) = effective_track_like(track);
+    let s = tr(lang);
+    let hresp = attach_like_hover(
+        ui.interact(
+            Rect::from_center_size(center, Vec2::splat(hit_size)),
+            Id::new(id_key),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand),
+        likes_count,
+        if liked { s.unlike_tip } else { s.like_tip },
+    );
+    paint_heart(
+        ctx,
+        ui.painter(),
+        center,
+        icon_size,
+        liked,
+        if liked { accent } else { TEXT_SECONDARY },
+    );
+    if hresp.clicked() {
+        action.toggle_like = Some((track.id, !liked));
     }
 }
 
@@ -273,9 +359,50 @@ fn render_card(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAct
             action.toggle_shade = true;
         }
 
+        let mut controls_left = shade_r.left();
+        if props.lyrics_enabled {
+            let lyrics_r =
+                Rect::from_min_size(pos2(shade_r.left() - 26.0, inner.top()), Vec2::splat(24.0));
+            let lyr_resp = ui
+                .interact(lyrics_r, Id::new("motly_mini_lyrics"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(lyrics_tip(props.lang, props.show_lyrics));
+            if props.show_lyrics {
+                ui.painter()
+                    .circle_filled(lyrics_r.center(), 11.0, props.accent.gamma_multiply(0.22));
+            } else if lyr_resp.hovered() {
+                ui.painter().circle_filled(lyrics_r.center(), 11.0, glass(0.14));
+            }
+            paint_lucide(
+                ctx,
+                ui.painter(),
+                LUCIDE_MIC,
+                lyrics_r.center(),
+                13.0,
+                if props.show_lyrics {
+                    props.accent
+                } else if lyr_resp.hovered() {
+                    Color32::WHITE
+                } else {
+                    TEXT_SECONDARY
+                },
+            );
+            if props.show_lyrics {
+                ui.painter().circle_filled(
+                    pos2(lyrics_r.center().x, lyrics_r.bottom() - 2.0),
+                    1.6,
+                    props.accent,
+                );
+            }
+            if lyr_resp.clicked() {
+                action.toggle_lyrics = true;
+            }
+            controls_left = lyrics_r.left();
+        }
+
         // Track title & artist
         let text_left = art_rect.right() + 12.0;
-        let text_w = (shade_r.left() - text_left - 6.0).max(52.0);
+        let text_w = (controls_left - text_left - 6.0).max(52.0);
         if let Some(track) = props.current_track {
             text_elided(
                 ui,
@@ -383,40 +510,89 @@ fn render_card(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAct
 
         // Like heart
         if let Some(track) = props.current_track {
-            let (liked, likes_count) = effective_track_like(track);
-            let heart_c = pos2(inner.right() - 16.0, ctrl_y);
-            let s = tr(props.lang);
-            let hresp = attach_like_hover(
-                ui.interact(
-                    Rect::from_center_size(heart_c, Vec2::splat(26.0)),
-                    Id::new("mini_like"),
-                    Sense::click(),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand),
-                likes_count,
-                if liked { s.unlike_tip } else { s.like_tip },
-            );
-            paint_heart(
+            paint_mini_like_button(
                 ctx,
-                ui.painter(),
-                heart_c,
+                ui,
+                track,
+                pos2(inner.right() - 16.0, ctrl_y),
+                26.0,
                 14.5,
-                liked,
-                if liked {
-                    props.accent
-                } else {
-                    TEXT_SECONDARY
-                },
+                "mini_like",
+                props.accent,
+                props.lang,
+                &mut action,
             );
-            if hresp.clicked() {
-                action.toggle_like = Some((track.id, !liked));
-            }
         }
 
         // Bottom interactive progress bar + time
         let dur = props.snap.duration_secs.max(0.0);
         let pos = props.snap.position_secs.clamp(0.0, dur.max(1.0));
         let bar_y = inner.bottom() - 12.0;
+
+        // Compact 1-2 line lyrics strip (only drawn when there is room above the progress bar,
+        // and strictly clipped so the next line never peeks outside).
+        let lyrics_top = art_rect.bottom() + 8.0;
+        let lyrics_bottom = bar_y - 10.0;
+        if props.lyrics_enabled && props.show_lyrics && lyrics_bottom >= lyrics_top + 18.0 {
+            let lyrics_rect = Rect::from_min_max(
+                pos2(inner.left(), lyrics_top),
+                pos2(inner.right(), lyrics_bottom),
+            );
+            ui.painter()
+                .rect_filled(lyrics_rect, CornerRadius::same(8), glass(0.055));
+            let s = tr(props.lang);
+            let inner_l = lyrics_rect.shrink2(vec2(8.0, 4.0));
+            let clip_ui_rect = lyrics_rect.shrink2(vec2(4.0, 2.0));
+            let (line1, line2, is_muted) = if props.current_track.is_none() {
+                ("♪", None, true)
+            } else if let Some(lyr) = props.lyrics {
+                if lyr.instrumental {
+                    (s.lyrics_instrumental, None, true)
+                } else if let Some(snippet) =
+                    resolve_active_lyric_pair(lyr, pos, props.lyrics_offset_secs)
+                {
+                    action.next_lyric_change_secs = snippet.next_change_secs;
+                    (snippet.current, snippet.next, false)
+                } else {
+                    (s.lyrics_not_found, None, true)
+                }
+            } else if props.lyrics_busy {
+                (s.lyrics_searching, None, true)
+            } else {
+                (s.lyrics_not_found, None, true)
+            };
+
+            let mut clipped = ui.new_child(egui::UiBuilder::new().max_rect(clip_ui_rect));
+            clipped.set_clip_rect(clip_ui_rect);
+            let lw = inner_l.width().max(40.0);
+            if let Some(next_l) = line2 {
+                text_elided(
+                    &clipped,
+                    pos2(inner_l.left(), inner_l.top()),
+                    line1,
+                    semibold(11.8),
+                    if is_muted { TEXT_MUTED } else { TEXT_PRIMARY },
+                    lw,
+                );
+                text_elided(
+                    &clipped,
+                    pos2(inner_l.left(), inner_l.top() + 16.5),
+                    next_l,
+                    regular(10.5),
+                    TEXT_SECONDARY.gamma_multiply(0.75),
+                    lw,
+                );
+            } else {
+                text_elided(
+                    &clipped,
+                    pos2(inner_l.left(), inner_l.center().y - 7.0),
+                    line1,
+                    semibold(11.8),
+                    if is_muted { TEXT_MUTED } else { TEXT_PRIMARY },
+                    lw,
+                );
+            }
+        }
         let bar_rect = Rect::from_min_max(
             pos2(inner.left(), bar_y - 6.0),
             pos2(inner.right() - 78.0, bar_y + 6.0),
@@ -571,10 +747,26 @@ fn render_shade(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAc
             action.toggle_shade = true;
         }
 
-        // Compact transport: Prev, Play/Pause, Next
+        // Compact transport: Like, Prev, Play/Pause, Next
         let next_c = pos2(inner.right() - 87.0, cy);
         let play_c = pos2(inner.right() - 113.0, cy);
         let prev_c = pos2(inner.right() - 139.0, cy);
+        let like_c = pos2(inner.right() - 165.0, cy);
+
+        if let Some(track) = props.current_track {
+            paint_mini_like_button(
+                ctx,
+                ui,
+                track,
+                like_c,
+                22.0,
+                12.5,
+                "shade_like",
+                props.accent,
+                props.lang,
+                &mut action,
+            );
+        }
 
         let prev_resp = ui
             .interact(
@@ -644,11 +836,16 @@ fn render_shade(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAc
             action.next = true;
         }
 
-        // Track title + artist/time in remaining middle band
+        // Track title + artist/time (or active synced lyric line when Miniplayer lyrics are enabled)
         let dur = props.snap.duration_secs.max(0.0);
         let pos = props.snap.position_secs.clamp(0.0, dur.max(1.0));
         let text_left = art_rect.right() + 9.0;
-        let text_w = (prev_c.x - 14.0 - text_left).max(40.0);
+        let controls_edge = if props.current_track.is_some() {
+            like_c.x - 14.0
+        } else {
+            prev_c.x - 14.0
+        };
+        let text_w = (controls_edge - text_left).max(40.0);
         if let Some(track) = props.current_track {
             text_elided(
                 ui,
@@ -658,23 +855,46 @@ fn render_shade(ctx: &egui::Context, props: MiniplayerProps<'_>) -> MiniplayerAc
                 TEXT_PRIMARY,
                 text_w,
             );
-            let sub: std::borrow::Cow<'_, str> = if dur > 0.1 {
-                std::borrow::Cow::Owned(format!(
-                    "{} · {}",
-                    track.artist,
-                    format_duration_secs(pos)
-                ))
+            let synced_line = if props.lyrics_enabled && props.show_lyrics {
+                props
+                    .lyrics
+                    .filter(|l| !l.synced.is_empty())
+                    .and_then(|l| resolve_active_lyric_pair(l, pos, props.lyrics_offset_secs))
+                    .map(|sn| {
+                        action.next_lyric_change_secs = sn.next_change_secs;
+                        sn.current
+                    })
             } else {
-                std::borrow::Cow::Borrowed(&track.artist)
+                None
             };
-            text_elided(
-                ui,
-                pos2(text_left, cy + 1.0),
-                &sub,
-                regular(10.5),
-                TEXT_SECONDARY,
-                text_w,
-            );
+            if let Some(lyric_line) = synced_line {
+                text_elided(
+                    ui,
+                    pos2(text_left, cy + 1.0),
+                    lyric_line,
+                    regular(10.5),
+                    lerp_color(TEXT_PRIMARY, props.accent, 0.25),
+                    text_w,
+                );
+            } else {
+                let sub: std::borrow::Cow<'_, str> = if dur > 0.1 {
+                    std::borrow::Cow::Owned(format!(
+                        "{} · {}",
+                        track.artist,
+                        format_duration_secs(pos)
+                    ))
+                } else {
+                    std::borrow::Cow::Borrowed(&track.artist)
+                };
+                text_elided(
+                    ui,
+                    pos2(text_left, cy + 1.0),
+                    &sub,
+                    regular(10.5),
+                    TEXT_SECONDARY,
+                    text_w,
+                );
+            }
         } else {
             text_elided(
                 ui,
@@ -741,5 +961,18 @@ mod tests {
         assert!(shade_def.y < card_def.y * 0.5);
         assert!(card_def.x < MiniplayerLayout::FULL_MIN_SIZE[0]);
         assert!(card_def.y < MiniplayerLayout::FULL_MIN_SIZE[1]);
+
+        let (card_lyr_min, card_lyr_def) = MiniplayerLayout::Card.window_sizes_with_lyrics(true);
+        assert_eq!(
+            card_lyr_def.y,
+            card_def.y + MiniplayerLayout::CARD_LYRICS_EXTRA_H
+        );
+        assert!(card_lyr_min.y < card_lyr_def.y);
+
+        // Shade stays ultra-slim even when Miniplayer lyrics are toggled on.
+        assert_eq!(
+            MiniplayerLayout::Shade.window_sizes_with_lyrics(true),
+            (shade_min, shade_def)
+        );
     }
 }

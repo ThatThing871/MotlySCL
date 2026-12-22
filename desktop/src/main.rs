@@ -18,6 +18,7 @@ mod paths;
 mod platform;
 mod playback_progress;
 mod presence;
+mod queue;
 mod time_fmt;
 mod ui;
 mod updater;

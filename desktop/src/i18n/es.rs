@@ -514,4 +514,10 @@ pub(super) static STRINGS: Strings = Strings {
     toast_reset_partial: "Restablecido con avisos menores de archivos; revisa los permisos de carpeta.",
     toast_unreadable_secrets: "No se pudieron desbloquear las credenciales en este dispositivo (ajustes conservados). Inicia sesión de nuevo.",
     toast_migration_failed: "Error al migrar datos antiguos; tus archivos anteriores siguen intactos. Revisa migration.log.",
+
+    queue_section_manual: "A continuación (En cola)",
+    queue_section_from_list: "Siguiente de la lista",
+    settings_queue_title: "Cola inteligente",
+    settings_keep_manual_queue: "Mantener canciones añadidas manualmente al cambiar",
+    settings_keep_manual_queue_sub: "Añadir a la cola siempre inserta antes de las canciones restantes de la lista y radio. Actívalo para conservar tus canciones en cola al reproducir otra pista o lista.",
 };

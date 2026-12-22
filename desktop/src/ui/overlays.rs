@@ -573,6 +573,7 @@ pub struct QueueDrawerAction {
 pub struct QueueDrawerProps<'a> {
     pub queue: &'a [Track],
     pub queue_index: Option<usize>,
+    pub manual_queue_count: usize,
     pub recent_history: &'a [Track],
     pub recent_tab: &'a mut bool,
     pub is_playing: bool,
@@ -783,11 +784,37 @@ pub fn render_queue_drawer(ctx: &egui::Context, props: QueueDrawerProps<'_>) -> 
             } else if props.queue.is_empty() {
                 empty_state(ui, s.queue_empty_title, s.queue_empty_sub);
             } else {
+                let manual_range = crate::queue::manual_queue_range(
+                    props.queue.len(),
+                    props.queue_index,
+                    props.manual_queue_count,
+                );
                 ScrollArea::vertical()
                     .id_salt("motly_drawer_up_next")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for (i, t) in props.queue.iter().enumerate() {
+                            if !manual_range.is_empty() && i == manual_range.start {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} ({})",
+                                        s.queue_section_manual,
+                                        manual_range.len()
+                                    ))
+                                    .font(semibold(11.0))
+                                    .color(props.accent),
+                                );
+                                ui.add_space(2.0);
+                            } else if !manual_range.is_empty() && i == manual_range.end {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(s.queue_section_from_list)
+                                        .font(semibold(11.0))
+                                        .color(ui_text_secondary()),
+                                );
+                                ui.add_space(2.0);
+                            }
                             let r = track_row(
                                 ui,
                                 ("qd_q", i, t.id),

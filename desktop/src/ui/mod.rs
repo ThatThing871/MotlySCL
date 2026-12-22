@@ -421,6 +421,7 @@ pub struct MotlyApp {
 
     queue: Vec<Track>,
     queue_index: Option<usize>,
+    manual_queue_count: usize,
     recent_history: Vec<Track>,
     recent_history_rev: u64,
     /// Session-scoped IDs explicitly removed from Recently Played (capped at 50; 0 B heap when
@@ -942,6 +943,7 @@ impl MotlyApp {
             import_error: None,
             queue: initial_queue,
             queue_index: initial_queue_index,
+            manual_queue_count: 0,
             recent_history,
             recent_history_rev: 0,
             removed_history_ids: Vec::new(),
@@ -1142,6 +1144,7 @@ impl MotlyApp {
             self.headless.sync_from_ui(
                 &self.queue,
                 self.queue_index,
+                self.manual_queue_count,
                 self.repeat,
                 self.shuffle,
                 self.auto_skip_unplayable,
@@ -2440,6 +2443,18 @@ impl NativeApp for MotlyApp {
         if self.miniplayer_mode {
             self.lyrics_smooth_pacing = false;
             let _ = self.paint_backdrop(ctx, now, snap.is_playing, window_focused, art_url, 0.0);
+            let show_mini_lyrics = self.config.enable_lyrics && self.config.miniplayer_show_lyrics;
+            let mini_lyrics = if show_mini_lyrics {
+                self.lyrics
+                    .as_ref()
+                    .filter(|l| current_track_cloned.as_ref().is_some_and(|t| t.id == l.track_id))
+            } else {
+                None
+            };
+            let mini_lyrics_offset = current_track_cloned
+                .as_ref()
+                .map(|t| f64::from(self.config.lyrics_offset_for(t.id)))
+                .unwrap_or(0.0);
             let mini_action = render_miniplayer(
                 ctx,
                 MiniplayerProps {
@@ -2448,6 +2463,11 @@ impl NativeApp for MotlyApp {
                     snap: &snap,
                     volume: self.config.volume,
                     layout: self.miniplayer_layout,
+                    lyrics_enabled: self.config.enable_lyrics,
+                    show_lyrics: show_mini_lyrics,
+                    lyrics: mini_lyrics,
+                    lyrics_busy: show_mini_lyrics && self.lyrics_busy,
+                    lyrics_offset_secs: mini_lyrics_offset,
                     accent: self.accent_color,
                     dominant_tint: self.dominant_tint,
                     lang: self.config.language,
@@ -2476,6 +2496,9 @@ impl NativeApp for MotlyApp {
             if let Some((tid, liked)) = mini_action.toggle_like {
                 self.toggle_like(ctx, tid, liked);
             }
+            if mini_action.toggle_lyrics {
+                self.toggle_miniplayer_lyrics(ctx, window);
+            }
             if mini_action.toggle_shade {
                 self.toggle_miniplayer_shade(ctx, window);
             }
@@ -2495,11 +2518,16 @@ impl NativeApp for MotlyApp {
             self.run_hidden_list_cache_eviction(ctx, mini_active_art);
             self.poll_deferred_trim(ctx);
             if snap.is_playing {
-                ctx.request_repaint_after(Duration::from_millis(if window_focused {
-                    250
-                } else {
-                    1000
-                }));
+                let base_ms: u64 = if window_focused { 250 } else { 1000 };
+                let delay_ms = match mini_action.next_lyric_change_secs {
+                    Some(secs) if secs.is_finite() => {
+                        let speed = f64::from(self.config.playback_speed.clamp(0.5, 2.0));
+                        let until_ms = ((secs / speed) * 1000.0).clamp(50.0, base_ms as f64) as u64;
+                        until_ms.min(base_ms)
+                    }
+                    _ => base_ms,
+                };
+                ctx.request_repaint_after(Duration::from_millis(delay_ms));
             }
             return;
         }
@@ -2995,8 +3023,8 @@ impl NativeApp for MotlyApp {
         }
         if let Some(pl) = main_action.play_discover_playlist {
             if !playlist_needs_full_fetch(&pl) {
-                self.queue = pl.tracks;
-                self.play_queue_at(0);
+                let start = self.replace_queue(pl.tracks, 0);
+                self.play_queue_at(start);
             } else {
                 let pid = pl.id;
                 self.pending_play_playlist_id = Some(pid);
@@ -3080,25 +3108,17 @@ impl NativeApp for MotlyApp {
         }
         if let Some(list) = main_action.play_all_list {
             if !list.is_empty() {
-                self.queue = list;
+                let start = self.replace_queue(list, 0);
                 self.consecutive_unplayable_skips = 0;
                 self.auto_skip_unplayable = true;
-                self.play_queue_at_opts(0, false);
+                self.play_queue_at_opts(start, false);
             }
         }
         if let Some(list) = main_action
             .play_shuffled_list
             .or(main_action.profile.play_shuffled_list)
         {
-            if !list.is_empty() {
-                self.queue = list;
-                self.queue_index = None;
-                self.shuffle = true;
-                self.consecutive_unplayable_skips = 0;
-                self.auto_skip_unplayable = true;
-                self.shuffle_upcoming_queue();
-                self.play_queue_at_opts(0, false);
-            }
+            self.replace_queue_shuffled(list);
         }
         if let Some(idx) = main_action
             .play_queue_index
@@ -3173,8 +3193,8 @@ impl NativeApp for MotlyApp {
                 .filter(|p| !playlist_needs_full_fetch(p))
                 .map(|p| p.tracks.clone());
             if let Some(loaded) = ready_tracks {
-                self.queue = loaded;
-                self.play_queue_at_opts(0, false);
+                let start = self.replace_queue(loaded, 0);
+                self.play_queue_at_opts(start, false);
             } else {
                 self.pending_play_playlist_id = Some(pid);
                 self.trigger_playlist_tracks(pid, false);
@@ -3275,8 +3295,8 @@ impl NativeApp for MotlyApp {
         }
         if let Some(pl) = main_action.profile.play_playlist {
             if !playlist_needs_full_fetch(&pl) {
-                self.queue = pl.tracks;
-                self.play_queue_at(0);
+                let start = self.replace_queue(pl.tracks, 0);
+                self.play_queue_at(start);
             } else {
                 let pid = pl.id;
                 self.pending_play_playlist_id = Some(pid);
@@ -3749,6 +3769,7 @@ impl NativeApp for MotlyApp {
                 QueueDrawerProps {
                     queue: &self.queue,
                     queue_index: self.queue_index,
+                    manual_queue_count: self.manual_queue_count,
                     recent_history: &self.recent_history,
                     recent_tab: &mut self.queue_drawer_recent_tab,
                     is_playing: snap.is_playing,
@@ -3770,8 +3791,8 @@ impl NativeApp for MotlyApp {
                 self.remove_track_from_list(ctx, widgets::RemoveTrackTarget::RecentHistory(idx));
             }
             if let Some((idx, list)) = qd.play_track_in_list {
-                self.queue = list;
-                self.play_queue_at(idx);
+                let start = self.replace_queue(list, idx);
+                self.play_queue_at(start);
             }
             if let Some(track) = qd.play_next_track {
                 self.play_next_in_queue(ctx, track);
@@ -4343,6 +4364,7 @@ impl MotlyApp {
         self.queue.clear();
         self.queue.shrink_to_fit();
         self.queue_index = None;
+        self.manual_queue_count = 0;
         self.active_track_meta = None;
         self.restored_resume_secs = None;
         self.current_quality = None;

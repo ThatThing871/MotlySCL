@@ -1239,6 +1239,20 @@ fn render_audio_tab(
             }
         });
     }
+
+    // ── Smart Queue ──────────────────────────────────────────────────────────
+    section_card(ui, s.settings_queue_title, "", |ui| {
+        if setting_toggle_row(
+            ui,
+            "keep_manual_queue_on_play",
+            s.settings_keep_manual_queue,
+            s.settings_keep_manual_queue_sub,
+            &mut config.keep_manual_queue_on_play,
+            accent,
+        ) {
+            action.config_changed = true;
+        }
+    });
 }
 
 fn render_equalizer_tab(

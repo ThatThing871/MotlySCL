@@ -514,4 +514,10 @@ pub(super) static STRINGS: Strings = Strings {
     toast_reset_partial: "Đã đặt lại nhưng có vài tệp chưa xóa được; hãy kiểm tra quyền thư mục.",
     toast_unreadable_secrets: "Không thể giải mã phiên đăng nhập từ thiết bị khác (cài đặt vẫn giữ nguyên). Vui lòng đăng nhập lại.",
     toast_migration_failed: "Chuyển dữ liệu từ bản cũ gặp lỗi; dữ liệu cũ vẫn an toàn. Xem logs/migration.log.",
+
+    queue_section_manual: "Tiếp theo (Đã thêm)",
+    queue_section_from_list: "Tiếp từ danh sách",
+    settings_queue_title: "Hàng đợi thông minh",
+    settings_keep_manual_queue: "Giữ bài đã thêm thủ công khi đổi bài / danh sách phát",
+    settings_keep_manual_queue_sub: "Thêm vào hàng đợi luôn chèn trước các bài còn lại của playlist & Radio. Bật mục này để giữ lại các bài đã thêm khi bạn bấm phát bài hoặc playlist khác.",
 };

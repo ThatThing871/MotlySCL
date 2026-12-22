@@ -514,4 +514,10 @@ pub(super) static STRINGS: Strings = Strings {
     toast_reset_partial: "Zurückgesetzt mit kleinen Dateiwarnungen; Ordnerberechtigungen prüfen.",
     toast_unreadable_secrets: "Gespeicherte Zugangsdaten konnten auf diesem Gerät nicht entschlüsselt werden (Einstellungen erhalten). Bitte erneut anmelden.",
     toast_migration_failed: "Migration alter Daten fehlgeschlagen; alte Dateien blieben unberührt. Siehe migration.log.",
+
+    queue_section_manual: "Als Nächstes (Warteschlange)",
+    queue_section_from_list: "Weiter aus Playlist",
+    settings_queue_title: "Smarte Warteschlange",
+    settings_keep_manual_queue: "Manuell eingereihte Titel beim Wechseln behalten",
+    settings_keep_manual_queue_sub: "„Zur Warteschlange“ fügt immer vor verbleibenden Playlist- & Radio-Titeln ein. Aktivieren, um manuell eingereihte Titel beim Starten eines anderen Titels oder einer Playlist zu behalten.",
 };

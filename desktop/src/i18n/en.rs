@@ -514,4 +514,10 @@ pub(super) static STRINGS: Strings = Strings {
     toast_reset_partial: "Reset completed with minor file warnings; check folder permissions.",
     toast_unreadable_secrets: "Saved credentials could not be unlocked on this device (settings kept). Please sign in again.",
     toast_migration_failed: "Legacy data migration hit an error; your old files are untouched. See migration.log.",
+
+    queue_section_manual: "Up Next (Queued)",
+    queue_section_from_list: "Next from Playlist",
+    settings_queue_title: "Smart Queue",
+    settings_keep_manual_queue: "Keep manually queued tracks when switching songs",
+    settings_keep_manual_queue_sub: "Add to Queue always inserts ahead of remaining playlist & radio tracks. Enable this to carry your manually queued tracks over when starting another song or playlist.",
 };

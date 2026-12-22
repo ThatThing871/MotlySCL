@@ -79,6 +79,7 @@ impl From<MediaAction> for BgAction {
 #[derive(Debug, Clone)]
 pub struct HeadlessSnapshot {
     pub queue_index: Option<usize>,
+    pub manual_queue_count: usize,
     pub active_load_gen: u64,
     pub is_buffering: bool,
     pub quality: Option<StreamQuality>,
@@ -89,6 +90,7 @@ pub struct HeadlessSnapshot {
 struct SharedInner {
     queue: Vec<Track>,
     queue_index: Option<usize>,
+    manual_queue_count: usize,
     repeat: RepeatMode,
     shuffle: bool,
     auto_skip_unplayable: bool,
@@ -198,6 +200,7 @@ impl HeadlessController {
         &self,
         queue: &[Track],
         queue_index: Option<usize>,
+        manual_queue_count: usize,
         repeat: RepeatMode,
         shuffle: bool,
         auto_skip_unplayable: bool,
@@ -219,6 +222,8 @@ impl HeadlessController {
             g.queue.shrink_to_fit();
         }
         g.queue_index = queue_index;
+        g.manual_queue_count =
+            crate::queue::clamp_manual_count(g.queue.len(), queue_index, manual_queue_count);
         g.repeat = repeat;
         g.shuffle = shuffle;
         g.auto_skip_unplayable = auto_skip_unplayable;
@@ -253,6 +258,7 @@ impl HeadlessController {
             g.queue.clear();
             g.queue.shrink_to_fit();
             g.queue_index = None;
+            g.manual_queue_count = 0;
             g.active_load_gen = g.active_load_gen.wrapping_add(1);
             g.is_buffering = false;
             g.quality = None;
@@ -277,6 +283,7 @@ impl HeadlessController {
         g.dirty = false;
         Some(HeadlessSnapshot {
             queue_index: g.queue_index,
+            manual_queue_count: g.manual_queue_count,
             active_load_gen: g.active_load_gen,
             is_buffering: g.is_buffering,
             quality: g.quality.take(),
@@ -688,7 +695,14 @@ fn handle_bg_action(
                     g.queue.iter().position(|t| t.id == track_id)
                 };
                 if let Some(idx) = resolved_idx {
+                    let prev_idx = g.queue_index;
                     g.queue_index = Some(idx);
+                    g.manual_queue_count = crate::queue::adjust_manual_on_index_change(
+                        prev_idx,
+                        Some(idx),
+                        g.queue.len(),
+                        g.manual_queue_count,
+                    );
                     g.active_load_gen = generation;
                     g.is_buffering = false;
                     g.quality = Some(quality);
@@ -825,6 +839,7 @@ fn quiesce_shared_state(state: &Arc<Mutex<SharedInner>>, ack: Sender<()>) {
         g.queue.clear();
         g.queue.shrink_to_fit();
         g.queue_index = None;
+        g.manual_queue_count = 0;
         g.active_load_gen = g.active_load_gen.wrapping_add(1);
         g.is_buffering = false;
         g.quality = None;
@@ -857,7 +872,14 @@ fn play_index_locked(
         let Some(track) = g.queue.get(idx).cloned() else {
             return;
         };
+        let prev_idx = g.queue_index;
         g.queue_index = Some(idx);
+        g.manual_queue_count = crate::queue::adjust_manual_on_index_change(
+            prev_idx,
+            Some(idx),
+            g.queue.len(),
+            g.manual_queue_count,
+        );
         g.is_buffering = true;
         g.quality = None;
         g.load_error = None;

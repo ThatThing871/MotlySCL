@@ -514,4 +514,10 @@ pub(super) static STRINGS: Strings = Strings {
     toast_reset_partial: "已完成重置，但部分文件移除有警告，请检查目录权限。",
     toast_unreadable_secrets: "无法在此设备解锁已保存的登录凭据（其他设置已保留），请重新登录。",
     toast_migration_failed: "旧版数据迁移出错，旧文件保持完好，请查看 migration.log。",
+
+    queue_section_manual: "接下来播放（手动添加）",
+    queue_section_from_list: "来自当前播放列表",
+    settings_queue_title: "智能队列",
+    settings_keep_manual_queue: "切换歌曲或歌单时保留手动添加的队列",
+    settings_keep_manual_queue_sub: "“添加到队列”始终插在剩余歌单和电台歌曲之前。开启此项可在播放其他歌曲或歌单时继续保留手动添加的队列。",
 };

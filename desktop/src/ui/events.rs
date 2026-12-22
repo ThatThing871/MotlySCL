@@ -11,6 +11,11 @@ impl MotlyApp {
         if let Some(synced) = self.headless.take_ui_sync() {
             let prev_idx = self.queue_index;
             self.queue_index = synced.queue_index;
+            self.manual_queue_count = crate::queue::clamp_manual_count(
+                self.queue.len(),
+                self.queue_index,
+                synced.manual_queue_count,
+            );
             self.active_load_gen = synced.active_load_gen;
             self.is_buffering = synced.is_buffering;
             if !synced.is_buffering {
@@ -654,8 +659,8 @@ impl MotlyApp {
                     if self.pending_play_playlist_id == Some(playlist_id) {
                         self.pending_play_playlist_id = None;
                         if !tracks.is_empty() {
-                            self.queue = tracks;
-                            self.play_queue_at_opts(0, false);
+                            let start = self.replace_queue(tracks, 0);
+                            self.play_queue_at_opts(start, false);
                         }
                     }
                 }
@@ -816,10 +821,10 @@ impl MotlyApp {
                     self.scan_tracks_scripts(&playlist.tracks);
                     if autoplay {
                         if !playlist.tracks.is_empty() {
-                            self.queue = playlist.tracks;
+                            let start = self.replace_queue(playlist.tracks, 0);
                             self.consecutive_unplayable_skips = 0;
                             self.auto_skip_unplayable = true;
-                            self.play_queue_at_opts(0, false);
+                            self.play_queue_at_opts(start, false);
                         }
                     } else {
                         self.selected_discover_playlist = Some(playlist);
@@ -1032,7 +1037,14 @@ impl MotlyApp {
                     if let Some(idx) = resolved_idx {
                         let track = self.queue[idx].clone();
                         let prev_active_meta = self.active_track_meta;
+                        let prev_idx = self.queue_index;
                         self.queue_index = Some(idx);
+                        self.manual_queue_count = crate::queue::adjust_manual_on_index_change(
+                            prev_idx,
+                            Some(idx),
+                            self.queue.len(),
+                            self.manual_queue_count,
+                        );
                         self.active_track_meta =
                             Some((track.id, track.duration_ms as f64 / 1000.0));
                         self.restored_resume_secs = None;
@@ -1105,8 +1117,8 @@ impl MotlyApp {
                         ResolvedSoundCloudUrl::Track(mut t) => {
                             self.stamp_confirmed_likes(std::slice::from_mut(&mut t));
                             let seed_id = t.id;
-                            self.queue = vec![t];
-                            self.play_queue_at(0);
+                            let start = self.replace_queue(vec![t], 0);
+                            self.play_queue_at(start);
                             self.trigger_related_radio(seed_id);
                         }
                         ResolvedSoundCloudUrl::Playlist(mut pl) => {
@@ -1123,8 +1135,8 @@ impl MotlyApp {
                                     self.trigger_playlist_tracks(pid, false);
                                 }
                             } else if !need_fetch {
-                                self.queue = pl.tracks;
-                                self.play_queue_at(0);
+                                let start = self.replace_queue(pl.tracks, 0);
+                                self.play_queue_at(start);
                             } else {
                                 self.pending_play_playlist_id = Some(pid);
                                 self.trigger_playlist_tracks(pid, false);

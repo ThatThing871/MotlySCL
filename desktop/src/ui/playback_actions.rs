@@ -26,9 +26,35 @@ impl MotlyApp {
 
         if let Some(cur) = self.queue_index {
             if cur < self.queue.len() {
-                self.queue.swap(0, cur);
+                let preserved = if cur == 0 {
+                    crate::queue::clamp_manual_count(
+                        self.queue.len(),
+                        Some(0),
+                        self.manual_queue_count,
+                    )
+                } else {
+                    let tail = crate::queue::extract_manual_tracks(
+                        &self.queue,
+                        Some(cur),
+                        self.manual_queue_count,
+                    );
+                    let cur_track = self.queue.remove(cur);
+                    // Remove manual tracks that followed `cur` (now shifted by -1) so we keep
+                    // their exact relative order right after the active track at index 0.
+                    let manual_len = tail.len();
+                    if manual_len > 0 && cur + manual_len <= self.queue.len() {
+                        self.queue.drain(cur..cur + manual_len);
+                    }
+                    self.queue.insert(0, cur_track);
+                    if !tail.is_empty() {
+                        self.queue.splice(1..1, tail);
+                    }
+                    manual_len
+                };
                 self.queue_index = Some(0);
-                let tail = &mut self.queue[1..];
+                self.manual_queue_count = preserved;
+                let start = crate::queue::upcoming_shuffle_start(self.queue.len(), preserved);
+                let tail = &mut self.queue[start..];
                 for i in (1..tail.len()).rev() {
                     let j = (next_u64() as usize) % (i + 1);
                     tail.swap(i, j);
@@ -37,11 +63,58 @@ impl MotlyApp {
                 return;
             }
         }
+        if self.manual_queue_count < self.queue.len() {
+            self.manual_queue_count = 0;
+        }
         for i in (1..self.queue.len()).rev() {
             let j = (next_u64() as usize) % (i + 1);
             self.queue.swap(i, j);
         }
         self.sync_headless();
+    }
+
+    pub(super) fn replace_queue(&mut self, new_list: Vec<Track>, start_idx: usize) -> usize {
+        let (merged, idx, preserved) = crate::queue::replace_queue_preserving_manual(
+            &self.queue,
+            self.queue_index,
+            self.manual_queue_count,
+            new_list,
+            start_idx,
+            self.config.keep_manual_queue_on_play,
+        );
+        self.queue = merged;
+        self.queue_index = (!self.queue.is_empty()).then_some(idx);
+        self.manual_queue_count = preserved;
+        idx
+    }
+
+    pub(super) fn replace_queue_shuffled(&mut self, list: Vec<Track>) {
+        if list.is_empty() {
+            return;
+        }
+        let preserved = if self.config.keep_manual_queue_on_play {
+            crate::queue::extract_manual_tracks(
+                &self.queue,
+                self.queue_index,
+                self.manual_queue_count,
+            )
+        } else {
+            Vec::new()
+        };
+        self.queue = list;
+        self.queue_index = None;
+        self.manual_queue_count = 0;
+        self.shuffle = true;
+        self.consecutive_unplayable_skips = 0;
+        self.auto_skip_unplayable = true;
+        self.shuffle_upcoming_queue();
+        if !preserved.is_empty() {
+            let preserved_len = preserved.len();
+            self.queue.splice(1..1, preserved);
+            self.manual_queue_count = preserved_len;
+        }
+        self.queue_index = Some(0);
+        self.play_queue_at_opts(0, false);
     }
 
     pub(super) fn play_selected_list_track(
@@ -60,13 +133,21 @@ impl MotlyApp {
         {
             if let Some(track) = list.get(idx).cloned() {
                 let seed_id = track.id;
-                self.queue = vec![track];
-                self.play_queue_at_start_secs(0, explicit_start_secs, explicit_start_secs.is_none());
+                let start = self.replace_queue(vec![track], 0);
+                self.play_queue_at_start_secs(
+                    start,
+                    explicit_start_secs,
+                    explicit_start_secs.is_none(),
+                );
                 self.trigger_related_radio(seed_id);
             }
         } else {
-            self.queue = list;
-            self.play_queue_at_start_secs(idx, explicit_start_secs, explicit_start_secs.is_none());
+            let start = self.replace_queue(list, idx);
+            self.play_queue_at_start_secs(
+                start,
+                explicit_start_secs,
+                explicit_start_secs.is_none(),
+            );
         }
     }
 
@@ -126,7 +207,14 @@ impl MotlyApp {
         let track_for_history = track.clone();
         self.pending_play_playlist_id = None;
         self.restored_resume_secs = None;
+        let prev_index = self.queue_index;
         self.queue_index = Some(index);
+        self.manual_queue_count = crate::queue::adjust_manual_on_index_change(
+            prev_index,
+            Some(index),
+            self.queue.len(),
+            self.manual_queue_count,
+        );
         self.active_track_meta = Some((track.id, track.duration_ms as f64 / 1000.0));
         self.last_progress_checkpoint = Instant::now();
         self.last_checkpoint_pos_secs = start_offset_secs;
@@ -239,12 +327,12 @@ impl MotlyApp {
 
     pub(super) fn play_next_in_queue(&mut self, ctx: &egui::Context, track: Track) {
         let title = track.title.clone();
-        if let Some(cur) = self.queue_index {
-            let insert_at = (cur + 1).min(self.queue.len());
-            self.queue.insert(insert_at, track);
-        } else {
-            self.queue.push(track);
-        }
+        crate::queue::insert_play_next(
+            &mut self.queue,
+            self.queue_index,
+            &mut self.manual_queue_count,
+            track,
+        );
         self.sync_headless();
         let msg = play_next_toast(self.config.language, &title);
         self.show_toast(ctx, ToastKind::Info, msg);
@@ -252,7 +340,12 @@ impl MotlyApp {
 
     pub(super) fn enqueue_track_with_toast(&mut self, ctx: &egui::Context, track: Track) {
         let title = track.title.clone();
-        self.queue.push(track);
+        crate::queue::insert_add_to_queue(
+            &mut self.queue,
+            self.queue_index,
+            &mut self.manual_queue_count,
+            track,
+        );
         self.sync_headless();
         let msg = added_to_queue_toast(self.config.language, &title);
         self.show_toast(ctx, ToastKind::Info, msg);
@@ -281,12 +374,20 @@ impl MotlyApp {
                 );
             }
         }
+        let prev_index = self.queue_index;
         remove_and_shrink(&mut self.queue, idx);
-        if let Some(cur) = self.queue_index {
+        self.manual_queue_count = crate::queue::adjust_manual_on_remove(
+            idx,
+            prev_index,
+            self.queue.len(),
+            self.manual_queue_count,
+        );
+        if let Some(cur) = prev_index {
             if idx == cur {
                 if self.queue.is_empty() {
                     self.audio.stop();
                     self.queue_index = None;
+                    self.manual_queue_count = 0;
                     self.active_track_meta = None;
                     self.restored_resume_secs = None;
                     self.current_quality = None;
@@ -296,6 +397,7 @@ impl MotlyApp {
                     self.sync_presence_explicit(None, false, 0.0, false);
                 } else {
                     let next = cur.min(self.queue.len() - 1);
+                    self.queue_index = Some(next);
                     self.play_queue_at_opts(next, false);
                 }
             } else if idx < cur {
@@ -320,6 +422,7 @@ impl MotlyApp {
         self.queue.clear();
         self.queue.shrink_to_fit();
         self.queue_index = None;
+        self.manual_queue_count = 0;
         self.auto_skip_unplayable = false;
         self.consecutive_unplayable_skips = 0;
         self.active_track_meta = None;
@@ -347,6 +450,7 @@ impl MotlyApp {
         if new_idx == idx {
             return;
         }
+        let old_index = self.queue_index;
         self.queue.swap(idx, new_idx);
         if let Some(cur) = self.queue_index {
             if cur == idx {
@@ -355,6 +459,14 @@ impl MotlyApp {
                 self.queue_index = Some(idx);
             }
         }
+        self.manual_queue_count = crate::queue::adjust_manual_on_swap(
+            idx,
+            new_idx,
+            old_index,
+            self.queue_index,
+            self.queue.len(),
+            self.manual_queue_count,
+        );
         self.sync_headless();
     }
 
@@ -457,7 +569,8 @@ impl MotlyApp {
                 }
             }
 
-            let (min_sz, def_sz) = self.miniplayer_layout.window_sizes();
+            let show_mini_lyrics = self.config.enable_lyrics && self.config.miniplayer_show_lyrics;
+            let (min_sz, def_sz) = self.miniplayer_layout.window_sizes_with_lyrics(show_mini_lyrics);
             let mini_px = [
                 (def_sz.x * scale).round() as i32,
                 (def_sz.y * scale).round() as i32,
@@ -500,6 +613,9 @@ impl MotlyApp {
             ));
             self.miniplayer_last_applied_pos = target_pos_px;
             self.miniplayer_sync_grace_frames = 3;
+            if show_mini_lyrics {
+                self.ensure_visible_lyrics_loaded();
+            }
         } else {
             if self.miniplayer_sync_grace_frames == 0 && window.is_minimized() != Some(true) {
                 if let Ok(pos) = window.outer_position() {
@@ -537,21 +653,24 @@ impl MotlyApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
             self.miniplayer_sync_grace_frames = 3;
+            if self.is_lyrics_visible() {
+                self.ensure_visible_lyrics_loaded();
+            } else {
+                self.reset_lyrics_state();
+                crate::ui::lyrics_view::clear_lyrics_cache(ctx);
+            }
         }
         ctx.clear_animations();
     }
 
-    pub(super) fn toggle_miniplayer_shade(&mut self, ctx: &egui::Context, window: &Window) {
+    fn apply_miniplayer_window_size(&mut self, ctx: &egui::Context, window: &Window) {
         use crate::platform::window_geometry;
 
-        if !self.miniplayer_mode {
-            return;
-        }
         let scale = window.scale_factor().max(1.0) as f32;
         let zoom = ctx.zoom_factor().max(0.25);
         let ppp = scale * zoom;
-        self.miniplayer_layout = self.miniplayer_layout.toggled();
-        let (min_sz, def_sz) = self.miniplayer_layout.window_sizes();
+        let show_mini_lyrics = self.config.enable_lyrics && self.config.miniplayer_show_lyrics;
+        let (min_sz, def_sz) = self.miniplayer_layout.window_sizes_with_lyrics(show_mini_lyrics);
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
             min_sz.x / zoom,
             min_sz.y / zoom,
@@ -579,6 +698,29 @@ impl MotlyApp {
             }
         }
         ctx.clear_animations();
+    }
+
+    pub(super) fn toggle_miniplayer_shade(&mut self, ctx: &egui::Context, window: &Window) {
+        if !self.miniplayer_mode {
+            return;
+        }
+        self.miniplayer_layout = self.miniplayer_layout.toggled();
+        self.apply_miniplayer_window_size(ctx, window);
+    }
+
+    pub(super) fn toggle_miniplayer_lyrics(&mut self, ctx: &egui::Context, window: &Window) {
+        if !self.miniplayer_mode || !self.config.enable_lyrics {
+            return;
+        }
+        self.config.miniplayer_show_lyrics = !self.config.miniplayer_show_lyrics;
+        self.save_config();
+        self.apply_miniplayer_window_size(ctx, window);
+        if self.config.miniplayer_show_lyrics {
+            self.ensure_visible_lyrics_loaded();
+        } else if !self.is_lyrics_visible() {
+            self.reset_lyrics_state();
+            crate::ui::lyrics_view::clear_lyrics_cache(ctx);
+        }
     }
 
     pub(super) fn play_next(&mut self, from_ended: bool) {
