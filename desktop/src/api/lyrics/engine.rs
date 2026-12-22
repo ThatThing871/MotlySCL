@@ -31,8 +31,10 @@ const STAGGER_HEDGE_DELAY: Duration = Duration::from_millis(350);
 const WORD_UPGRADE_GRACE: Duration = Duration::from_millis(1200);
 
 fn is_tight_word_match(cand: &ScoredLyrics) -> bool {
-    let fits_track =
-        cand.text_score >= 30.0 && cand.score >= 145.0 && cand.dur_diff.is_none_or(|d| d <= 3.5);
+    let fits_track = cand.title_sim >= 0.65
+        && cand.text_score >= 45.0
+        && cand.score >= 145.0
+        && cand.dur_diff.is_none_or(|d| d <= 3.5);
     if cand.lyrics.instrumental {
         return fits_track;
     }
@@ -85,6 +87,7 @@ struct LookupCtx<'a> {
     track_id: u64,
     pairs: &'a [(String, String)],
     raw_title: &'a str,
+    raw_artist: &'a str,
     target_ver_flags: u16,
     duration_secs: f64,
     duration_param: u64,
@@ -103,6 +106,7 @@ async fn race_default_lrclib_and_netease(http: &Client, ctx: &LookupCtx<'_>) -> 
         ctx.track_id,
         ctx.pairs,
         ctx.raw_title,
+        ctx.raw_artist,
         ctx.target_ver_flags,
         ctx.duration_secs,
         ctx.duration_param,
@@ -355,6 +359,7 @@ pub async fn fetch_lyrics_for_track_with_options(
         track_id,
         pairs: &pairs,
         raw_title: title,
+        raw_artist: artist,
         target_ver_flags,
         duration_secs,
         duration_param,
@@ -379,7 +384,14 @@ pub async fn fetch_lyrics_for_track_with_options(
         Some(plain_lrc)
     } else {
         // Step 3: Plain-text fallback chain (Lyrist -> Lyrics.ovh).
-        let plain_res = try_plain_fallbacks(no_redirect_http, track_id, &pairs).await;
+        let plain_res = try_plain_fallbacks(
+            no_redirect_http,
+            track_id,
+            &pairs,
+            target_ver_flags,
+            duration_secs,
+        )
+        .await;
         had_transient_error |= plain_res.had_transient_error;
         plain_res.plain
     };
@@ -422,6 +434,7 @@ mod tests {
         precision: SyncPrecision,
         score: f64,
         text_score: f64,
+        title_sim: f64,
         dur_diff: Option<f64>,
     ) -> ScoredLyrics {
         ScoredLyrics {
@@ -442,14 +455,15 @@ mod tests {
             },
             score,
             text_score,
+            title_sim,
             dur_diff,
         }
     }
 
     #[test]
     fn pick_better_prefers_word_sync_over_similarly_scored_line_sync() {
-        let line_hit = sample_scored(SyncPrecision::Line, 175.0, 80.0, Some(1.0));
-        let word_hit = sample_scored(SyncPrecision::Word, 165.0, 80.0, Some(1.5));
+        let line_hit = sample_scored(SyncPrecision::Line, 175.0, 80.0, 0.9, Some(1.0));
+        let word_hit = sample_scored(SyncPrecision::Word, 165.0, 80.0, 0.9, Some(1.5));
         let winner = pick_better(Some(line_hit), Some(word_hit)).expect("winner");
         assert_eq!(winner.lyrics.precision, SyncPrecision::Word);
     }
@@ -460,12 +474,15 @@ mod tests {
             SyncPrecision::Syllable,
             160.0,
             75.0,
+            0.85,
             Some(1.0)
         )));
-        // Duration-only match with 0 text overlap MUST NOT short-circuit other providers.
+        // Duration-only or artist-only match (`title_sim == 0.0`) MUST NOT short-circuit
+        // even when `text_score >= 45.0` and `score >= 145.0`.
         assert!(!is_tight_word_match(&sample_scored(
             SyncPrecision::Syllable,
-            153.0,
+            185.0,
+            80.0,
             0.0,
             Some(0.0)
         )));
@@ -473,20 +490,22 @@ mod tests {
             SyncPrecision::Line,
             190.0,
             90.0,
+            1.0,
             Some(0.5)
         )));
         assert!(!is_tight_word_match(&sample_scored(
             SyncPrecision::Word,
             160.0,
             80.0,
+            1.0,
             Some(8.0)
         )));
 
-        let mut wrong_inst = sample_scored(SyncPrecision::Plain, 70.0, 40.0, Some(30.0));
+        let mut wrong_inst = sample_scored(SyncPrecision::Plain, 70.0, 40.0, 0.8, Some(30.0));
         wrong_inst.lyrics.instrumental = true;
         assert!(!is_tight_word_match(&wrong_inst));
 
-        let mut tight_inst = sample_scored(SyncPrecision::Plain, 165.0, 80.0, Some(1.0));
+        let mut tight_inst = sample_scored(SyncPrecision::Plain, 165.0, 80.0, 0.9, Some(1.0));
         tight_inst.lyrics.instrumental = true;
         assert!(is_tight_word_match(&tight_inst));
     }
@@ -495,7 +514,7 @@ mod tests {
     fn transient_outages_are_never_negative_cached() {
         assert!(!should_persist_cache_entry(&None, true));
         assert!(should_persist_cache_entry(&None, false));
-        let found = Some(sample_scored(SyncPrecision::Line, 150.0, 80.0, Some(0.5)).lyrics);
+        let found = Some(sample_scored(SyncPrecision::Line, 150.0, 80.0, 0.9, Some(0.5)).lyrics);
         assert!(should_persist_cache_entry(&found, true));
     }
 

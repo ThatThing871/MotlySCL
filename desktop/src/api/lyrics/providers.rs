@@ -16,7 +16,9 @@ use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 
 use super::breaker::{self, LyricsProviderId};
-use super::normalize::{score_lyrics_candidate, strip_soundcloud_noise};
+use super::normalize::{
+    build_lrclib_search_queries, candidate_passes_identity_gate, score_lyrics_candidate,
+};
 use super::parsers::{
     detect_word_precision, parse_lrc, parse_lyricsfile, parse_lyricsplus_json, parse_netease_yrc,
 };
@@ -25,16 +27,16 @@ use super::url_guard::{
 };
 use super::{SyncPrecision, TrackLyrics, LYRICS_USER_AGENT, MAX_LYRICS_BYTES, SOURCE_TIMEOUT};
 
-/// Minimum title/artist text similarity required before accepting a candidate so identical
-/// durations on unrelated songs can never masquerade as a match.
-const MIN_LYRICSPLUS_TEXT_SCORE: f64 = 25.0;
-const MIN_SEARCH_TEXT_SCORE: f64 = 20.0;
+/// Maximum duration gap (seconds) for accepting synced timestamps; beyond this a song is
+/// likely a different remix/edit whose timestamps would drift badly (keep plain text if any).
+const MAX_SYNCED_DURATION_DRIFT_SECS: f64 = 35.0;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ScoredLyrics {
     pub lyrics: TrackLyrics,
     pub score: f64,
     pub text_score: f64,
+    pub title_sim: f64,
     pub dur_diff: Option<f64>,
 }
 
@@ -142,6 +144,10 @@ struct NetEaseLyricBlock {
 #[derive(Debug, Deserialize)]
 struct LyristResp {
     lyrics: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,17 +335,42 @@ fn score_lrclib_item(
         cand_dur,
         lyrics.precision,
     );
-    if (!cand_title.is_empty() || !cand_artist.is_empty())
-        && scored.text_score < MIN_SEARCH_TEXT_SCORE
-    {
+    if cand_title.is_empty() || !candidate_passes_identity_gate(&scored) {
         return (None, None);
     }
     if !lyrics.synced.is_empty() || lyrics.instrumental {
+        if scored
+            .dur_diff
+            .is_some_and(|d| d > MAX_SYNCED_DURATION_DRIFT_SECS)
+        {
+            // Duration drift is too wide for synced playback (e.g. long remix vs studio):
+            // degrade cleanly to plain lyrics instead of desynced karaoke.
+            let plain_text = lyrics.plain.or_else(|| {
+                let joined: String = lyrics
+                    .synced
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let trimmed = joined.trim().to_string();
+                (!trimmed.is_empty()).then_some(trimmed)
+            });
+            let plain_only = plain_text.map(|p| TrackLyrics {
+                track_id,
+                synced: Vec::new(),
+                plain: Some(p),
+                instrumental: false,
+                source: lyrics.source,
+                precision: SyncPrecision::Plain,
+            });
+            return (None, plain_only);
+        }
         return (
             Some(ScoredLyrics {
                 lyrics,
                 score: scored.total + exact_bonus,
                 text_score: scored.text_score,
+                title_sim: scored.title_sim,
                 dur_diff: scored.dur_diff,
             }),
             None,
@@ -353,11 +384,13 @@ fn score_lrclib_item(
 /// 2. Metadata-only `/api/v2/search` -> ranks candidates -> fetches full payload via `/api/get/{id}`
 ///    for only the top 2 matches
 /// 3. Automatic fallback to `/api/search` only if `/api/v2/search` is unavailable.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn try_lrclib(
     http: &Client,
     track_id: u64,
     pairs: &[(String, String)],
     raw_title: &str,
+    raw_artist: &str,
     target_ver_flags: u16,
     duration_secs: f64,
     duration_param: u64,
@@ -397,7 +430,7 @@ pub(crate) async fn try_lrclib(
                     if let Some(s) = scored {
                         let is_word_or_inst = (s.lyrics.precision >= SyncPrecision::Word
                             || s.lyrics.instrumental)
-                            && s.text_score >= 30.0
+                            && s.title_sim >= 0.65
                             && s.dur_diff.is_none_or(|d| d <= 3.5);
                         if out.synced.as_ref().is_none_or(|cur| s.score > cur.score) {
                             out.synced = Some(s);
@@ -418,21 +451,9 @@ pub(crate) async fn try_lrclib(
         }
     }
 
-    // 2. Deduplicated search queries for `/api/v2/search` (metadata-only, tiny JSON).
-    let mut queries: Vec<String> = Vec::with_capacity(3);
-    for (a, t) in pairs.iter().take(2) {
-        let combined = format!("{a} {t}");
-        for cand in [combined.as_str(), t.as_str()] {
-            let trimmed = cand.trim();
-            if !trimmed.is_empty() && !queries.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
-                queries.push(trimmed.to_string());
-            }
-        }
-    }
-    let raw_t = strip_soundcloud_noise(raw_title);
-    if !raw_t.is_empty() && !queries.iter().any(|e| e.eq_ignore_ascii_case(&raw_t)) {
-        queries.push(raw_t);
-    }
+    // 2. Deduplicated search queries for `/api/v2/search` (metadata-only, tiny JSON),
+    //    never emitting artist-only queries for ambiguous dashed titles.
+    let queries = build_lrclib_search_queries(pairs, raw_title, raw_artist);
 
     let mut ranked_v2_ids: Vec<(u64, f64, bool)> = Vec::new();
     let mut plain_candidate_id: Option<u64> = None;
@@ -450,6 +471,9 @@ pub(crate) async fn try_lrclib(
                     for item in items {
                         let cand_title = item.track_name.as_deref().unwrap_or_default();
                         let cand_artist = item.artist_name.as_deref().unwrap_or_default();
+                        if cand_title.is_empty() {
+                            continue;
+                        }
                         let hint_prec = if item.has_word_sync && item.has_lyricsfile {
                             SyncPrecision::Word
                         } else if item.has_synced_lyrics || item.instrumental {
@@ -466,13 +490,24 @@ pub(crate) async fn try_lrclib(
                             item.duration,
                             hint_prec,
                         );
-                        if scored.text_score < MIN_SEARCH_TEXT_SCORE {
+                        if !candidate_passes_identity_gate(&scored) {
                             continue;
                         }
                         if item.has_synced_lyrics || item.has_word_sync || item.instrumental {
-                            if scored.dur_diff.is_some_and(|d| d > 25.0)
-                                && !ranked_v2_ids.is_empty()
+                            if scored
+                                .dur_diff
+                                .is_some_and(|d| d > MAX_SYNCED_DURATION_DRIFT_SECS)
                             {
+                                // Keep identity-matching synced-only or plain entries as plain
+                                // candidates so `score_lrclib_item` can fetch & convert to plain
+                                // text instead of dropping valid lyrics on long remixes.
+                                if (item.has_plain_lyrics
+                                    || item.has_synced_lyrics
+                                    || item.has_word_sync)
+                                    && plain_candidate_id.is_none()
+                                {
+                                    plain_candidate_id = Some(item.id);
+                                }
                                 continue;
                             }
                             if !ranked_v2_ids.iter().any(|(id, _, _)| *id == item.id) {
@@ -660,8 +695,17 @@ pub(crate) async fn try_lyricsplus(
                 let Ok(parsed) = parse_lyricsplus_json(&bytes) else {
                     continue;
                 };
-                let cand_title = parsed.title.as_deref().unwrap_or(q_title);
-                let cand_artist = parsed.artist.as_deref().unwrap_or(q_artist);
+                // Never synthesize `cand_title = q_title` when the mirror omits title metadata;
+                // require real returned title metadata to pass the strict identity gate.
+                let Some(cand_title) = parsed
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let cand_artist = parsed.artist.as_deref().unwrap_or_default();
                 let scored = score_lyrics_candidate(
                     pairs,
                     target_ver_flags,
@@ -671,9 +715,7 @@ pub(crate) async fn try_lyricsplus(
                     parsed.duration_secs,
                     parsed.precision,
                 );
-                // Require genuine title/artist text affinity so matching duration alone on an
-                // unrelated song can never pass or cancel default providers.
-                if scored.text_score < MIN_LYRICSPLUS_TEXT_SCORE
+                if !candidate_passes_identity_gate(&scored)
                     || scored.dur_diff.is_some_and(|d| d > 16.0)
                     || scored.total < 60.0
                 {
@@ -690,10 +732,11 @@ pub(crate) async fn try_lyricsplus(
                     },
                     score: scored.total + 8.0,
                     text_score: scored.text_score,
+                    title_sim: scored.title_sim,
                     dur_diff: scored.dur_diff,
                 };
                 let is_strong = candidate.lyrics.precision >= SyncPrecision::Word
-                    && candidate.text_score >= 30.0
+                    && candidate.title_sim >= 0.65
                     && candidate.dur_diff.is_none_or(|d| d <= 4.0);
                 if out
                     .synced
@@ -766,7 +809,7 @@ pub(crate) async fn try_netease(
             continue;
         }
 
-        let mut ranked: Vec<(u64, f64, f64, Option<f64>)> = songs
+        let mut ranked: Vec<(u64, f64, f64, f64, Option<f64>)> = songs
             .iter()
             .filter_map(|s| {
                 let artists_joined = s
@@ -785,17 +828,22 @@ pub(crate) async fn try_netease(
                     cand_dur,
                     SyncPrecision::Line,
                 );
-                (scored.text_score >= MIN_SEARCH_TEXT_SCORE).then_some((
+                (candidate_passes_identity_gate(&scored)
+                    && scored
+                        .dur_diff
+                        .is_none_or(|d| d <= MAX_SYNCED_DURATION_DRIFT_SECS))
+                .then_some((
                     s.id,
                     scored.total,
                     scored.text_score,
+                    scored.title_sim,
                     scored.dur_diff,
                 ))
             })
             .collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        for (song_id, base_score, text_score, dur_diff) in ranked.into_iter().take(2) {
+        for (song_id, base_score, text_score, title_sim, dur_diff) in ranked.into_iter().take(2) {
             if dur_diff.is_some_and(|d| d > 22.0) && out.synced.is_some() {
                 continue;
             }
@@ -834,6 +882,7 @@ pub(crate) async fn try_netease(
                         },
                         score: base_score + 16.0,
                         text_score,
+                        title_sim,
                         dur_diff,
                     };
                     if out
@@ -843,7 +892,7 @@ pub(crate) async fn try_netease(
                     {
                         out.synced = Some(candidate);
                     }
-                    if dur_diff.is_some_and(|d| d <= 3.0) {
+                    if title_sim >= 0.65 && dur_diff.is_some_and(|d| d <= 3.0) {
                         return out;
                     }
                     continue;
@@ -864,6 +913,7 @@ pub(crate) async fn try_netease(
                         },
                         score: base_score,
                         text_score,
+                        title_sim,
                         dur_diff,
                     };
                     if out
@@ -873,7 +923,7 @@ pub(crate) async fn try_netease(
                     {
                         out.synced = Some(candidate);
                     }
-                    if dur_diff.is_some_and(|d| d <= 3.0) {
+                    if title_sim >= 0.65 && dur_diff.is_some_and(|d| d <= 3.0) {
                         return out;
                     }
                 }
@@ -888,6 +938,8 @@ pub(crate) async fn try_plain_fallbacks(
     http: &Client,
     track_id: u64,
     pairs: &[(String, String)],
+    target_ver_flags: u16,
+    duration_secs: f64,
 ) -> PlainResult {
     let mut out = PlainResult::default();
     for (q_artist, q_title) in pairs.iter().take(2) {
@@ -907,20 +959,38 @@ pub(crate) async fn try_plain_fallbacks(
             match send_and_read_capped(req, LyricsProviderId::Lyrist, MAX_LYRICS_BYTES).await {
                 FetchBytesOutcome::Ok(bytes) => {
                     if let Ok(body) = serde_json::from_slice::<LyristResp>(&bytes) {
-                        if let Some(txt) = body
-                            .lyrics
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| s.len() > 24)
-                        {
-                            out.plain = Some(TrackLyrics {
-                                track_id,
-                                synced: Vec::new(),
-                                plain: Some(txt),
-                                instrumental: false,
-                                source: Some("Lyrist".to_string()),
-                                precision: SyncPrecision::Plain,
-                            });
-                            return out;
+                        let meta_ok = match body.title.as_deref().map(str::trim) {
+                            Some(ct) if !ct.is_empty() => {
+                                let ca = body.artist.as_deref().unwrap_or_default();
+                                let scored = score_lyrics_candidate(
+                                    pairs,
+                                    target_ver_flags,
+                                    duration_secs,
+                                    ct,
+                                    ca,
+                                    None,
+                                    SyncPrecision::Plain,
+                                );
+                                candidate_passes_identity_gate(&scored)
+                            }
+                            _ => false,
+                        };
+                        if meta_ok {
+                            if let Some(txt) = body
+                                .lyrics
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| s.len() > 24)
+                            {
+                                out.plain = Some(TrackLyrics {
+                                    track_id,
+                                    synced: Vec::new(),
+                                    plain: Some(txt),
+                                    instrumental: false,
+                                    source: Some("Lyrist".to_string()),
+                                    precision: SyncPrecision::Plain,
+                                });
+                                return out;
+                            }
                         }
                     }
                 }
