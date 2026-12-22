@@ -29,7 +29,7 @@ use crate::ui::icons::{
 };
 use crate::ui::profile_view::format_compact_count;
 use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, format_duration_ms, format_duration_secs, glass, lerp_color,
+    bold, ease_out_cubic, format_duration_ms, format_duration_secs, glass, lerp_color,
     regular, semibold, shade, with_alpha, ui_text_muted, ui_text_primary, ui_text_secondary,
 };
 use crate::ui::widgets::{
@@ -267,7 +267,13 @@ pub fn track_wave_card(
     ui.push_id(id_key, |ui| {
         let id = ui.id();
         let hovered = ui.rect_contains_pointer(card_r);
-        let h = ease_out_cubic(anim_bool(ui.ctx(), id.with("wh"), hovered, 0.14));
+        let h = ease_out_cubic(crate::ui::track_anim::anim_bool(
+            ui.ctx(),
+            id,
+            crate::ui::track_anim::SLOT_WAVE_HOVER,
+            hovered,
+            0.14,
+        ));
 
         // Apple HIG Standard Material 2D content card (keeps Real Liquid Glass GLSL for floating chrome)
         paint_liquid_glass_card(
@@ -303,9 +309,10 @@ pub fn track_wave_card(
         let play_resp = ui
             .interact(play_r, id.with("wplay"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        let ph = ease_out_cubic(anim_bool(
+        let ph = ease_out_cubic(crate::ui::track_anim::anim_bool(
             ui.ctx(),
-            id.with("wph"),
+            id,
+            crate::ui::track_anim::SLOT_WAVE_PLAY,
             play_resp.hovered(),
             0.12,
         ));

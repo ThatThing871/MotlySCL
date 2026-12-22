@@ -78,10 +78,15 @@ fn width(ctx: &Context, text: String, font: &FontId) -> f32 {
     })
 }
 
-pub(super) fn elided_text(ctx: &Context, text: &str, font: &FontId, max_width: f32) -> String {
+pub(super) fn elided_text<'a>(
+    ctx: &Context,
+    text: &'a str,
+    font: &FontId,
+    max_width: f32,
+) -> Cow<'a, str> {
     let first_line = text.lines().next().unwrap_or_default();
     if !needs_arabic_layout(first_line) {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
     let base = BidiInfo::new(first_line, None)
         .paragraphs
@@ -89,12 +94,12 @@ pub(super) fn elided_text(ctx: &Context, text: &str, font: &FontId, max_width: f
         .map(|p| p.level);
     let visual = visual_line(first_line, base);
     if first_line.len() == text.len() && width(ctx, visual.clone(), font) <= max_width {
-        return visual;
+        return Cow::Owned(visual);
     }
 
     // The ellipsis belongs at the logical end of the retained first line.
     // Measure each candidate independently: a ligature can narrow a longer prefix.
-    std::iter::once(first_line.len())
+    let best = std::iter::once(first_line.len())
         .chain(
             first_line
                 .grapheme_indices(true)
@@ -103,7 +108,8 @@ pub(super) fn elided_text(ctx: &Context, text: &str, font: &FontId, max_width: f
         )
         .map(|end| visual_line(&format!("{}…", first_line[..end].trim_end()), base))
         .find(|visual| width(ctx, visual.clone(), font) <= max_width)
-        .unwrap_or_else(|| "…".to_owned())
+        .unwrap_or_else(|| "…".to_owned());
+    Cow::Owned(best)
 }
 
 pub(super) fn display_rich_text(ui: &Ui, text: &str, font: FontId, color: Color32) -> RichText {

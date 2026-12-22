@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -419,7 +420,8 @@ pub(crate) struct PlaylistsResponse {
 }
 
 /// Rewrites SoundCloud artwork URLs to `-t200x200.jpg` so thumbnails stay tiny (~10 KB).
-pub fn compact_artwork_url(url: Option<&str>) -> Option<String> {
+/// Returns `Cow::Borrowed` when the URL is already compact (zero allocation on hot UI paths).
+pub fn compact_artwork_url(url: Option<&str>) -> Option<Cow<'_, str>> {
     let raw = url?.trim();
     if raw.is_empty() {
         return None;
@@ -436,10 +438,10 @@ pub fn compact_artwork_url(url: Option<&str>) -> Option<String> {
             out.push_str(&raw[..pos]);
             out.push_str("-t200x200.");
             out.push_str(&raw[pos + size.len()..]);
-            return Some(out);
+            return Some(Cow::Owned(out));
         }
     }
-    Some(raw.to_string())
+    Some(Cow::Borrowed(raw))
 }
 
 pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track> {
@@ -479,10 +481,12 @@ pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track
         .and_then(|u| u.urn.clone())
         .or_else(|| artist_id.map(|id| format!("soundcloud:users:{id}")));
     let artist_avatar_url =
-        compact_artwork_url(raw.user.as_ref().and_then(|u| u.avatar_url.as_deref()));
+        compact_artwork_url(raw.user.as_ref().and_then(|u| u.avatar_url.as_deref()))
+            .map(Cow::into_owned);
 
     let avatar = raw.user.as_ref().and_then(|u| u.avatar_url.as_deref());
-    let artwork_url = compact_artwork_url(raw.artwork_url.as_deref().or(avatar));
+    let artwork_url =
+        compact_artwork_url(raw.artwork_url.as_deref().or(avatar)).map(Cow::into_owned);
 
     let duration_ms = raw
         .full_duration
@@ -560,7 +564,8 @@ pub(crate) fn map_playlists_from_dtos(items: Vec<(RawPlaylistDto, bool)>) -> Vec
             .first()
             .and_then(|t| t.artwork_url.as_deref())
             .or_else(|| raw.user.as_ref().and_then(|u| u.avatar_url.as_deref()));
-        let artwork_url = compact_artwork_url(raw.artwork_url.as_deref().or(first_art));
+        let artwork_url =
+            compact_artwork_url(raw.artwork_url.as_deref().or(first_art)).map(Cow::into_owned);
         let track_count = raw.track_count.unwrap_or(raw.tracks.len());
         let tracks: Vec<Track> = raw
             .tracks
@@ -1162,6 +1167,11 @@ mod tests {
             compact_artwork_url(Some("https://i1.sndcdn.com/avatars-0001-large.png")).as_deref(),
             Some("https://i1.sndcdn.com/avatars-0001-t200x200.png")
         );
+        // Already-compact URLs borrow without allocating.
+        assert!(matches!(
+            compact_artwork_url(Some("https://i1.sndcdn.com/artworks-0001-t200x200.jpg")),
+            Some(Cow::Borrowed("https://i1.sndcdn.com/artworks-0001-t200x200.jpg"))
+        ));
         assert_eq!(compact_artwork_url(Some("")), None);
     }
 

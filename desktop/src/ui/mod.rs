@@ -31,6 +31,7 @@ pub mod sidebar;
 pub mod spring;
 pub mod theme;
 pub mod titlebar;
+pub mod track_anim;
 pub mod wave_card;
 pub mod widgets;
 
@@ -134,6 +135,7 @@ use crate::waveform::WaveformCache;
 const SEARCH_PAGE_SIZE: usize = 25;
 const HIDDEN_LIST_EVICT_DELAY: Duration = Duration::from_secs(7);
 const LIBRARY_KAWARP_IDLE_DELAY: Duration = Duration::from_secs(6);
+const NOW_PLAYING_IDLE_DELAY: Duration = Duration::from_secs(30);
 const OPEN_IDLE_TRIM_DELAY: Duration = Duration::from_secs(20);
 
 /// One-shot debounced open-window heap trim schedule: fires exactly ONCE ~20s after the
@@ -473,7 +475,7 @@ pub struct MotlyApp {
     update_check_busy: bool,
     update_status_msg: Option<String>,
     shuffle: bool,
-    pre_shuffle_queue: Option<Vec<Track>>,
+    pre_shuffle_queue: Option<Vec<u64>>,
     repeat: RepeatMode,
     auto_skip_unplayable: bool,
     consecutive_unplayable_skips: usize,
@@ -1206,6 +1208,7 @@ impl MotlyApp {
             // Bound `egui::AnimationManager` growth across scrolled virtualized track lists
             // without ever clearing animations mid-frame (which would jitter hover transitions).
             self.egui_ctx.clear_animations();
+            track_anim::clear();
             let active_art = self
                 .current_track()
                 .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()))
@@ -1393,6 +1396,7 @@ impl MotlyApp {
         self.reset_lyrics_state();
         lyrics_view::clear_lyrics_cache(ctx);
         ctx.clear_animations();
+        track_anim::clear();
         reset_fonts_for_sleep(ctx, &mut self.loaded_script_fonts);
         crate::platform::secrets::release_cached_store();
         if !self.profile_view_open {
@@ -2174,6 +2178,8 @@ impl NativeApp for MotlyApp {
         if self.window_hidden.load(Ordering::Acquire) {
             return;
         }
+        let _font_atlas_sync = theme::begin_frame_font_atlas_sync(ctx);
+        track_anim::begin_frame();
         self.track_window_geometry(window);
 
         // macOS: AppKit throws if the main menu is replaced while it is still
@@ -2480,9 +2486,11 @@ impl NativeApp for MotlyApp {
             let _ = self.paint_backdrop(ctx, now, snap.is_playing, window_focused, art_url, 0.0);
             let show_mini_lyrics = self.config.enable_lyrics && self.config.miniplayer_show_lyrics;
             let mini_lyrics = if show_mini_lyrics {
-                self.lyrics
-                    .as_ref()
-                    .filter(|l| current_track_cloned.as_ref().is_some_and(|t| t.id == l.track_id))
+                self.lyrics.as_ref().filter(|l| {
+                    current_track_cloned
+                        .as_ref()
+                        .is_some_and(|t| t.id == l.track_id)
+                })
             } else {
                 None
             };
@@ -2556,6 +2564,7 @@ impl NativeApp for MotlyApp {
             self.run_hidden_list_cache_eviction(ctx, mini_active_art);
             let mini_toast_active = self.render_toast(ctx, now);
             self.poll_deferred_trim(ctx);
+            track_anim::prune();
             if mini_toast_active {
                 ctx.request_repaint_after(Duration::from_millis(33));
             } else if snap.is_playing {
@@ -2632,12 +2641,17 @@ impl NativeApp for MotlyApp {
         } else {
             screen.left() + reserved_rail * (1.0 - now_playing_t)
         };
-        let dock_art_rect = crate::ui::player_bar::compute_capsule_geometry(
+        let capsule_geom = crate::ui::player_bar::compute_capsule_geometry(
             screen,
             resting_rail_clear_x,
             now_playing_t,
-        )
-        .art_rect;
+        );
+        let dock_art_rect = capsule_geom.art_rect;
+        let player_bar_dock = if now_playing_t >= 0.95 {
+            egui::Rect::NOTHING
+        } else {
+            capsule_geom.dock
+        };
         let dock_art_flying = now_playing_t > 0.004
             && current_track_cloned.is_some()
             && (screen.width() >= 868.0 || !self.show_lyrics);
@@ -2830,6 +2844,10 @@ impl NativeApp for MotlyApp {
                     dominant_tint: self.dominant_tint,
                     opacity_mul: 1.0 - now_playing_t,
                     frameless: self.frameless,
+                    player_bar_dock,
+                    any_modal_open: self.shortcuts_open
+                        || self.changelog_open
+                        || self.reset_modal_open,
                     enable_discover: self.config.enable_discover,
                     enable_following_feed: self.config.enable_following_feed,
                     available_update: sidebar_update,
@@ -4169,6 +4187,7 @@ impl NativeApp for MotlyApp {
         }
 
         self.poll_deferred_trim(ctx);
+        track_anim::prune();
 
         // ── 6. Ultra-Low-CPU Frame Pacing ────────────────────────────────────
         // Never uses ControlFlow::Poll; idles at 0.0% CPU when paused or in System Tray.
@@ -4184,7 +4203,13 @@ impl NativeApp for MotlyApp {
         let living_backdrop_active = self.config.enable_backdrop_effects
             && chrome::living_backdrop_motion_scale(self.config.backdrop_style, in_now_playing)
                 > 0.0;
-        let user_idle = self.last_user_input_at.elapsed() >= LIBRARY_KAWARP_IDLE_DELAY;
+        let now_playing_active = self.now_playing_open && !lyrics_smooth_needed;
+        let idle_threshold = if now_playing_active {
+            NOW_PLAYING_IDLE_DELAY
+        } else {
+            LIBRARY_KAWARP_IDLE_DELAY
+        };
+        let user_idle = self.last_user_input_at.elapsed() >= idle_threshold;
         let mut delay = compute_repaint_delay(FramePacingInput {
             window_focused,
             is_playing: snap.is_playing,
@@ -4192,7 +4217,7 @@ impl NativeApp for MotlyApp {
             visible_spinner,
             animating_ui,
             kawarp_backdrop: living_backdrop_active,
-            now_playing_active: self.now_playing_open && !lyrics_smooth_needed,
+            now_playing_active,
             synced_lyrics_active: lyrics_smooth_needed,
             user_idle,
         });
@@ -4699,8 +4724,13 @@ fn compute_repaint_delay(p: FramePacingInput) -> Option<Duration> {
     } else if p.is_playing {
         if p.kawarp_backdrop {
             if p.now_playing_active {
-                // ~30 fps silky Apple Music Living Light flow in Cover Focus / Queue (50% less GPU than 60 fps)
-                Some(Duration::from_millis(33))
+                if p.user_idle {
+                    // ~18 fps calm Living Light flow once Cover Focus / Queue has been idle >= 30s
+                    Some(Duration::from_millis(55))
+                } else {
+                    // ~30 fps silky Apple Music Living Light flow in Cover Focus / Queue
+                    Some(Duration::from_millis(33))
+                }
             } else if p.user_idle {
                 // ~3 fps gentle ambient drift in Library once pointer/keyboard is idle (~65% less Liquid Glass GPU load)
                 Some(Duration::from_millis(333))
@@ -4778,7 +4808,7 @@ mod tests {
         });
         assert_eq!(unfocused_idle, None);
 
-        // Focused playing Cover Focus / Queue uses ~30 fps silky Living Light drift
+        // Focused playing Cover Focus / Queue uses ~30 fps active, ~18 fps after 30s idle
         let np_cover_live = compute_repaint_delay(FramePacingInput {
             window_focused: true,
             is_playing: true,
@@ -4791,6 +4821,19 @@ mod tests {
             user_idle: false,
         });
         assert_eq!(np_cover_live, Some(Duration::from_millis(33)));
+
+        let np_cover_idle = compute_repaint_delay(FramePacingInput {
+            window_focused: true,
+            is_playing: true,
+            toast_active: false,
+            visible_spinner: false,
+            animating_ui: false,
+            kawarp_backdrop: true,
+            now_playing_active: true,
+            synced_lyrics_active: false,
+            user_idle: true,
+        });
+        assert_eq!(np_cover_idle, Some(Duration::from_millis(55)));
 
         // Focused playing Library Kawarp runs ~8.3 fps while active and slows to ~3 fps when mouse/keyboard is idle
         let library_kawarp_active = compute_repaint_delay(FramePacingInput {
@@ -5109,7 +5152,11 @@ mod tests {
 
         // Keeping playlist 10 clears only Remote B while preserving Remote A and Imported.
         assert_eq!(
-            evict_non_imported_playlist_tracks(&mut playlists, std::slice::from_ref(&imported), Some(10)),
+            evict_non_imported_playlist_tracks(
+                &mut playlists,
+                std::slice::from_ref(&imported),
+                Some(10)
+            ),
             1
         );
         assert_eq!(playlists[0].tracks.len(), 2);
@@ -5119,7 +5166,11 @@ mod tests {
 
         // Closing playlist (`None`) clears remaining remote tracks while keeping Imported intact.
         assert_eq!(
-            evict_non_imported_playlist_tracks(&mut playlists, std::slice::from_ref(&imported), None),
+            evict_non_imported_playlist_tracks(
+                &mut playlists,
+                std::slice::from_ref(&imported),
+                None
+            ),
             1
         );
         assert!(playlists[0].tracks.is_empty());

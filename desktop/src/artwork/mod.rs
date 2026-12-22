@@ -91,6 +91,7 @@ pub struct ArtworkCache {
     hero_inflight: Option<String>,
     inflight: HashSet<String>,
     failed: HashMap<String, Instant>,
+    evict_scratch: Vec<String>,
     tx: Sender<LoadedArtwork>,
     rx: Receiver<LoadedArtwork>,
     http: reqwest::Client,
@@ -124,6 +125,7 @@ impl ArtworkCache {
             hero_inflight: None,
             inflight: HashSet::new(),
             failed: HashMap::new(),
+            evict_scratch: Vec::new(),
             tx,
             rx,
             http: shared_http,
@@ -180,19 +182,14 @@ impl ArtworkCache {
             return 0;
         }
         let active_compact = compact_artwork_url(active_raw_url);
-        let stale_keys: Vec<String> = self
-            .textures
-            .iter()
-            .filter_map(|(k, _)| {
-                if active_compact.as_deref() == Some(k.as_str()) {
-                    None
-                } else {
-                    Some(k.clone())
-                }
-            })
-            .collect();
-        let evicted = stale_keys.len();
-        for key in stale_keys {
+        self.evict_scratch.clear();
+        for (k, _) in self.textures.iter() {
+            if active_compact.as_deref() != Some(k.as_str()) {
+                self.evict_scratch.push(k.clone());
+            }
+        }
+        let evicted = self.evict_scratch.len();
+        for key in self.evict_scratch.drain(..) {
             self.textures.pop(&key);
         }
         if evicted > 0 || !self.inflight.is_empty() {
@@ -212,19 +209,14 @@ impl ArtworkCache {
         }
         let active_compact = compact_artwork_url(active_raw_url);
         let now_seq = self.frame_seq;
-        let stale_keys: Vec<String> = self
-            .textures
-            .iter()
-            .filter_map(|(k, v)| {
-                let is_active = active_compact.as_deref() == Some(k.as_str());
-                if !is_active && now_seq.wrapping_sub(v.last_seen_frame) > OFFSCREEN_GRACE_FRAMES {
-                    Some(k.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for key in stale_keys {
+        self.evict_scratch.clear();
+        for (k, v) in self.textures.iter() {
+            let is_active = active_compact.as_deref() == Some(k.as_str());
+            if !is_active && now_seq.wrapping_sub(v.last_seen_frame) > OFFSCREEN_GRACE_FRAMES {
+                self.evict_scratch.push(k.clone());
+            }
+        }
+        for key in self.evict_scratch.drain(..) {
             self.textures.pop(&key);
         }
     }
@@ -285,6 +277,8 @@ impl ArtworkCache {
         self.inflight.shrink_to_fit();
         self.failed.clear();
         self.failed.shrink_to_fit();
+        self.evict_scratch.clear();
+        self.evict_scratch.shrink_to_fit();
         while self.rx.try_recv().is_ok() {}
     }
 
@@ -409,9 +403,9 @@ impl ArtworkCache {
             return None;
         }
         let url = compact_artwork_url(Some(raw_url))?;
-        if self.textures.contains(&url) {
+        if self.textures.contains(url.as_ref()) {
             let frame_seq = self.frame_seq;
-            return self.textures.get_mut(&url).map(|entry| {
+            return self.textures.get_mut(url.as_ref()).map(|entry| {
                 entry.last_seen_frame = frame_seq;
                 let fade = if fade_secs > 1e-4 {
                     (entry.loaded_at.elapsed().as_secs_f32() / fade_secs).clamp(0.0, 1.0)
@@ -421,15 +415,16 @@ impl ArtworkCache {
                 (&entry.handle, fade)
             });
         }
-        if self.is_in_failed_cooldown(&url)
-            || self.inflight.contains(&url)
+        if self.is_in_failed_cooldown(url.as_ref())
+            || self.inflight.contains(url.as_ref())
             || self.inflight.len() >= MAX_INFLIGHT_DOWNLOADS
         {
             return None;
         }
 
-        self.inflight.insert(url.clone());
-        self.spawn_fetch(ctx.clone(), url, self.thumb_size_px, false, false);
+        let owned = url.into_owned();
+        self.inflight.insert(owned.clone());
+        self.spawn_fetch(ctx.clone(), owned, self.thumb_size_px, false, false);
         None
     }
 
@@ -443,22 +438,23 @@ impl ArtworkCache {
             return None;
         }
         let url = compact_artwork_url(Some(raw_url))?;
-        if self.textures.contains(&url) {
+        if self.textures.contains(url.as_ref()) {
             let frame_seq = self.frame_seq;
-            return self.textures.get_mut(&url).map(|entry| {
+            return self.textures.get_mut(url.as_ref()).map(|entry| {
                 entry.last_seen_frame = frame_seq;
                 &entry.handle
             });
         }
-        if self.is_in_failed_cooldown(&url)
-            || self.inflight.contains(&url)
+        if self.is_in_failed_cooldown(url.as_ref())
+            || self.inflight.contains(url.as_ref())
             || (!priority && self.inflight.len() >= MAX_INFLIGHT_DOWNLOADS)
         {
             return None;
         }
 
-        self.inflight.insert(url.clone());
-        self.spawn_fetch(ctx.clone(), url, self.thumb_size_px, false, priority);
+        let owned = url.into_owned();
+        self.inflight.insert(owned.clone());
+        self.spawn_fetch(ctx.clone(), owned, self.thumb_size_px, false, priority);
         None
     }
 
@@ -523,7 +519,7 @@ impl ArtworkCache {
     pub fn accent_for(&mut self, raw_url: Option<&str>) -> Option<Color32> {
         let raw = raw_url?;
         if let Some(compact) = compact_artwork_url(Some(raw)) {
-            if let Some(c) = self.accents.get(&compact) {
+            if let Some(c) = self.accents.get(compact.as_ref()) {
                 return Some(*c);
             }
         }
@@ -535,7 +531,7 @@ impl ArtworkCache {
     pub fn palette_for(&mut self, raw_url: Option<&str>) -> Option<ArtworkPalette> {
         let raw = raw_url?;
         if let Some(compact) = compact_artwork_url(Some(raw)) {
-            if let Some(p) = self.palettes.get(&compact) {
+            if let Some(p) = self.palettes.get(compact.as_ref()) {
                 return Some(*p);
             }
         }
@@ -556,7 +552,7 @@ impl ArtworkCache {
             return Some((stored_url.as_str(), buf.clone()));
         }
         if let Some(compact) = compact_artwork_url(Some(raw)) {
-            if stored_url == &compact {
+            if stored_url.as_str() == compact.as_ref() {
                 return Some((stored_url.as_str(), buf.clone()));
             }
         }
@@ -750,6 +746,7 @@ impl ArtworkCache {
         accent: Color32,
     ) {
         if let Some(compact) = compact_artwork_url(Some(raw_url)) {
+            let compact = compact.into_owned();
             let handle = ctx.load_texture(&compact, color_img, TextureOptions::LINEAR);
             self.textures.put(
                 compact.clone(),
@@ -1234,7 +1231,7 @@ mod tests {
         };
 
         let active_raw = "https://i1.sndcdn.com/artworks-active-large.jpg";
-        let active_key = compact_artwork_url(Some(active_raw)).unwrap();
+        let active_key = compact_artwork_url(Some(active_raw)).unwrap().into_owned();
         let visible_key = "https://i1.sndcdn.com/artworks-vis-t200x200.jpg".to_string();
         let offscreen_key = "https://i1.sndcdn.com/artworks-old-t200x200.jpg".to_string();
 
@@ -1311,7 +1308,7 @@ mod tests {
         };
 
         let active_raw = "https://i1.sndcdn.com/artworks-active-large.jpg";
-        let active_key = compact_artwork_url(Some(active_raw)).unwrap();
+        let active_key = compact_artwork_url(Some(active_raw)).unwrap().into_owned();
         let hidden_a = "https://i1.sndcdn.com/artworks-a-t200x200.jpg".to_string();
         let hidden_b = "https://i1.sndcdn.com/artworks-b-t200x200.jpg".to_string();
 

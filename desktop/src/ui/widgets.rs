@@ -1019,7 +1019,7 @@ pub fn text_elided(
     max_width: f32,
 ) -> Rect {
     let mut job = egui::text::LayoutJob::single_section(
-        elided_text(ui.ctx(), text, &font, max_width.max(12.0)),
+        elided_text(ui.ctx(), text, &font, max_width.max(12.0)).into_owned(),
         egui::text::TextFormat::simple(font, color),
     );
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(12.0));
@@ -1494,7 +1494,13 @@ pub fn track_row_with_repost(
 
     let id = ui.id().with(id_salt);
     let pointer_in_row = ui.rect_contains_pointer(rect);
-    let h = ease_out_cubic(anim_bool(ui.ctx(), id.with("h"), pointer_in_row, 0.13));
+    let h = ease_out_cubic(crate::ui::track_anim::anim_bool(
+        ui.ctx(),
+        id,
+        crate::ui::track_anim::SLOT_ROW_HOVER,
+        pointer_in_row,
+        0.13,
+    ));
 
     if is_current {
         paint_liquid_glass_card(ui.painter(), rect, 11, h, Some(accent));
@@ -1598,9 +1604,10 @@ pub fn track_row_with_repost(
         likes_count,
         if liked { s.unlike_tip } else { s.like_tip },
     );
-    let lh = ease_out_cubic(anim_bool(
+    let lh = ease_out_cubic(crate::ui::track_anim::anim_bool(
         ui.ctx(),
-        id.with("lh"),
+        id,
+        crate::ui::track_anim::SLOT_ROW_LIKE,
         like_resp.hovered(),
         0.12,
     ));
@@ -1646,9 +1653,10 @@ pub fn track_row_with_repost(
             .interact(extra_rect, id.with("extra"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tip);
-        let eh = ease_out_cubic(anim_bool(
+        let eh = ease_out_cubic(crate::ui::track_anim::anim_bool(
             ui.ctx(),
-            id.with("eh"),
+            id,
+            crate::ui::track_anim::SLOT_ROW_EXTRA,
             extra_resp.hovered(),
             0.12,
         ));
@@ -2050,15 +2058,21 @@ pub fn track_grid_card(
         return act;
     }
 
-    let id = ui.id().with(id_salt);
-    let hovered = card_resp.hovered();
-    let h = ease_out_cubic(anim_bool(ui.ctx(), id.with("gh"), hovered, 0.14));
-
     paint_artwork(ui, artwork, cover_url, art_r, 8.0);
 
     if !ui.is_rect_visible(card_r) {
         return act;
     }
+
+    let id = ui.id().with(id_salt);
+    let hovered = card_resp.hovered();
+    let h = ease_out_cubic(crate::ui::track_anim::anim_bool(
+        ui.ctx(),
+        id,
+        crate::ui::track_anim::SLOT_GRID_HOVER,
+        hovered,
+        0.14,
+    ));
 
     if h > 0.02 {
         ui.painter()

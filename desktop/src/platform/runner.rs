@@ -42,7 +42,7 @@ use winit::dpi::LogicalSize;
 use winit::dpi::PhysicalPosition;
 #[cfg(any(target_os = "linux", test))]
 use winit::event::MouseScrollDelta;
-use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Icon, UserAttentionType, Window, WindowAttributes, WindowId};
 
@@ -338,7 +338,10 @@ impl GlState {
     }
 
     fn resize(&mut self, physical_size: winit::dpi::PhysicalSize<u32>) {
-        if physical_size.width == 0 || physical_size.height == 0 {
+        if physical_size.width == 0
+            || physical_size.height == 0
+            || self.surface_size == (physical_size.width, physical_size.height)
+        {
             return;
         }
         if !self.ensure_current() {
@@ -413,6 +416,60 @@ impl GlState {
                 self.context_current = false;
             }
         }
+    }
+}
+
+/// Minimum interval between free-hover `CursorMoved` repaints (~60 Hz) when no mouse
+/// button is held, preventing 144–240 Hz displays from triggering full-rate Liquid
+/// Glass blurs on idle cursor movement while always scheduling the final cursor position.
+const CURSOR_MOVE_MIN_INTERVAL: Duration = Duration::from_millis(16);
+
+fn mouse_button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Right => 1 << 1,
+        MouseButton::Middle => 1 << 2,
+        MouseButton::Back => 1 << 3,
+        MouseButton::Forward => 1 << 4,
+        MouseButton::Other(_) => 1 << 5,
+    }
+}
+
+fn update_held_mouse_buttons(mask: u8, button: MouseButton, state: ElementState) -> u8 {
+    let bit = mouse_button_bit(button);
+    match state {
+        ElementState::Pressed => mask | bit,
+        ElementState::Released => mask & !bit,
+    }
+}
+
+fn cursor_move_repaint_deadline(
+    last_paint_at: Option<Instant>,
+    any_button_down: bool,
+    now: Instant,
+) -> Instant {
+    if any_button_down {
+        return now;
+    }
+    last_paint_at.map_or(now, |last| (last + CURSOR_MOVE_MIN_INTERVAL).max(now))
+}
+
+/// Computes the next repaint deadline from `egui`'s reported `repaint_delay`.
+///
+/// `egui` returns `Duration::ZERO` on every pass whose `raw_input.events` is non-empty,
+/// including free-hover `PointerMoved` passes. Without clamping that zero delay on
+/// hover-only frames (`!primary_down`), `next_repaint` resets to `now` and falls down to
+/// the 8 ms wait floor (~125 Hz) instead of honoring the ~60 Hz (`16 ms`) hover cap.
+fn viewport_repaint_deadline(
+    delay: Duration,
+    hover_only_input: bool,
+    pass_start: Instant,
+    now: Instant,
+) -> Instant {
+    if hover_only_input && delay.is_zero() {
+        (pass_start + CURSOR_MOVE_MIN_INTERVAL).max(now)
+    } else {
+        now + delay
     }
 }
 
@@ -675,7 +732,9 @@ struct ActiveRunner {
     startup_trim_at: Option<Instant>,
     hidden_trim: HiddenTrimSchedule,
     redraw_queued_at: Option<Instant>,
+    last_paint_at: Option<Instant>,
     last_smooth_lyrics_paint: Option<Instant>,
+    held_mouse_buttons: u8,
     first_frame_shown: bool,
     is_maximized: bool,
     minimized_sleep: bool,
@@ -710,11 +769,7 @@ impl MotlyRunner {
     /// MotlySCL (e.g. maximized browser or fullscreen game) so GPU rendering pauses
     /// cleanly (0% GPU) and resumes automatically as soon as that window closes or uncovers us.
     #[cfg(target_os = "windows")]
-    fn refresh_windows_cover_state_inner(
-        st: &mut ActiveRunner,
-        now: Instant,
-        force: bool,
-    ) -> bool {
+    fn refresh_windows_cover_state_inner(st: &mut ActiveRunner, now: Instant, force: bool) -> bool {
         if !force && now.saturating_duration_since(st.last_cover_check) < COVER_RECHECK_INTERVAL {
             return false;
         }
@@ -725,11 +780,11 @@ impl MotlyRunner {
             .window_handle()
             .ok()
             .and_then(|wh| match wh.as_raw() {
-                raw_window_handle::RawWindowHandle::Win32(h) => Some(
-                    win_frameless::is_fully_covered_by_foreground(
+                raw_window_handle::RawWindowHandle::Win32(h) => {
+                    Some(win_frameless::is_fully_covered_by_foreground(
                         h.hwnd.get() as *mut std::ffi::c_void
-                    ),
-                ),
+                    ))
+                }
                 _ => None,
             })
             .unwrap_or(false);
@@ -930,7 +985,8 @@ impl MotlyRunner {
             eprintln!("[gl] Deferring surface resize until redraw after minimize wake");
         }
         st.app.on_restore_from_minimize();
-        st.gl_state.ensure_surface_size(st.gl_state.window.inner_size());
+        st.gl_state
+            .ensure_surface_size(st.gl_state.window.inner_size());
         Self::raise_window_to_front(&st.gl_state.window);
         let now = Instant::now();
         st.next_repaint = Some(now);
@@ -982,7 +1038,8 @@ impl MotlyRunner {
             Self::raise_window_to_front(&st.gl_state.window);
         }
         st.app.on_restore_from_tray();
-        st.gl_state.ensure_surface_size(st.gl_state.window.inner_size());
+        st.gl_state
+            .ensure_surface_size(st.gl_state.window.inner_size());
         let now = Instant::now();
         st.next_repaint = Some(now);
         st.redraw_queued_at = Some(now);
@@ -1056,7 +1113,20 @@ impl MotlyRunner {
             }
         }
         st.viewport_info.maximized = Some(st.is_maximized);
+        let pass_start = Instant::now();
+        // Any already-due repaint deadline is being serviced by this exact pass; clearing it
+        // prevents a `CursorMoved` queued between `request_redraw()` and `RedrawRequested`
+        // from retaining a stale `<= pass_start` timestamp that bypasses the 60 Hz hover cap.
+        if st.next_repaint.is_some_and(|prev| prev <= pass_start) {
+            st.next_repaint = None;
+        }
         let mut raw_input = st.egui_winit.take_egui_input(win);
+        let hover_only_input = st.held_mouse_buttons == 0
+            && !raw_input.events.is_empty()
+            && raw_input
+                .events
+                .iter()
+                .all(|ev| matches!(ev, egui::Event::PointerMoved(_)));
         raw_input
             .viewports
             .insert(ViewportId::ROOT, st.viewport_info.clone());
@@ -1100,7 +1170,12 @@ impl MotlyRunner {
                     st.occluded,
                     st.covered_by_foreground,
                 ) {
-                    let when = Instant::now() + delay;
+                    let when = viewport_repaint_deadline(
+                        delay,
+                        hover_only_input,
+                        pass_start,
+                        Instant::now(),
+                    );
                     match st.next_repaint {
                         None => st.next_repaint = Some(when),
                         Some(prev) if when < prev => st.next_repaint = Some(when),
@@ -1261,19 +1336,24 @@ impl MotlyRunner {
             // displays never miss the next refresh (16.67ms >= 16ms -> stays at full 60 FPS),
             // while high-refresh displays (144-240 Hz, 4-7ms swaps) still wait until 16ms/33ms.
             let frame_start = Instant::now();
+            st.last_paint_at = Some(frame_start);
             st.gl_state.ensure_surface_size(phys_size);
+            let mut released_disabled_gl = false;
             let glass_frame_id = if crate::ui::glass_gl::should_use_shader() {
                 Some(crate::ui::glass_gl::begin_frame())
             } else {
-                if crate::ui::glass_gl::release_gpu_resources_if_allocated(&st.gl_state.gl) {
-                    crate::platform::trim_process_memory();
-                }
+                released_disabled_gl |= crate::ui::glass_gl::release_gpu_resources(&st.gl_state.gl);
                 None
             };
             let ambient_frame_id = crate::ui::ambient_gl::begin_frame();
-            if !crate::ui::theme::backdrop_effects_enabled()
-                && crate::ui::ambient_gl::release_gpu_resources_if_allocated(&st.gl_state.gl)
-            {
+            if !crate::ui::theme::backdrop_effects_enabled() {
+                released_disabled_gl |=
+                    crate::ui::ambient_gl::release_gpu_resources(&st.gl_state.gl);
+            }
+            if released_disabled_gl {
+                unsafe {
+                    st.gl_state.gl.finish();
+                }
                 crate::platform::trim_process_memory();
             }
             let clipped = st.egui_ctx.tessellate(shapes, pixels_per_point);
@@ -1481,7 +1561,9 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             startup_trim_at: None,
             hidden_trim: HiddenTrimSchedule::default(),
             redraw_queued_at: Some(Instant::now()),
+            last_paint_at: None,
             last_smooth_lyrics_paint: None,
+            held_mouse_buttons: 0,
             first_frame_shown: false,
             is_maximized: initial_maximized,
             minimized_sleep: false,
@@ -1593,7 +1675,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                     TrayWakeOutcome::PumpVisibleUi => {
                         let now = Instant::now();
                         st.next_repaint = Some(now);
-                        if !Self::is_gpu_occluded(st) && !is_redraw_pending(st.redraw_queued_at, now)
+                        if !Self::is_gpu_occluded(st)
+                            && !is_redraw_pending(st.redraw_queued_at, now)
                         {
                             st.redraw_queued_at = Some(now);
                             st.gl_state.window.request_redraw();
@@ -1753,7 +1836,19 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             return;
         }
 
+        match &event {
+            WindowEvent::MouseInput { button, state, .. } => {
+                st.held_mouse_buttons =
+                    update_held_mouse_buttons(st.held_mouse_buttons, *button, *state);
+            }
+            WindowEvent::Focused(false) => {
+                st.held_mouse_buttons = 0;
+            }
+            _ => {}
+        }
+
         let is_scale_changed = matches!(event, WindowEvent::ScaleFactorChanged { .. });
+        let is_cursor_moved = matches!(event, WindowEvent::CursorMoved { .. });
         let resp = st.egui_winit.on_window_event(&st.gl_state.window, &event);
         if is_scale_changed {
             let inner = st.gl_state.window.inner_size();
@@ -1769,7 +1864,13 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 st.gl_state.window.request_redraw();
             }
         } else if resp.repaint && !st.occluded && st.gl_state.window.is_minimized() != Some(true) {
-            st.next_repaint = Some(Instant::now());
+            let now = Instant::now();
+            let due = if is_cursor_moved {
+                cursor_move_repaint_deadline(st.last_paint_at, st.held_mouse_buttons != 0, now)
+            } else {
+                now
+            };
+            st.next_repaint = Some(st.next_repaint.map_or(due, |cur| cur.min(due)));
         }
     }
 
@@ -2027,7 +2128,10 @@ mod tests {
     fn redraw_pending_expires_so_dropped_redraw_never_stalls_restore() {
         let now = Instant::now();
         assert!(!is_redraw_pending(None, now));
-        assert!(is_redraw_pending(Some(now), now + Duration::from_millis(20)));
+        assert!(is_redraw_pending(
+            Some(now),
+            now + Duration::from_millis(20)
+        ));
         assert!(!is_redraw_pending(
             Some(now),
             now + REDRAW_QUEUE_TIMEOUT + Duration::from_millis(1)
@@ -2253,11 +2357,58 @@ mod tests {
             scale_mouse_scroll_delta(bad, true),
             MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0))
         );
-        let overflow =
-            MouseScrollDelta::PixelDelta(PhysicalPosition::new(f64::MAX, -f64::MAX));
+        let overflow = MouseScrollDelta::PixelDelta(PhysicalPosition::new(f64::MAX, -f64::MAX));
         assert_eq!(
             scale_mouse_scroll_delta(overflow, true),
             MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0))
         );
+    }
+
+    #[test]
+    fn cursor_move_throttle_caps_free_hover_at_60hz_and_keeps_drag_immediate() {
+        let t0 = Instant::now();
+        // Free hover 4ms after last paint schedules deadline at t0 + 16ms (never drops final pos).
+        assert_eq!(
+            cursor_move_repaint_deadline(Some(t0), false, t0 + Duration::from_millis(4)),
+            t0 + CURSOR_MOVE_MIN_INTERVAL
+        );
+        // Once >= 16ms elapsed, paints immediately.
+        let t_later = t0 + Duration::from_millis(20);
+        assert_eq!(
+            cursor_move_repaint_deadline(Some(t0), false, t_later),
+            t_later
+        );
+        // Dragging / scrubbing with primary button held stays full refresh rate.
+        let t_drag = t0 + Duration::from_millis(2);
+        assert_eq!(cursor_move_repaint_deadline(Some(t0), true, t_drag), t_drag);
+
+        // Hover-only passes clamp egui's zero-delay repaint to pass_start + 16ms so
+        // free-hover cadence stays ~60 Hz instead of dropping to the 8ms wait floor.
+        let now_after_pass = t0 + Duration::from_millis(2);
+        assert_eq!(
+            viewport_repaint_deadline(Duration::ZERO, true, t0, now_after_pass),
+            t0 + CURSOR_MOVE_MIN_INTERVAL
+        );
+        // Non-hover passes (clicks, keys, drags, scroll) keep zero-delay immediate repaints.
+        assert_eq!(
+            viewport_repaint_deadline(Duration::ZERO, false, t0, now_after_pass),
+            now_after_pass
+        );
+        // Explicit non-zero delays (e.g. 33ms animation or 333ms idle drift) stay untouched.
+        let anim_delay = Duration::from_millis(33);
+        assert_eq!(
+            viewport_repaint_deadline(anim_delay, true, t0, now_after_pass),
+            now_after_pass + anim_delay
+        );
+
+        // Held-button bitmask tracks both left and right drags independently (e.g. right-click
+        // bookmark range drag on player_bar) and clears cleanly on release.
+        let m1 = update_held_mouse_buttons(0, MouseButton::Right, ElementState::Pressed);
+        assert_ne!(m1, 0);
+        let m2 = update_held_mouse_buttons(m1, MouseButton::Left, ElementState::Pressed);
+        let m3 = update_held_mouse_buttons(m2, MouseButton::Left, ElementState::Released);
+        assert_ne!(m3, 0, "releasing left button must keep right drag active");
+        let m4 = update_held_mouse_buttons(m3, MouseButton::Right, ElementState::Released);
+        assert_eq!(m4, 0);
     }
 }

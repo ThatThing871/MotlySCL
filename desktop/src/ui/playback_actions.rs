@@ -102,7 +102,7 @@ impl MotlyApp {
         } else {
             Vec::new()
         };
-        let pre_shuffle = list.clone();
+        let pre_shuffle: Vec<u64> = list.iter().map(|t| t.id).collect();
         self.queue = list;
         self.pre_shuffle_queue = Some(pre_shuffle);
         self.queue_index = None;
@@ -1068,11 +1068,6 @@ impl MotlyApp {
         }
         if include_profile_likes {
             for t in &mut self.profile_likes {
-                f(t);
-            }
-        }
-        if let Some(ref mut orig) = self.pre_shuffle_queue {
-            for t in orig.iter_mut() {
                 f(t);
             }
         }

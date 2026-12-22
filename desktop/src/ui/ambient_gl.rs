@@ -4,8 +4,11 @@
 //! Apple Music-inspired Living Light OpenGL shader for Now Playing (Cover Focus, Lyrics, Queue).
 //!
 //! Architecture & resource invariants:
-//! - **Zero extra FBOs (0 B FBO VRAM)**: draws a single attribute-free fullscreen triangle
-//!   directly onto `egui_glow`'s target framebuffer at `LayerId::background()`.
+//! - **2-pass offscreen FBO (`480×270` RGBA8 ≈ ~518 KB VRAM while in Now Playing)**: Pass 1
+//!   runs the fluid Living Mesh shader at `480×270` (hoisted frame-constant trig uniforms, 0
+//!   dither, straight RGB, `BLEND` off), then Pass 2 blits bilinearly onto `egui_glow`'s target
+//!   framebuffer with full-resolution Interleaved Gradient Noise (IGN) dither and premultiplied
+//!   alpha blending (`vec4(out_rgb * alpha, alpha)`). Cuts 1080p/4K shading cost 16×–64×.
 //! - **4 KB L1-cached cover texture (`32×32` RGBA8, max 8 KB during 1.25s track crossfade)**:
 //!   pre-blurred once per track on CPU (`< 0.08 ms`), sampled with 3 counter-rotating,
 //!   domain-warped fluid optical layers + smooth tone-mapped contrast protection so white
@@ -30,7 +33,50 @@ use crate::artwork::ArtworkPalette;
 
 pub const AMBIENT_TEX_SIDE: usize = 32;
 pub const AMBIENT_RGBA_LEN: usize = AMBIENT_TEX_SIDE * AMBIENT_TEX_SIDE * 4;
+pub const AMBIENT_FBO_W: i32 = 480;
+pub const AMBIENT_FBO_H: i32 = 270;
 const CROSSFADE_SECS: f64 = 1.25;
+
+/// Frame-constant trigonometric & orbital uniforms hoisted from the fragment shader to CPU
+/// once per frame (eliminates tens of millions of redundant per-pixel `sin`/`cos` calls).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AmbientFrameUniforms {
+    pub rot1_off1: [f32; 4],
+    pub rot2_off2: [f32; 4],
+    pub orb01: [f32; 4],
+    pub orb2_dark: [f32; 4],
+}
+
+pub(crate) fn compute_ambient_frame_uniforms(t: f32) -> AmbientFrameUniforms {
+    let a1 = t * 0.22;
+    let a2 = -t * 0.30 + 1.2;
+    AmbientFrameUniforms {
+        rot1_off1: [
+            a1.cos(),
+            a1.sin(),
+            0.5 + 0.21 * (t * 0.28).sin(),
+            0.5 + 0.18 * (t * 0.24).cos(),
+        ],
+        rot2_off2: [
+            a2.cos(),
+            a2.sin(),
+            0.5 - 0.22 * (t * 0.32).cos(),
+            0.5 + 0.19 * (t * 0.27).sin(),
+        ],
+        orb01: [
+            0.43 * (t * 0.35 + 0.3).cos(),
+            0.35 * (t * 0.28 + 1.1).sin(),
+            -0.44 * (t * 0.31 + 1.9).sin(),
+            0.36 * (t * 0.39 + 0.5).cos(),
+        ],
+        orb2_dark: [
+            0.39 * (t * 0.41 + 3.1).sin(),
+            -0.35 * (t * 0.33 + 2.2).cos(),
+            -0.34 * (t * 0.27 + 2.6).cos(),
+            0.30 * (t * 0.30 + 0.8).sin(),
+        ],
+    }
+}
 
 static AMBIENT_GPU_OK: AtomicBool = AtomicBool::new(true);
 static CURRENT_FRAME_ID: AtomicU64 = AtomicU64::new(0);
@@ -87,16 +133,6 @@ pub fn release_unused_gpu_resources(
 pub fn release_gpu_resources(gl: &glow::Context) -> bool {
     let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
     guard.release_all_gpu(gl, false)
-}
-
-/// Releases Living Light GPU resources only when currently allocated.
-pub fn release_gpu_resources_if_allocated(gl: &glow::Context) -> bool {
-    let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.gpu.is_some() {
-        guard.release_all_gpu(gl, true)
-    } else {
-        false
-    }
 }
 
 /// Destroys all OpenGL resources owned by the Living Light shader on application shutdown.
@@ -308,11 +344,7 @@ fn lerp_palette_rgb(a: [[f32; 3]; 3], b: [[f32; 3]; 3], t: f32) -> [[f32; 3]; 3]
             x[2] + (y[2] - x[2]) * t,
         ]
     };
-    [
-        mix_c(a[0], b[0]),
-        mix_c(a[1], b[1]),
-        mix_c(a[2], b[2]),
-    ]
+    [mix_c(a[0], b[0]), mix_c(a[1], b[1]), mix_c(a[2], b[2])]
 }
 
 #[derive(Clone)]
@@ -398,9 +430,12 @@ pub fn paint_now_playing_ambient(
 
 struct AmbientProgram {
     program: glow::Program,
+    blit_program: glow::Program,
     vao: glow::VertexArray,
     curr_tex: glow::Texture,
     prev_tex: glow::Texture,
+    fbo: glow::Framebuffer,
+    fbo_tex: glow::Texture,
     u_curr_tex: Option<glow::UniformLocation>,
     u_prev_tex: Option<glow::UniformLocation>,
     u_screen_size: Option<glow::UniformLocation>,
@@ -409,6 +444,12 @@ struct AmbientProgram {
     u_pal0: Option<glow::UniformLocation>,
     u_pal1: Option<glow::UniformLocation>,
     u_pal2: Option<glow::UniformLocation>,
+    u_rot1_off1: Option<glow::UniformLocation>,
+    u_rot2_off2: Option<glow::UniformLocation>,
+    u_orb01: Option<glow::UniformLocation>,
+    u_orb2_dark: Option<glow::UniformLocation>,
+    u_blit_tex: Option<glow::UniformLocation>,
+    u_blit_alpha: Option<glow::UniformLocation>,
 }
 
 struct AmbientEngine {
@@ -526,9 +567,23 @@ impl AmbientEngine {
                     return false;
                 }
             };
+            let blit_program = match crate::ui::glass_gl::compile_and_link(
+                gl,
+                header,
+                crate::ui::glass_gl::FULLSCREEN_VERT_BODY,
+                AMBIENT_BLIT_FRAG_BODY,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    gl.delete_program(program);
+                    self.mark_unsupported(&format!("ambient blit shader: {err}"));
+                    return false;
+                }
+            };
             let vao = match gl.create_vertex_array() {
                 Ok(v) => v,
                 Err(err) => {
+                    gl.delete_program(blit_program);
                     gl.delete_program(program);
                     self.mark_unsupported(&format!("VAO init: {err}"));
                     return false;
@@ -538,6 +593,7 @@ impl AmbientEngine {
                 Ok(t) => t,
                 Err(err) => {
                     gl.delete_vertex_array(vao);
+                    gl.delete_program(blit_program);
                     gl.delete_program(program);
                     self.mark_unsupported(&format!("ambient tex 0: {err}"));
                     return false;
@@ -548,8 +604,25 @@ impl AmbientEngine {
                 Err(err) => {
                     gl.delete_texture(curr_tex);
                     gl.delete_vertex_array(vao);
+                    gl.delete_program(blit_program);
                     gl.delete_program(program);
                     self.mark_unsupported(&format!("ambient tex 1: {err}"));
+                    return false;
+                }
+            };
+            let (fbo, fbo_tex) = match super::glass_gl::create_rgba8_fbo(
+                gl,
+                AMBIENT_FBO_W as u32,
+                AMBIENT_FBO_H as u32,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    gl.delete_texture(prev_tex);
+                    gl.delete_texture(curr_tex);
+                    gl.delete_vertex_array(vao);
+                    gl.delete_program(blit_program);
+                    gl.delete_program(program);
+                    self.mark_unsupported(&format!("ambient FBO: {err}"));
                     return false;
                 }
             };
@@ -563,10 +636,19 @@ impl AmbientEngine {
                 u_pal0: gl.get_uniform_location(program, "u_pal0"),
                 u_pal1: gl.get_uniform_location(program, "u_pal1"),
                 u_pal2: gl.get_uniform_location(program, "u_pal2"),
+                u_rot1_off1: gl.get_uniform_location(program, "u_rot1_off1"),
+                u_rot2_off2: gl.get_uniform_location(program, "u_rot2_off2"),
+                u_orb01: gl.get_uniform_location(program, "u_orb01"),
+                u_orb2_dark: gl.get_uniform_location(program, "u_orb2_dark"),
+                u_blit_tex: gl.get_uniform_location(blit_program, "u_ambient_tex"),
+                u_blit_alpha: gl.get_uniform_location(blit_program, "u_alpha"),
                 program,
+                blit_program,
                 vao,
                 curr_tex,
                 prev_tex,
+                fbo,
+                fbo_tex,
             });
             self.has_uploaded = false;
             self.source_key = 0;
@@ -590,9 +672,12 @@ impl AmbientEngine {
         self.pal_target_key = [0; 9];
         self.pal_fade_start = -1.0;
         unsafe {
+            gl.delete_framebuffer(gpu.fbo);
+            gl.delete_texture(gpu.fbo_tex);
             gl.delete_texture(gpu.curr_tex);
             gl.delete_texture(gpu.prev_tex);
             gl.delete_vertex_array(gpu.vao);
+            gl.delete_program(gpu.blit_program);
             gl.delete_program(gpu.program);
             crate::ui::glass_gl::restore_egui_callback_state(gl, None);
             if finish {
@@ -729,8 +814,17 @@ fn render_ambient_callback(
         return;
     };
 
+    let frame_u = compute_ambient_frame_uniforms(params.motion_time);
+
     unsafe {
-        let vp = crate::ui::glass_gl::setup_egui_callback_pass(gl, &info, target_fbo);
+        let vp_hint = info.viewport_in_pixels();
+
+        // Pass 1: Render Living Mesh into the compact 480x270 offscreen FBO (BLEND off, 0 dither,
+        // straight RGB) — cuts 1080p/4K per-pixel fluid shading cost 16x-64x.
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(gpu.fbo));
+        gl.disable(glow::SCISSOR_TEST);
+        gl.disable(glow::BLEND);
+        gl.viewport(0, 0, AMBIENT_FBO_W, AMBIENT_FBO_H);
 
         gl.use_program(Some(gpu.program));
         gl.bind_vertex_array(Some(gpu.vao));
@@ -745,8 +839,8 @@ fn render_ambient_callback(
 
         gl.uniform_2_f32(
             gpu.u_screen_size.as_ref(),
-            vp.width_px.max(1) as f32,
-            vp.height_px.max(1) as f32,
+            vp_hint.width_px.max(1) as f32,
+            vp_hint.height_px.max(1) as f32,
         );
         gl.uniform_4_f32(
             gpu.u_params.as_ref(),
@@ -759,19 +853,56 @@ fn render_ambient_callback(
         gl.uniform_3_f32(gpu.u_pal0.as_ref(), pal[0][0], pal[0][1], pal[0][2]);
         gl.uniform_3_f32(gpu.u_pal1.as_ref(), pal[1][0], pal[1][1], pal[1][2]);
         gl.uniform_3_f32(gpu.u_pal2.as_ref(), pal[2][0], pal[2][1], pal[2][2]);
+        gl.uniform_4_f32(
+            gpu.u_rot1_off1.as_ref(),
+            frame_u.rot1_off1[0],
+            frame_u.rot1_off1[1],
+            frame_u.rot1_off1[2],
+            frame_u.rot1_off1[3],
+        );
+        gl.uniform_4_f32(
+            gpu.u_rot2_off2.as_ref(),
+            frame_u.rot2_off2[0],
+            frame_u.rot2_off2[1],
+            frame_u.rot2_off2[2],
+            frame_u.rot2_off2[3],
+        );
+        gl.uniform_4_f32(
+            gpu.u_orb01.as_ref(),
+            frame_u.orb01[0],
+            frame_u.orb01[1],
+            frame_u.orb01[2],
+            frame_u.orb01[3],
+        );
+        gl.uniform_4_f32(
+            gpu.u_orb2_dark.as_ref(),
+            frame_u.orb2_dark[0],
+            frame_u.orb2_dark[1],
+            frame_u.orb2_dark[2],
+            frame_u.orb2_dark[3],
+        );
 
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
+
+        // Pass 2: Full-resolution bilinear upscale onto `target_fbo` with full-pixel IGN dither
+        // and premultiplied alpha blending (preserves Now Playing fade-in/out & eliminates banding).
+        let _vp = crate::ui::glass_gl::setup_egui_callback_pass(gl, &info, target_fbo);
+        gl.use_program(Some(gpu.blit_program));
+        gl.bind_vertex_array(Some(gpu.vao));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(gpu.fbo_tex));
+        gl.uniform_1_i32(gpu.u_blit_tex.as_ref(), 0);
+        gl.uniform_1_f32(gpu.u_blit_alpha.as_ref(), params.alpha);
+        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+
         crate::ui::glass_gl::restore_egui_callback_state(gl, target_fbo);
     }
     guard.last_drawn_frame = CURRENT_FRAME_ID.load(Ordering::Acquire);
 }
 
-// Apple Music-inspired Hybrid Living Mesh ambient shader:
-// - Zero extra FBOs / +0 B VRAM: reuses the 4 KB 32x32 L1-cached cover texture + 3 vec3 palette uniforms
-// - Combines 2 deep domain-warped cover currents with 3 wide-sweeping chromatic ArtworkPalette clouds
-//   and a drifting velvet shadow trough so color flow reads unmistakably at a glance without glare
-// - Soft luminance ceiling + bottom/lyrics readability floor keep foreground controls & Lyrics crisp
-// - Premultiplied sRGB RGBA8 output matching egui_glow 0.33.3 (OpenGL 3.2 Core & GLES 3.0 safe)
+// Pass 1 (480x270 offscreen FBO): Apple Music-inspired Hybrid Living Mesh ambient shader.
+// Outputs straight sRGB RGB (alpha = 1.0, 0 dither); Pass 2 upscales bilinearly with
+// full-resolution IGN dither and premultiplied alpha blending.
 const AMBIENT_FRAG_BODY: &str = r#"
 in vec2 v_uv;
 out vec4 frag_color;
@@ -784,10 +915,12 @@ uniform float u_lyrics_focus;
 uniform vec3 u_pal0;
 uniform vec3 u_pal1;
 uniform vec3 u_pal2;
+uniform vec4 u_rot1_off1; // cos1, sin1, off1.x, off1.y
+uniform vec4 u_rot2_off2; // cos2, sin2, off2.x, off2.y
+uniform vec4 u_orb01;     // orb0.xy, orb1.xy
+uniform vec4 u_orb2_dark; // orb2.xy, dark_orb.xy
 
-vec2 rot2(vec2 p, float angle) {
-    float s = sin(angle);
-    float c = cos(angle);
+vec2 rot2_cs(vec2 p, float c, float s) {
     return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
 }
 
@@ -808,7 +941,6 @@ void main() {
     float t = u_params.x;
     float mix_t = u_params.y;
     float bright = u_params.z;
-    float alpha = u_params.w;
 
     // Two-stage organic fluid domain warp (calm irrational periods: visibly drifting, never rushed).
     vec2 warp1 = vec2(
@@ -820,13 +952,11 @@ void main() {
         cos((p.x + warp1.x) * 2.55 + t * 0.44) * 0.075
     );
 
-    // Layer A & B: 2 zoomed, counter-rotating cover currents preserving real artwork hues.
-    vec2 uv1 = rot2(p * 0.56 + warp * 0.80, t * 0.22)
-        + vec2(0.5 + 0.21 * sin(t * 0.28), 0.5 + 0.18 * cos(t * 0.24));
+    // Layer A & B: 2 zoomed, counter-rotating cover currents (frame-constant trig hoisted to CPU).
+    vec2 uv1 = rot2_cs(p * 0.56 + warp * 0.80, u_rot1_off1.x, u_rot1_off1.y) + u_rot1_off1.zw;
     vec3 c1 = sample_cover(uv1, mix_t);
 
-    vec2 uv2 = rot2(p * 0.76 - warp * 1.25, -t * 0.30 + 1.2)
-        + vec2(0.5 - 0.22 * cos(t * 0.32), 0.5 + 0.19 * sin(t * 0.27));
+    vec2 uv2 = rot2_cs(p * 0.76 - warp * 1.25, u_rot2_off2.x, u_rot2_off2.y) + u_rot2_off2.zw;
     vec3 c2 = sample_cover(uv2, mix_t);
 
     float wave = 0.5 + 0.5 * sin(p.x * 2.2 - p.y * 1.7 + t * 0.39 + warp.x * 2.8);
@@ -835,16 +965,16 @@ void main() {
     // Hybrid Living Mesh: 3 wide-sweeping ArtworkPalette clouds (~15-22s calm Lissajous orbits)
     // deformed by the fluid warp so distinct color ribbons glide smoothly without rushing.
     vec2 pw = p + warp * 0.38;
-    vec2 orb0 = vec2(0.43 * cos(t * 0.35 + 0.3), 0.35 * sin(t * 0.28 + 1.1));
-    vec2 orb1 = vec2(-0.44 * sin(t * 0.31 + 1.9), 0.36 * cos(t * 0.39 + 0.5));
-    vec2 orb2 = vec2(0.39 * sin(t * 0.41 + 3.1), -0.35 * cos(t * 0.33 + 2.2));
+    vec2 orb0 = u_orb01.xy;
+    vec2 orb1 = u_orb01.zw;
+    vec2 orb2 = u_orb2_dark.xy;
 
     float m0 = exp(-dot(pw - orb0, pw - orb0) * 2.35);
     float m1 = exp(-dot(pw - orb1, pw - orb1) * 2.55);
     float m2 = exp(-dot(pw - orb2, pw - orb2) * 2.75);
 
     // Counter-drifting velvet shadow trough creates rich light/shadow depth at lower brightness.
-    vec2 dark_orb = vec2(-0.34 * cos(t * 0.27 + 2.6), 0.30 * sin(t * 0.30 + 0.8));
+    vec2 dark_orb = u_orb2_dark.zw;
     float trough = 1.0 - 0.44 * exp(-dot(p - dark_orb, p - dark_orb) * 2.4);
 
     float w_sum = m0 + m1 + m2 + 0.42;
@@ -884,15 +1014,30 @@ void main() {
     float lyrics_scrim = 1.0 - lyrics_k * smoothstep(0.32, 0.78, uv.x) * 0.20;
     float bottom_readability = 1.0 - (1.0 - smoothstep(0.04, 0.42, uv.y)) * 0.16;
     vec3 deep_base = vec3(0.010, 0.011, 0.016);
-    col = deep_base + col * vig * lyrics_scrim * bottom_readability;
+    col = clamp(deep_base + col * vig * lyrics_scrim * bottom_readability, 0.0, 1.0);
 
-    // Triangular GPU dither (+/-0.75/255) eliminates 8-bit dark banding cleanly.
-    float n1 = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
-    float n2 = fract(sin(dot(gl_FragCoord.xy + vec2(1.7, 3.1), vec2(39.3468, 11.135))) * 43758.5453);
-    float dither = (n1 + n2 - 1.0) * (0.75 / 255.0);
+    frag_color = vec4(col, 1.0);
+}
+"#;
+
+// Pass 2 (full-resolution upscale): bilinear fetch + Interleaved Gradient Noise (IGN) triangular
+// dither at native screen pixel resolution + premultiplied sRGB alpha matching egui_glow 0.33.3.
+const AMBIENT_BLIT_FRAG_BODY: &str = r#"
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform sampler2D u_ambient_tex;
+uniform float u_alpha;
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    vec3 col = texture(u_ambient_tex, v_uv).rgb;
+    float dither = (ign(gl_FragCoord.xy) + ign(gl_FragCoord.xy + vec2(1.0, 2.0)) - 1.0) * (0.75 / 255.0);
     vec3 out_rgb = clamp(col + vec3(dither), 0.0, 1.0);
-
-    frag_color = vec4(out_rgb * alpha, alpha);
+    frag_color = vec4(out_rgb * u_alpha, u_alpha);
 }
 "#;
 
@@ -900,6 +1045,33 @@ void main() {
 mod tests {
     use super::*;
     use egui::Color32;
+
+    #[test]
+    fn ambient_frame_uniforms_and_fbo_dimensions_are_valid() {
+        assert_eq!(AMBIENT_FBO_W, 480);
+        assert_eq!(AMBIENT_FBO_H, 270);
+        let u0 = compute_ambient_frame_uniforms(0.0);
+        assert!((u0.rot1_off1[0] - 1.0).abs() < 1e-6);
+        assert!(u0.rot1_off1[1].abs() < 1e-6);
+        let u1 = compute_ambient_frame_uniforms(7.25);
+        for v in u1
+            .rot1_off1
+            .into_iter()
+            .chain(u1.rot2_off2)
+            .chain(u1.orb01)
+            .chain(u1.orb2_dark)
+        {
+            assert!(v.is_finite());
+        }
+        assert!(
+            (u1.rot1_off1[0] * u1.rot1_off1[0] + u1.rot1_off1[1] * u1.rot1_off1[1] - 1.0).abs()
+                < 1e-5
+        );
+        assert!(
+            (u1.rot2_off2[0] * u1.rot2_off2[0] + u1.rot2_off2[1] * u1.rot2_off2[1] - 1.0).abs()
+                < 1e-5
+        );
+    }
 
     #[test]
     fn ambient_cover_32_produces_4kb_non_black_blurred_buffer() {

@@ -97,7 +97,7 @@ struct SmoothLyricsClock {
 
 #[derive(Clone)]
 struct CachedLyricRow {
-    job: Arc<egui::text::LayoutJob>,
+    galley: Arc<egui::Galley>,
     slot_height: f32,
     text_height: f32,
     text_width: f32,
@@ -115,6 +115,8 @@ struct LyricsLayoutCache {
     line_count: usize,
     wrap_w_bucket: i32,
     ppp_bits: u32,
+    font_atlas_epoch: u64,
+    is_light_theme: bool,
     has_duet: bool,
     rows: Vec<CachedLyricRow>,
     row_tops: Vec<f32>,
@@ -123,7 +125,7 @@ struct LyricsLayoutCache {
 
 #[derive(Clone)]
 struct CachedPlainRow {
-    job: Option<Arc<egui::text::LayoutJob>>,
+    galley: Option<Arc<egui::Galley>>,
     slot_height: f32,
     text_height: f32,
 }
@@ -134,6 +136,8 @@ struct PlainLyricsLayoutCache {
     plain_len: usize,
     wrap_w_bucket: i32,
     ppp_bits: u32,
+    font_atlas_epoch: u64,
+    is_light_theme: bool,
     rows: Vec<CachedPlainRow>,
     row_tops: Vec<f32>,
     total_rows_h: f32,
@@ -154,12 +158,21 @@ struct DepthFocusStyle {
     proximity: f32,
 }
 
-/// Drops cached lyric layout jobs, scroll metadata, and smooth clock state (called when
-/// hiding to Tray or closing Lyrics so zero lyric memory lingers while inactive).
-pub fn clear_lyrics_cache(ctx: &egui::Context) {
+/// Drops only cached lyric `Galley` layout tables while preserving scroll position
+/// (`LyricsScrollMeta`, `PLAIN_TRACK_ID`) and smooth playback clock state (used when
+/// fonts or the glyph atlas are replaced mid-session).
+pub fn clear_lyrics_layout_cache(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.remove_temp::<Arc<LyricsLayoutCache>>(Id::new(LAYOUT_CACHE_ID));
         d.remove_temp::<Arc<PlainLyricsLayoutCache>>(Id::new(PLAIN_LAYOUT_CACHE_ID));
+    });
+}
+
+/// Drops cached lyric layout jobs, scroll metadata, and smooth clock state (called when
+/// hiding to Tray or closing Lyrics so zero lyric memory lingers while inactive).
+pub fn clear_lyrics_cache(ctx: &egui::Context) {
+    clear_lyrics_layout_cache(ctx);
+    ctx.data_mut(|d| {
         d.remove_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID));
         d.remove_temp::<LyricsScrollMeta>(Id::new(SCROLL_META_ID));
         d.remove_temp::<u64>(Id::new(PLAIN_TRACK_ID));
@@ -477,6 +490,8 @@ fn get_or_build_layout_cache(
     let safe_wrap_w = safe_wrap_w.max(80.0);
     let wrap_w_bucket = safe_wrap_w as i32;
     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let font_atlas_epoch = crate::ui::theme::active_font_atlas_generation(ui.ctx());
+    let light_theme = crate::ui::theme::is_light_theme();
     let cache_id = Id::new(LAYOUT_CACHE_ID);
 
     if let Some(cached) = ui
@@ -487,6 +502,8 @@ fn get_or_build_layout_cache(
             && cached.line_count == lyr.synced.len()
             && cached.wrap_w_bucket == wrap_w_bucket
             && cached.ppp_bits == ppp_bits
+            && cached.font_atlas_epoch == font_atlas_epoch
+            && cached.is_light_theme == light_theme
         {
             return cached;
         }
@@ -512,13 +529,8 @@ fn get_or_build_layout_cache(
         } else {
             BASE_FONT_SIZE * 1.15
         };
-        let job = Arc::new(egui::text::LayoutJob::simple(
-            visual,
-            font,
-            Color32::WHITE,
-            safe_wrap_w,
-        ));
-        let galley = ui.painter().layout_job((*job).clone());
+        let job = egui::text::LayoutJob::simple(visual, font, Color32::WHITE, safe_wrap_w);
+        let galley = ui.painter().layout_job(job);
         let text_h = galley.size().y.max(min_h);
         let text_w = galley.size().x.min(safe_wrap_w);
         let pad_y = if line.is_background {
@@ -537,7 +549,7 @@ fn get_or_build_layout_cache(
         row_tops.push(cursor_y);
         cursor_y += slot_height + gap_y;
         rows.push(CachedLyricRow {
-            job,
+            galley,
             slot_height,
             text_height: text_h,
             text_width: text_w,
@@ -554,6 +566,8 @@ fn get_or_build_layout_cache(
         line_count: lyr.synced.len(),
         wrap_w_bucket,
         ppp_bits,
+        font_atlas_epoch,
+        is_light_theme: light_theme,
         has_duet,
         rows,
         row_tops,
@@ -561,6 +575,7 @@ fn get_or_build_layout_cache(
     });
     ui.ctx()
         .data_mut(|d| d.insert_temp(cache_id, Arc::clone(&cache)));
+    crate::ui::theme::record_font_atlas_high_water(ui.ctx());
     cache
 }
 
@@ -573,6 +588,8 @@ fn get_or_build_plain_layout_cache(
     let wrap_w = ((avail_w / WRAP_BUCKET_PX).floor() * WRAP_BUCKET_PX).max(120.0);
     let wrap_w_bucket = wrap_w as i32;
     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let font_atlas_epoch = crate::ui::theme::active_font_atlas_generation(ui.ctx());
+    let light_theme = crate::ui::theme::is_light_theme();
     let cache_id = Id::new(PLAIN_LAYOUT_CACHE_ID);
 
     if let Some(cached) = ui
@@ -583,6 +600,8 @@ fn get_or_build_plain_layout_cache(
             && cached.plain_len == plain.len()
             && cached.wrap_w_bucket == wrap_w_bucket
             && cached.ppp_bits == ppp_bits
+            && cached.font_atlas_epoch == font_atlas_epoch
+            && cached.is_light_theme == light_theme
         {
             return cached;
         }
@@ -599,25 +618,20 @@ fn get_or_build_plain_layout_cache(
             let slot_height = 14.0_f32;
             cursor_y += slot_height;
             rows.push(CachedPlainRow {
-                job: None,
+                galley: None,
                 slot_height,
                 text_height: 0.0,
             });
             continue;
         }
         let visual = display_text(raw_line).into_owned();
-        let job = Arc::new(egui::text::LayoutJob::simple(
-            visual,
-            font.clone(),
-            Color32::WHITE,
-            wrap_w,
-        ));
-        let galley = ui.painter().layout_job((*job).clone());
+        let job = egui::text::LayoutJob::simple(visual, font.clone(), Color32::WHITE, wrap_w);
+        let galley = ui.painter().layout_job(job);
         let text_h = galley.size().y.max(22.0);
         let slot_height = text_h + 10.0;
         cursor_y += slot_height;
         rows.push(CachedPlainRow {
-            job: Some(job),
+            galley: Some(galley),
             slot_height,
             text_height: text_h,
         });
@@ -628,12 +642,15 @@ fn get_or_build_plain_layout_cache(
         plain_len: plain.len(),
         wrap_w_bucket,
         ppp_bits,
+        font_atlas_epoch,
+        is_light_theme: light_theme,
         rows,
         row_tops,
         total_rows_h: cursor_y,
     });
     ui.ctx()
         .data_mut(|d| d.insert_temp(cache_id, Arc::clone(&cache)));
+    crate::ui::theme::record_font_atlas_high_water(ui.ctx());
     cache
 }
 
@@ -997,7 +1014,10 @@ pub fn render_lyrics_column(
 /// whose upstream omitted `duration`), preventing untimed background vocals from staying
 /// active or holding 60fps pacing indefinitely.
 fn finite_line_end_secs(line: &LyricLine) -> f64 {
-    if let Some(end) = line.end_secs.filter(|&e| e.is_finite() && e > line.time_secs + 0.05) {
+    if let Some(end) = line
+        .end_secs
+        .filter(|&e| e.is_finite() && e > line.time_secs + 0.05)
+    {
         return end;
     }
     if let Some(last_w) = line.words.last() {
@@ -1337,7 +1357,7 @@ fn render_synced_depth_lyrics(
             if cached_row.is_background {
                 style.alpha = (style.alpha * 0.78).clamp(0.0, 0.92);
             }
-            let galley = ui.painter().layout_job((*cached_row.job).clone());
+            let galley = Arc::clone(&cached_row.galley);
             let text_top = row_rect.top() + (cached_row.slot_height - cached_row.text_height) * 0.5;
             let right_duet = cache.has_duet && cached_row.singer == Some(2) && !cached_row.is_rtl;
             let (text_origin, pivot) = if right_duet {
@@ -1569,7 +1589,7 @@ fn render_plain_lyrics(
         let mut visible = Vec::with_capacity(last_vis.saturating_sub(first_vis));
         for i in first_vis..last_vis {
             let row = &cache.rows[i];
-            let Some(ref job) = row.job else {
+            let Some(ref cached_galley) = row.galley else {
                 continue;
             };
             let top_y = rows_origin_y + cache.row_tops[i];
@@ -1580,7 +1600,7 @@ fn render_plain_lyrics(
             if row_rect.bottom() < rect.top() - 32.0 || row_rect.top() > rect.bottom() + 32.0 {
                 continue;
             }
-            let galley = ui.painter().layout_job((**job).clone());
+            let galley = Arc::clone(cached_galley);
             visible.push((row_rect, row.text_height, galley));
         }
 
@@ -1830,8 +1850,7 @@ mod tests {
             lines[1].clone(),
         ];
         assert!(finite_line_end_secs(&with_bg[1]) < 15.0);
-        let mid_bg =
-            active_interlude_progress(&with_bg, Some(0), 17.5).expect("interlude past bg");
+        let mid_bg = active_interlude_progress(&with_bg, Some(0), 17.5).expect("interlude past bg");
         assert_eq!(mid_bg.0, 2);
 
         // Smooth clock re-anchors cleanly onto fresh snapshot after a scheduled sparse sleep
@@ -1841,5 +1860,68 @@ mod tests {
             (c1.visual_pos - 9.86).abs() < 1e-6,
             "sparse wake after 0.30s sleep must re-anchor instead of lagging at 9.67s"
         );
+    }
+
+    #[test]
+    fn clear_lyrics_layout_cache_preserves_scroll_and_clock_state() {
+        let ctx = egui::Context::default();
+        let meta = LyricsScrollMeta {
+            track_id: 42,
+            manual_until: 120.0,
+            cur_off: 315.5,
+            needs_reset: false,
+        };
+        let clock = SmoothLyricsClock {
+            track_id: 42,
+            visual_pos: 18.25,
+            last_frame_time: 100.0,
+            last_snap_pos: 18.0,
+            last_snap_time: 99.75,
+        };
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::new(LAYOUT_CACHE_ID),
+                Arc::new(LyricsLayoutCache::default()),
+            );
+            d.insert_temp(
+                Id::new(PLAIN_LAYOUT_CACHE_ID),
+                Arc::new(PlainLyricsLayoutCache::default()),
+            );
+            d.insert_temp(Id::new(SCROLL_META_ID), meta);
+            d.insert_temp(Id::new(PLAIN_TRACK_ID), 42_u64);
+            d.insert_temp(Id::new(PLL_CLOCK_ID), clock);
+        });
+
+        clear_lyrics_layout_cache(&ctx);
+        ctx.data(|d| {
+            assert!(d
+                .get_temp::<Arc<LyricsLayoutCache>>(Id::new(LAYOUT_CACHE_ID))
+                .is_none());
+            assert!(d
+                .get_temp::<Arc<PlainLyricsLayoutCache>>(Id::new(PLAIN_LAYOUT_CACHE_ID))
+                .is_none());
+            let kept_meta = d
+                .get_temp::<LyricsScrollMeta>(Id::new(SCROLL_META_ID))
+                .expect("scroll meta must survive font replacement");
+            assert_eq!(kept_meta.track_id, 42);
+            assert!((kept_meta.cur_off - 315.5).abs() < 1e-4);
+            assert_eq!(d.get_temp::<u64>(Id::new(PLAIN_TRACK_ID)), Some(42));
+            assert_eq!(
+                d.get_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID)),
+                Some(clock)
+            );
+        });
+
+        // Full `clear_lyrics_cache` (on Tray hide / close) still clears everything.
+        clear_lyrics_cache(&ctx);
+        ctx.data(|d| {
+            assert!(d
+                .get_temp::<LyricsScrollMeta>(Id::new(SCROLL_META_ID))
+                .is_none());
+            assert!(d.get_temp::<u64>(Id::new(PLAIN_TRACK_ID)).is_none());
+            assert!(d
+                .get_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID))
+                .is_none());
+        });
     }
 }

@@ -367,7 +367,8 @@ pub fn parse_shelves_from_mixed_selections(val: &serde_json::Value) -> Vec<Disco
                             .and_then(|first| first.get("artwork_url"))
                             .and_then(|v| v.as_str())
                     }),
-            );
+            )
+            .map(std::borrow::Cow::into_owned);
 
             let lower_title = title.to_ascii_lowercase();
             let lower_urn = system_urn

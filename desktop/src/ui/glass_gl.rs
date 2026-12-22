@@ -110,17 +110,6 @@ pub fn release_gpu_resources(gl: &glow::Context) -> bool {
     guard.release_all_gpu(gl, false)
 }
 
-/// Releases all Liquid Glass GPU objects only when currently allocated.
-/// Returns `true` if GPU objects were actually freed (caller may reclaim freed pages).
-pub fn release_gpu_resources_if_allocated(gl: &glow::Context) -> bool {
-    let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.fbos.is_some() || guard.programs.is_some() {
-        guard.release_all_gpu(gl, true)
-    } else {
-        false
-    }
-}
-
 /// Releases only the offscreen FBOs and textures (preserving compiled GLSL programs & VAO)
 /// when no Liquid Glass surface has been drawn for at least `idle_frames` consecutive frames
 /// (e.g. full-screen Now Playing Cover Focus / Lyrics stage). Re-creating FBOs when leaving
@@ -929,7 +918,7 @@ unsafe fn run_blur_pass(
     gl.draw_arrays(glow::TRIANGLES, 0, 3);
 }
 
-unsafe fn create_rgba8_fbo(
+pub(crate) unsafe fn create_rgba8_fbo(
     gl: &glow::Context,
     width: u32,
     height: u32,
@@ -971,6 +960,7 @@ unsafe fn create_rgba8_fbo(
     let fbo = match gl.create_framebuffer() {
         Ok(f) => f,
         Err(e) => {
+            gl.bind_texture(glow::TEXTURE_2D, None);
             gl.delete_texture(tex);
             return Err(e);
         }
@@ -984,6 +974,8 @@ unsafe fn create_rgba8_fbo(
         0,
     );
     let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+    gl.bind_texture(glow::TEXTURE_2D, None);
     if status != glow::FRAMEBUFFER_COMPLETE {
         gl.delete_framebuffer(fbo);
         gl.delete_texture(tex);
@@ -1183,9 +1175,9 @@ float sd_squircle(vec2 p, vec2 half_size, float r) {
     return lp + min(max(q.x, q.y), 0.0) - rad;
 }
 
-vec3 sample_micro_soft(vec2 uv, vec2 inv_screen, float step_px) {
+vec3 sample_micro_soft(vec2 uv, vec3 center_rgb, vec2 inv_screen, float step_px) {
     vec2 d = inv_screen * step_px;
-    vec3 c = texture(u_capture_tex, uv).rgb * 0.44;
+    vec3 c = center_rgb * 0.44;
     c += texture(u_capture_tex, clamp(uv + vec2( d.x,  d.y), vec2(0.002), vec2(0.998))).rgb * 0.14;
     c += texture(u_capture_tex, clamp(uv + vec2(-d.x,  d.y), vec2(0.002), vec2(0.998))).rgb * 0.14;
     c += texture(u_capture_tex, clamp(uv + vec2( d.x, -d.y), vec2(0.002), vec2(0.998))).rgb * 0.14;
@@ -1212,47 +1204,62 @@ void main() {
     float min_dim = min(u_rect_px.z, u_rect_px.w);
     float bezel = clamp(min(min_dim * 0.38, max(radius * 1.12, 16.0 * ppp)), 12.0 * ppp, 34.0 * ppp);
 
-    // Circular meniscus profile: flat clear lens interior, steep curved optical bezel at rim.
+    // Circular meniscus profile: flat clear lens interior (t == 0.0), curved optical bezel at rim.
     float t = clamp(1.0 - edge_dist / bezel, 0.0, 1.0);
-    float dome_z = sqrt(max(0.0, 1.0 - t * t));
-    float slope = t / max(dome_z, 0.22);
     float bend = smoothstep(0.0, 1.0, t);
-    float bend_sq = bend * bend;
-
-    // Smooth outward contour normal via central difference at +-1.5 px (prevents Retina ripple).
-    float eps = 1.5;
-    vec2 grad = vec2(
-        sd_squircle(p + vec2(eps, 0.0), half_size, radius) - sd_squircle(p - vec2(eps, 0.0), half_size, radius),
-        sd_squircle(p + vec2(0.0, eps), half_size, radius) - sd_squircle(p - vec2(0.0, eps), half_size, radius)
-    );
-    float g_len = length(grad);
-    vec2 n2 = (g_len > 1e-4) ? (grad / g_len) : vec2(0.0, 1.0);
-    vec3 N = normalize(vec3(n2 * slope * 0.50, 1.0));
 
     vec2 inv_screen = 1.0 / max(u_screen_size, vec2(1.0));
     vec2 base_uv = gl_FragCoord.xy * inv_screen;
     vec2 center_uv = center * inv_screen;
-
     // Subtle interior convex lens magnification + Snell meniscus rim refraction.
     vec2 mag_uv = center_uv + (base_uv - center_uv) * (1.0 - u_optics.z);
-    float refract_px = (bend_sq * 0.68 + slope * 0.15 * bend) * u_params.y;
-    vec2 refract_uv = clamp(mag_uv - n2 * refract_px * inv_screen, vec2(0.002), vec2(0.998));
 
-    // Physical prismatic RGB chromatic dispersion strictly on the curved meniscus edge.
-    vec2 disp_uv = n2 * (bend_sq * u_optics.w) * inv_screen;
-    vec2 uv_r = clamp(refract_uv + disp_uv, vec2(0.002), vec2(0.998));
-    vec2 uv_b = clamp(refract_uv - disp_uv, vec2(0.002), vec2(0.998));
+    vec2 n2 = vec2(0.0);
+    vec3 N = vec3(0.0, 0.0, 1.0);
+    vec2 refract_uv = clamp(mag_uv, vec2(0.002), vec2(0.998));
+    vec2 blur_uv = refract_uv;
+    vec3 center_rgb;
+    vec3 crisp_rgb;
+
+    if (t > 0.0) {
+        float dome_z = sqrt(max(0.0, 1.0 - t * t));
+        float slope = t / max(dome_z, 0.22);
+        float bend_sq = bend * bend;
+
+        // Smooth outward contour normal via central difference at +-1.5 px (prevents Retina ripple).
+        float eps = 1.5;
+        vec2 grad = vec2(
+            sd_squircle(p + vec2(eps, 0.0), half_size, radius) - sd_squircle(p - vec2(eps, 0.0), half_size, radius),
+            sd_squircle(p + vec2(0.0, eps), half_size, radius) - sd_squircle(p - vec2(0.0, eps), half_size, radius)
+        );
+        float g_len = length(grad);
+        n2 = (g_len > 1e-4) ? (grad / g_len) : vec2(0.0, 1.0);
+        N = normalize(vec3(n2 * slope * 0.50, 1.0));
+
+        float refract_px = (bend_sq * 0.68 + slope * 0.15 * bend) * u_params.y;
+        refract_uv = clamp(mag_uv - n2 * refract_px * inv_screen, vec2(0.002), vec2(0.998));
+        blur_uv = clamp(mag_uv - n2 * (refract_px * 0.42) * inv_screen, vec2(0.002), vec2(0.998));
+
+        // Physical prismatic RGB chromatic dispersion strictly on the curved meniscus edge.
+        vec2 disp_uv = n2 * (bend_sq * u_optics.w) * inv_screen;
+        vec2 uv_r = clamp(refract_uv + disp_uv, vec2(0.002), vec2(0.998));
+        vec2 uv_b = clamp(refract_uv - disp_uv, vec2(0.002), vec2(0.998));
+
+        center_rgb = texture(u_capture_tex, refract_uv).rgb;
+        crisp_rgb = vec3(
+            texture(u_capture_tex, uv_r).r,
+            center_rgb.g,
+            texture(u_capture_tex, uv_b).b
+        );
+    } else {
+        // Flat lens interior: skip 4-probe SDF gradient & 3-tap RGB dispersion (single fetch).
+        center_rgb = texture(u_capture_tex, refract_uv).rgb;
+        crisp_rgb = center_rgb;
+    }
 
     // Sharp optical refraction on the curved bezel + gentle micro-frost in clear glass interior.
-    vec3 crisp_rgb = vec3(
-        texture(u_capture_tex, uv_r).r,
-        texture(u_capture_tex, refract_uv).g,
-        texture(u_capture_tex, uv_b).b
-    );
-    vec3 soft_sharp = sample_micro_soft(refract_uv, inv_screen, 2.0 * ppp);
+    vec3 soft_sharp = sample_micro_soft(refract_uv, center_rgb, inv_screen, 2.0 * ppp);
     vec3 sharp_rgb = mix(soft_sharp, crisp_rgb, clamp(0.35 + 0.65 * bend, 0.0, 1.0));
-
-    vec2 blur_uv = clamp(mag_uv - n2 * (refract_px * 0.42) * inv_screen, vec2(0.002), vec2(0.998));
     vec3 blur_rgb = texture(u_blur_tex, blur_uv).rgb;
 
     // Clear capsule & floating liquid panels keep crisp warped shapes on curved meniscus rim.

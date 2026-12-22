@@ -16,7 +16,31 @@ use crate::config::{AccentMode, ThemePreset};
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 static BACKDROP_EFFECTS_ENABLED: AtomicBool = AtomicBool::new(true);
 static FORCE_DARK_SURFACE: AtomicBool = AtomicBool::new(false);
-static FONT_ATLAS_EPOCH: AtomicU64 = AtomicU64::new(0);
+static QUEUED_FONT_DEFS_EPOCH: AtomicU64 = AtomicU64::new(0);
+const ATLAS_EPOCH_FAMILY_PREFIX: &str = "__motly_atlas_epoch_";
+const ACTIVE_FONT_ATLAS_TRACKER_ID: &str = "motly_active_font_atlas_tracker_v1";
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveFontAtlasTracker {
+    generation: u64,
+    defs_epoch: u64,
+    max_texture_side: usize,
+    alpha_from_coverage: egui::epaint::AlphaFromCoverage,
+    high_water_fill_ratio: f32,
+    high_water_atlas_height: usize,
+}
+
+fn active_font_defs_epoch(defs: &FontDefinitions) -> u64 {
+    defs.families
+        .keys()
+        .find_map(|fam| match fam {
+            FontFamily::Name(name) => name
+                .strip_prefix(ATLAS_EPOCH_FAMILY_PREFIX)
+                .and_then(|s| s.parse::<u64>().ok()),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
 
 pub fn set_active_theme(preset: ThemePreset) {
     ACTIVE_THEME.store(preset.as_u8(), Ordering::Relaxed);
@@ -595,6 +619,121 @@ pub fn restore_ui_fonts(ctx: &egui::Context, loaded_mask: u8, prefer_cn: bool) {
     let _ = (ctx, loaded_mask, prefer_cn);
 }
 
+/// RAII guard returned by [`begin_frame_font_atlas_sync`] that records the post-frame
+/// font atlas fill ratio / height so any `epaint::Fonts::begin_pass` auto-recreation on
+/// the next pass (`fill_ratio() > 0.8`) is detected cleanly even without `ctx.set_fonts`.
+pub struct FontAtlasFrameGuard<'a> {
+    ctx: &'a egui::Context,
+}
+
+impl Drop for FontAtlasFrameGuard<'_> {
+    fn drop(&mut self) {
+        record_font_atlas_high_water(self.ctx);
+    }
+}
+
+fn sync_active_font_atlas(ctx: &egui::Context, check_alpha_from_coverage: bool) -> (u64, bool) {
+    let (defs_epoch, max_texture_side, atlas_height, fill_ratio) = ctx.fonts(|f| {
+        (
+            active_font_defs_epoch(f.definitions()),
+            f.max_texture_side(),
+            f.font_image_size()[1],
+            f.font_atlas_fill_ratio(),
+        )
+    });
+    let alpha_from_coverage = ctx.style().visuals.text_alpha_from_coverage;
+    let id = egui::Id::new(ACTIVE_FONT_ATLAS_TRACKER_ID);
+
+    let mut generation = 1_u64;
+    let mut invalidated = false;
+    ctx.data_mut(|d| {
+        if let Some(mut prev) = d.get_temp::<ActiveFontAtlasTracker>(id) {
+            let alpha_changed =
+                check_alpha_from_coverage && prev.alpha_from_coverage != alpha_from_coverage;
+            let recreated = prev.defs_epoch != defs_epoch
+                || prev.max_texture_side != max_texture_side
+                || alpha_changed
+                || fill_ratio + 1e-6 < prev.high_water_fill_ratio
+                || atlas_height < prev.high_water_atlas_height;
+            if recreated {
+                prev.generation = prev.generation.wrapping_add(1).max(1);
+                prev.defs_epoch = defs_epoch;
+                prev.max_texture_side = max_texture_side;
+                if check_alpha_from_coverage {
+                    prev.alpha_from_coverage = alpha_from_coverage;
+                }
+                prev.high_water_fill_ratio = fill_ratio;
+                prev.high_water_atlas_height = atlas_height;
+                invalidated = true;
+            } else {
+                if check_alpha_from_coverage {
+                    prev.alpha_from_coverage = alpha_from_coverage;
+                }
+                prev.high_water_fill_ratio = prev.high_water_fill_ratio.max(fill_ratio);
+                prev.high_water_atlas_height = prev.high_water_atlas_height.max(atlas_height);
+            }
+            generation = prev.generation;
+            d.insert_temp(id, prev);
+        } else {
+            d.insert_temp(
+                id,
+                ActiveFontAtlasTracker {
+                    generation,
+                    defs_epoch,
+                    max_texture_side,
+                    alpha_from_coverage,
+                    high_water_fill_ratio: fill_ratio,
+                    high_water_atlas_height: atlas_height,
+                },
+            );
+        }
+    });
+
+    if invalidated {
+        crate::ui::display_text::clear_wrapped_text_cache(ctx);
+        crate::ui::lyrics_view::clear_lyrics_layout_cache(ctx);
+    }
+
+    (generation, invalidated)
+}
+
+/// Records the post-frame high-water font atlas fill ratio and height so an atlas
+/// auto-recreation (`fill_ratio() > 0.8`) at the start of the next `egui` pass is
+/// guaranteed to register as a drop and advance [`active_font_atlas_generation`].
+pub fn record_font_atlas_high_water(ctx: &egui::Context) {
+    let (atlas_height, fill_ratio) =
+        ctx.fonts(|f| (f.font_image_size()[1], f.font_atlas_fill_ratio()));
+    let id = egui::Id::new(ACTIVE_FONT_ATLAS_TRACKER_ID);
+    ctx.data_mut(|d| {
+        if let Some(mut prev) = d.get_temp::<ActiveFontAtlasTracker>(id) {
+            prev.high_water_fill_ratio = prev.high_water_fill_ratio.max(fill_ratio);
+            prev.high_water_atlas_height = prev.high_water_atlas_height.max(atlas_height);
+            d.insert_temp(id, prev);
+        }
+    });
+}
+
+/// Synchronizes cached text/lyric layout caches against the **currently active** `egui`
+/// font atlas at the start of each frame (right after `egui::Context::begin_pass`, before
+/// `drain_events` or UI code can queue new fonts/visuals for the next pass).
+///
+/// Invalidates layout-only caches (preserving lyric scroll and clock state) whenever
+/// queued `ctx.set_fonts(...)` definitions activate OR `epaint::Fonts::begin_pass`
+/// recreates the atlas (`fill_ratio() > 0.8`, `max_texture_side`, or
+/// `text_alpha_from_coverage` changes).
+#[must_use]
+pub fn begin_frame_font_atlas_sync(ctx: &egui::Context) -> FontAtlasFrameGuard<'_> {
+    let _ = sync_active_font_atlas(ctx, true);
+    FontAtlasFrameGuard { ctx }
+}
+
+/// Returns the generation of the **currently active** `egui` font atlas for the running
+/// pass, never bumping prematurely when `ctx.set_fonts(...)` queues replacement fonts for
+/// the next pass.
+pub fn active_font_atlas_generation(ctx: &egui::Context) -> u64 {
+    sync_active_font_atlas(ctx, false).0
+}
+
 fn force_apply_system_fonts(
     ctx: &egui::Context,
     script_mask: u8,
@@ -606,15 +745,15 @@ fn force_apply_system_fonts(
     let mut defs = build_font_definitions(script_mask, include_ui_symbols, prefer_cn);
     // `egui::Context::set_fonts` skips rebuilding `Fonts` (and its grown `TextureAtlas`)
     // whenever `current_fonts.definitions() == &new_defs`. Inserting a tiny monotonic
-    // unused family tag forces a real `FontsImpl` replacement at zero glyph/font cost.
-    let epoch = FONT_ATLAS_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+    // unused family tag forces a real `FontsImpl` replacement at zero glyph/font cost,
+    // and lets `begin_frame_font_atlas_sync` detect the exact pass it becomes active.
+    let epoch = QUEUED_FONT_DEFS_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     defs.families.insert(
-        FontFamily::Name(Arc::from(format!("__motly_atlas_epoch_{epoch}"))),
+        FontFamily::Name(Arc::from(format!("{ATLAS_EPOCH_FAMILY_PREFIX}{epoch}"))),
         Vec::new(),
     );
     ctx.set_fonts(defs);
     ctx.data_mut(|d| d.insert_temp(key_id, key));
-    crate::ui::display_text::clear_wrapped_text_cache(ctx);
 }
 
 fn apply_system_fonts(
@@ -1254,6 +1393,66 @@ mod tests {
     }
 
     #[test]
+    fn active_font_atlas_generation_waits_for_next_pass_and_detects_auto_recreation() {
+        let ctx = egui::Context::default();
+        let raw_1k = || egui::RawInput {
+            max_texture_side: Some(1024),
+            ..Default::default()
+        };
+
+        // Pass 1: queue replacement fonts mid-pass. Because egui installs queued fonts only
+        // at the NEXT pass, active generation must stay unchanged during the queuing pass.
+        let mut gen_before = 0;
+        let mut gen_same_pass = 0;
+        let _ = ctx.run(raw_1k(), |ctx| {
+            let _guard = begin_frame_font_atlas_sync(ctx);
+            gen_before = active_font_atlas_generation(ctx);
+            force_apply_system_fonts(ctx, 0, true, false);
+            gen_same_pass = active_font_atlas_generation(ctx);
+        });
+        assert_eq!(gen_same_pass, gen_before);
+
+        // Pass 2: egui activates the queued fonts in `begin_pass`, bumping the active generation.
+        let mut gen_after_swap = 0;
+        let _ = ctx.run(raw_1k(), |ctx| {
+            let _guard = begin_frame_font_atlas_sync(ctx);
+            gen_after_swap = active_font_atlas_generation(ctx);
+        });
+        assert!(
+            gen_after_swap > gen_before,
+            "expected active generation to advance on the pass queued fonts take effect"
+        );
+
+        // Fill a 1024x1024 atlas past epaint's 0.8 fill_ratio threshold WITHOUT calling set_fonts
+        // so epaint::Fonts::begin_pass auto-recreates the atlas on the following pass.
+        let sample =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-+=[]{}";
+        let mut prev_gen = gen_after_swap;
+        let mut detected_auto_recreate = false;
+        for step in 0..24usize {
+            let pt = 48.0_f32 + step as f32 * 4.0;
+            let _ = ctx.run(raw_1k(), |ctx| {
+                let _guard = begin_frame_font_atlas_sync(ctx);
+                let cur_gen = active_font_atlas_generation(ctx);
+                if cur_gen > prev_gen {
+                    detected_auto_recreate = true;
+                    prev_gen = cur_gen;
+                }
+                ctx.fonts_mut(|fonts| {
+                    let _ = fonts.layout_no_wrap(sample.to_string(), bold(pt), Color32::WHITE);
+                });
+            });
+            if detected_auto_recreate {
+                break;
+            }
+        }
+        assert!(
+            detected_auto_recreate,
+            "expected active_font_atlas_generation to detect epaint atlas auto-recreation (> 0.8 fill)"
+        );
+    }
+
+    #[test]
     fn now_playing_secondary_and_muted_inks_meet_wcag_aa_over_living_mesh_peaks() {
         fn rel_lum(rgb: [f32; 3]) -> f32 {
             let lin = |c: f32| {
@@ -1289,8 +1488,14 @@ mod tests {
         let sec_peak = contrast_premul_over_bg(NP_TEXT_SECONDARY, peak_bg);
         let muted_peak = contrast_premul_over_bg(NP_TEXT_MUTED, peak_bg);
         let muted_scrubber = contrast_premul_over_bg(NP_TEXT_MUTED, scrubber_bg);
-        assert!(sec_peak >= 4.5, "NP_TEXT_SECONDARY peak contrast {sec_peak:.3} < 4.5");
-        assert!(muted_peak >= 4.5, "NP_TEXT_MUTED peak contrast {muted_peak:.3} < 4.5");
+        assert!(
+            sec_peak >= 4.5,
+            "NP_TEXT_SECONDARY peak contrast {sec_peak:.3} < 4.5"
+        );
+        assert!(
+            muted_peak >= 4.5,
+            "NP_TEXT_MUTED peak contrast {muted_peak:.3} < 4.5"
+        );
         assert!(
             muted_scrubber >= 4.5,
             "NP_TEXT_MUTED scrubber contrast {muted_scrubber:.3} < 4.5"

@@ -11,6 +11,7 @@
 //! - Optional `keep_manual_queue_on_play` preserves queued manual tracks when switching
 //!   to another playlist or song.
 
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
 use crate::models::Track;
@@ -231,75 +232,163 @@ pub fn upcoming_shuffle_start(queue_len: usize, manual_count: usize) -> usize {
     }
 }
 
-/// Captures the non-manual playlist/radio order before enabling Shuffle, excluding the
-/// active manual Up-Next region so disabling Shuffle never duplicates tracks that were
-/// queued manually before Shuffle was turned on. Legitimate duplicate tracks within the
-/// playlist itself are preserved intact.
+/// Captures the non-manual playlist/radio track-ID order before enabling Shuffle, excluding
+/// the active manual Up-Next region so disabling Shuffle never duplicates tracks queued
+/// manually before Shuffle was turned on. Stores only `Vec<u64>` (~8 KB per 1,000 tracks vs
+/// ~1 MB for `Vec<Track>`) while preserving legitimate duplicate track IDs intact.
 pub fn capture_pre_shuffle_queue(
     queue: &[Track],
     queue_index: Option<usize>,
     manual_count: usize,
-) -> Vec<Track> {
+) -> Vec<u64> {
     let manual = manual_queue_range(queue.len(), queue_index, manual_count);
     let mut snapshot = Vec::with_capacity(queue.len().saturating_sub(manual.len()));
     for (idx, track) in queue.iter().enumerate() {
         if !manual.contains(&idx) {
-            snapshot.push(track.clone());
+            snapshot.push(track.id);
         }
     }
     snapshot
 }
 
-/// Removes a single non-manual track occurrence from the pre-shuffle snapshot when the user
-/// explicitly removes a track from the shuffled queue, so disabling Shuffle does not resurrect it.
-pub fn remove_from_pre_shuffle_snapshot(snapshot: &mut Vec<Track>, removed_track_id: u64) {
-    if let Some(pos) = snapshot.iter().position(|t| t.id == removed_track_id) {
+/// Removes a single non-manual track-ID occurrence from the pre-shuffle snapshot when the
+/// user explicitly removes a track from the shuffled queue, so disabling Shuffle does not
+/// resurrect it.
+pub fn remove_from_pre_shuffle_snapshot(snapshot: &mut Vec<u64>, removed_track_id: u64) {
+    if let Some(pos) = snapshot.iter().position(|&id| id == removed_track_id) {
         snapshot.remove(pos);
     }
 }
 
-/// Restores `original_queue` when the user turns Shuffle off, keeping the active track selected
-/// and preserving any remaining manually queued Up-Next tracks right after it.
+fn pop_by_live_index(
+    pool: &mut HashMap<u64, VecDeque<(usize, Track)>>,
+    id: u64,
+    live_idx: usize,
+) -> Option<(usize, Track)> {
+    let bucket = pool.get_mut(&id)?;
+    let pos = bucket.iter().position(|(idx, _)| *idx == live_idx)?;
+    bucket.remove(pos)
+}
+
+/// Pops a copy for a saved snapshot ID, preferring the active slot (when requested), then
+/// any pending live copy (`idx >= cur`), and falling back to historical copies (`idx < cur`)
+/// only when no active/pending copy remains. This prevents an already-consumed manual copy
+/// from occupying a saved slot while leaving its pending playlist copy to be appended again.
+fn pop_preferred_snapshot_copy(
+    pool: &mut HashMap<u64, VecDeque<(usize, Track)>>,
+    id: u64,
+    valid_current_idx: Option<usize>,
+    prefer_active: bool,
+) -> Option<(usize, Track)> {
+    let bucket = pool.get_mut(&id)?;
+    if let Some(cur) = valid_current_idx {
+        if prefer_active {
+            if let Some(pos) = bucket.iter().position(|(idx, _)| *idx == cur) {
+                return bucket.remove(pos);
+            }
+        }
+        if let Some(pos) = bucket.iter().position(|(idx, _)| *idx >= cur) {
+            return bucket.remove(pos);
+        }
+    }
+    bucket.pop_front()
+}
+
+/// Restores the pre-shuffle order from compact `original_ids` when the user turns Shuffle off,
+/// reconstructing tracks via `HashMap<u64, VecDeque<(usize, Track)>>` so legitimate duplicate
+/// track IDs preserve their ID sequence and multiplicity, keeping the active track selected
+/// (prepending an unmatched active track before the saved playlist so `RepeatMode::Off`
+/// continues through it), skipping already-consumed non-snapshot entries before
+/// `current_index`, and preserving any remaining manually queued Up-Next tracks right after
+/// the active track.
+///
+/// Note: Because the snapshot stores compact track IDs (`Vec<u64>`), duplicate occurrences of
+/// the same SoundCloud `track.id` preserve ID order and multiplicity rather than distinct
+/// per-slot synthetic metadata.
 ///
 /// Returns `(restored_queue, restored_index, restored_manual_count)`.
 pub fn restore_pre_shuffle_queue(
     current_queue: &[Track],
     current_index: Option<usize>,
     manual_count: usize,
-    mut original_queue: Vec<Track>,
+    original_ids: Vec<u64>,
 ) -> (Vec<Track>, Option<usize>, usize) {
-    if original_queue.is_empty() {
+    if original_ids.is_empty() {
         let clamped_idx = current_index.filter(|&i| i < current_queue.len());
         let clamped_m = clamp_manual_count(current_queue.len(), clamped_idx, manual_count);
         return (current_queue.to_vec(), clamped_idx, clamped_m);
     }
 
-    let active_track = current_index.and_then(|i| current_queue.get(i)).cloned();
-    let preserved_manual = extract_manual_tracks(current_queue, current_index, manual_count);
+    let valid_current_idx = current_index.filter(|&i| i < current_queue.len());
+    let manual = manual_queue_range(current_queue.len(), valid_current_idx, manual_count);
+    let active_id = valid_current_idx.map(|i| current_queue[i].id);
+    let preserved_manual = extract_manual_tracks(current_queue, valid_current_idx, manual_count);
 
-    let restored_idx = if let Some(ref active) = active_track {
-        if let Some(pos) = original_queue.iter().position(|t| t.id == active.id) {
-            Some(pos)
-        } else {
-            original_queue.insert(0, active.clone());
-            Some(0)
+    // Bucket all non-manual tracks in `current_queue` by ID together with their live position
+    // so duplicate IDs stay intact while fallback restoration can skip already-played entries
+    // (`idx < valid_current_idx`) without resurrecting consumed manual tracks.
+    let non_manual_len = current_queue.len().saturating_sub(manual.len());
+    let mut pool: HashMap<u64, VecDeque<(usize, Track)>> = HashMap::with_capacity(non_manual_len);
+    let mut unconsumed_fallback_order: Vec<(usize, u64)> = Vec::new();
+    for (idx, track) in current_queue.iter().enumerate() {
+        if !manual.contains(&idx) {
+            if valid_current_idx.is_none_or(|cur| idx > cur) {
+                unconsumed_fallback_order.push((idx, track.id));
+            }
+            pool.entry(track.id)
+                .or_default()
+                .push_back((idx, track.clone()));
         }
-    } else {
-        None
-    };
+    }
+
+    let mut restored: Vec<Track> = Vec::with_capacity(current_queue.len());
+    let mut restored_idx: Option<usize> = None;
+
+    for id in original_ids {
+        let prefer_active = restored_idx.is_none() && active_id == Some(id);
+        let popped = pop_preferred_snapshot_copy(&mut pool, id, valid_current_idx, prefer_active);
+
+        if let Some((live_idx, track)) = popped {
+            if restored_idx.is_none() && valid_current_idx == Some(live_idx) {
+                restored_idx = Some(restored.len());
+            }
+            restored.push(track);
+        }
+    }
+
+    // If the currently playing track wasn't in `original_ids` (e.g. a manually queued track
+    // that became active during Shuffle), prepend it at index 0 before the saved playlist so
+    // `RepeatMode::Off` continues naturally through the restored playlist.
+    if restored_idx.is_none() {
+        if let Some((_, active_track)) = valid_current_idx
+            .and_then(|cur| pop_by_live_index(&mut pool, current_queue[cur].id, cur))
+        {
+            restored.insert(0, active_track);
+            restored_idx = Some(0);
+        }
+    }
+
+    // Preserve any unconsumed non-manual tracks added strictly after `current_index` outside
+    // `original_ids` (matching by live position so played tracks before `current_index` are
+    // never resurrected).
+    for (live_idx, id) in unconsumed_fallback_order {
+        if let Some((_, track)) = pop_by_live_index(&mut pool, id, live_idx) {
+            restored.push(track);
+        }
+    }
 
     let restored_manual = if preserved_manual.is_empty() {
         0
     } else {
-        // Keep manually queued Up-Next tracks immediately after the restored active track
-        // without deduplicating legitimate duplicate playlist entries.
-        let insert_at = restored_idx.map_or(0, |i| i.saturating_add(1)).min(original_queue.len());
+        let insert_at = restored_idx
+            .map_or(0, |i| i.saturating_add(1))
+            .min(restored.len());
         let len = preserved_manual.len();
-        original_queue.splice(insert_at..insert_at, preserved_manual);
-        clamp_manual_count(original_queue.len(), restored_idx, len)
+        restored.splice(insert_at..insert_at, preserved_manual);
+        clamp_manual_count(restored.len(), restored_idx, len)
     };
 
-    (original_queue, restored_idx, restored_manual)
+    (restored, restored_idx, restored_manual)
 }
 
 #[cfg(test)]
@@ -423,21 +512,58 @@ mod tests {
 
     #[test]
     fn restore_pre_shuffle_queue_keeps_active_track_and_manual_region() {
-        let orig = vec![track(1), track(2), track(3), track(4)];
+        let orig_ids = vec![1, 2, 3, 4];
         // Suppose track 3 is now playing at index 0, with manual track 99 queued next.
         let shuffled = vec![track(3), track(99), track(1), track(4), track(2)];
         let (restored, idx, manual) =
-            restore_pre_shuffle_queue(&shuffled, Some(0), 1, orig.clone());
+            restore_pre_shuffle_queue(&shuffled, Some(0), 1, orig_ids.clone());
         assert_eq!(idx, Some(2));
         assert_eq!(manual, 1);
         assert_eq!(ids(&restored), vec![1, 2, 3, 99, 4]);
 
-        // If the active track wasn't in the original queue, prepend it cleanly.
-        let foreign = vec![track(77), track(1), track(2)];
-        let (restored2, idx2, manual2) = restore_pre_shuffle_queue(&foreign, Some(0), 0, orig);
+        // If the active track wasn't in the original ID snapshot, prepend it before the saved
+        // playlist (with any remaining manual tracks right after it) so Repeat Off continues.
+        let foreign = vec![track(77), track(88), track(1), track(2), track(3), track(4)];
+        let (restored2, idx2, manual2) = restore_pre_shuffle_queue(&foreign, Some(0), 1, orig_ids);
         assert_eq!(idx2, Some(0));
-        assert_eq!(manual2, 0);
-        assert_eq!(ids(&restored2), vec![77, 1, 2, 3, 4]);
+        assert_eq!(manual2, 1);
+        assert_eq!(ids(&restored2), vec![77, 88, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn restore_pre_shuffle_queue_skips_already_played_non_snapshot_entries() {
+        // Track 99 was a manual track that already played before active track 2 (index 2).
+        let live = vec![track(1), track(99), track(2)];
+        let (restored, idx, manual) = restore_pre_shuffle_queue(&live, Some(2), 0, vec![1, 2]);
+        assert_eq!(idx, Some(1));
+        assert_eq!(manual, 0);
+        assert_eq!(ids(&restored), vec![1, 2]);
+
+        // Even if the consumed entry shares an ID with the active track, skip the consumed
+        // copy and keep the active copy matched inside the original snapshot.
+        let dup_consumed = vec![track(10), track(20), track(10)];
+        let (restored_dup, idx_dup, manual_dup) =
+            restore_pre_shuffle_queue(&dup_consumed, Some(2), 0, vec![10, 20]);
+        assert_eq!(idx_dup, Some(0));
+        assert_eq!(manual_dup, 0);
+        assert_eq!(ids(&restored_dup), vec![10, 20]);
+
+        // Consumed manual copy before active + pending playlist copy after active with the
+        // same ID: snapshot slot must claim the pending copy so fallback does not duplicate it.
+        let manual_and_pending = vec![track(1), track(2), track(3), track(2)];
+        let (restored_mp, idx_mp, manual_mp) =
+            restore_pre_shuffle_queue(&manual_and_pending, Some(2), 0, vec![1, 2, 3]);
+        assert_eq!(idx_mp, Some(2));
+        assert_eq!(manual_mp, 0);
+        assert_eq!(ids(&restored_mp), vec![1, 2, 3]);
+
+        // Unconsumed late additions strictly after active index are still preserved.
+        let with_late = vec![track(2), track(1), track(88)];
+        let (restored_late, idx_late, manual_late) =
+            restore_pre_shuffle_queue(&with_late, Some(0), 0, vec![1, 2]);
+        assert_eq!(idx_late, Some(1));
+        assert_eq!(manual_late, 0);
+        assert_eq!(ids(&restored_late), vec![1, 2, 88]);
     }
 
     #[test]
@@ -445,7 +571,7 @@ mod tests {
         // Queue [A(1), M1(99), B(2), A(1), C(3)], active=0, manual=1
         let pre = vec![track(1), track(99), track(2), track(1), track(3)];
         let mut snap = capture_pre_shuffle_queue(&pre, Some(0), 1);
-        assert_eq!(ids(&snap), vec![1, 2, 1, 3]);
+        assert_eq!(snap, vec![1, 2, 1, 3]);
 
         // After shuffling tail to [A(1), M1(99), C(3), A(1), B(2)] and removing B(2):
         remove_from_pre_shuffle_snapshot(&mut snap, 2);
@@ -455,5 +581,24 @@ mod tests {
         assert_eq!(idx, Some(0));
         assert_eq!(manual, 1);
         assert_eq!(ids(&restored), vec![1, 99, 1, 3]);
+    }
+
+    #[test]
+    fn restore_pre_shuffle_queue_preserves_duplicate_track_id_sequence() {
+        let pre = vec![track(10), track(20), track(10), track(30)];
+        let snap = capture_pre_shuffle_queue(&pre, Some(0), 0);
+        assert_eq!(snap, vec![10, 20, 10, 30]);
+
+        // Reversed/reordered live queue holding two copies of track 10 still restores the
+        // exact ID sequence and multiplicity without losing either occurrence.
+        let mut copy_a = track(10);
+        copy_a.title = "Copy A".to_string();
+        let mut copy_b = track(10);
+        copy_b.title = "Copy B".to_string();
+        let shuffled = vec![track(20), copy_b, track(30), copy_a];
+        let (restored, idx, manual) = restore_pre_shuffle_queue(&shuffled, Some(0), 0, snap);
+        assert_eq!(idx, Some(1));
+        assert_eq!(manual, 0);
+        assert_eq!(ids(&restored), vec![10, 20, 10, 30]);
     }
 }

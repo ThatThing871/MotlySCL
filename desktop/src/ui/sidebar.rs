@@ -46,6 +46,8 @@ pub struct SidebarProps<'a> {
     pub dominant_tint: Color32,
     pub opacity_mul: f32,
     pub frameless: bool,
+    pub player_bar_dock: Rect,
+    pub any_modal_open: bool,
     pub enable_discover: bool,
     pub enable_following_feed: bool,
     pub available_update: Option<&'a UpdateInfo>,
@@ -106,7 +108,11 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
     } else {
         egui::Order::Middle
     };
-    let glass_pass = if is_overlay_expanded {
+    // Reuse Middle glass FBO for expanded Sidebar when no modal scrim is open and the
+    // Sidebar does not intersect the Player Bar (eliminates a redundant fullscreen blit +
+    // 3 Dual Kawase blur passes per frame without regressing Popover/Drawer/Modal refraction).
+    let reuse_middle = !props.any_modal_open && !glass_rect.intersects(props.player_bar_dock);
+    let glass_pass = if is_overlay_expanded && !reuse_middle {
         crate::ui::glass_gl::GlassPass::Foreground
     } else {
         crate::ui::glass_gl::GlassPass::Middle

@@ -288,7 +288,12 @@ impl DynamicBackdrop {
 
 #[inline]
 fn blob_weight(dx: f32, dy: f32, radius: f32) -> f32 {
-    let dist = (dx * dx + dy * dy).sqrt() / radius;
+    let d2 = dx * dx + dy * dy;
+    let r2 = radius * radius;
+    if d2 >= r2 || r2 <= 0.0 {
+        return 0.0;
+    }
+    let dist = d2.sqrt() / radius;
     let falloff = (1.0 - dist).clamp(0.0, 1.0);
     // Smooth quartic bell matches radial-gradient(0%, 38%, 72%, 100%)
     let s = falloff * falloff * (3.0 - 2.0 * falloff);
