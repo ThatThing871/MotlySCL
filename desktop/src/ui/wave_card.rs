@@ -39,6 +39,185 @@ use crate::ui::widgets::{
 };
 use crate::waveform::{fallback_waveform_bars, WaveformCache, WAVEFORM_BARS};
 
+const WAVE_TARGET_PITCH_PX: f32 = 3.0;
+const WAVE_MIN_VISIBLE_BARS: usize = 48;
+const FINE_SCRUB_MIN_DURATION_MS: u64 = 10 * 60 * 1000;
+const MAX_SEEK_FRACTION: f32 = 0.995;
+const WAVE_SCRUB_SLOT_KEY: &str = "motly_wave_active_scrub";
+
+/// Single global temp slot storing the currently dragged wave card (0 bytes leaked across
+/// virtualized lists because only one pointer drag can be active at once and it is removed
+/// immediately on release, tab leave, layout switch, or sleep).
+#[derive(Clone, Copy, Debug)]
+struct ActiveWaveScrub {
+    widget_id: egui::Id,
+    current_frac: f32,
+    last_x: f32,
+    speed_divisor: f32,
+}
+
+impl Default for ActiveWaveScrub {
+    fn default() -> Self {
+        Self {
+            widget_id: egui::Id::NULL,
+            current_frac: 0.0,
+            last_x: 0.0,
+            speed_divisor: 1.0,
+        }
+    }
+}
+
+/// Returns `true` only for a genuine primary-button release on a focused window (never
+/// committing a scrub aborted by Escape, focus loss, or an in-flight drag).
+pub(crate) const fn should_commit_wave_scrub(
+    window_focused: bool,
+    escape_pressed: bool,
+    primary_down: bool,
+) -> bool {
+    window_focused && !escape_pressed && !primary_down
+}
+
+/// Updates an active drag-scrub session for pointer position `pos` (shared between
+/// continuous `dragged()` frames and the final release frame on `drag_stopped()`).
+fn step_wave_scrub(
+    scrub: &mut ActiveWaveScrub,
+    pos: egui::Pos2,
+    wave_r: Rect,
+    duration_ms: u64,
+    shift_held: bool,
+) {
+    let vertical_offset = if pos.y < wave_r.top() {
+        wave_r.top() - pos.y
+    } else if pos.y > wave_r.bottom() {
+        pos.y - wave_r.bottom()
+    } else {
+        0.0
+    };
+    let divisor = fine_scrub_speed_divisor(duration_ms, vertical_offset, shift_held);
+    let dx = pos.x - scrub.last_x;
+    scrub.current_frac = advance_wave_scrub_frac(scrub.current_frac, dx, wave_r.width(), divisor);
+    scrub.last_x = pos.x;
+    scrub.speed_divisor = divisor;
+}
+
+/// Clears any lingering wave drag-scrub state from `egui` temp memory (called on tab leave,
+/// layout change, playlist/profile close, logout, and sleep).
+pub fn clear_active_scrub(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_temp::<ActiveWaveScrub>(egui::Id::new(WAVE_SCRUB_SLOT_KEY)));
+}
+
+/// Computes an adaptive SoundCloud-Web bar count (~1 bar per 3 px: ~2 px bar + ~1 px gap)
+/// clamped to `[48, WAVEFORM_BARS]` with zero per-frame allocations.
+pub(crate) fn compute_visible_bar_count(width_px: f32) -> usize {
+    if !width_px.is_finite() || width_px <= 0.0 {
+        return WAVE_MIN_VISIBLE_BARS;
+    }
+    ((width_px / WAVE_TARGET_PITCH_PX).floor() as usize).clamp(WAVE_MIN_VISIBLE_BARS, WAVEFORM_BARS)
+}
+
+/// Resamples a single displayed bar directly from the `256`-bar cache slice (0 heap allocations)
+/// using a fast integer 65% mean + 35% peak blend so shrinking cards keep crisp contrast.
+pub(crate) fn sample_waveform_bar(
+    bars: &[u8; WAVEFORM_BARS],
+    bar_idx: usize,
+    visible_bars: usize,
+) -> u8 {
+    if visible_bars == 0 || visible_bars >= WAVEFORM_BARS {
+        return bars[bar_idx.min(WAVEFORM_BARS - 1)];
+    }
+    let clamped_idx = bar_idx.min(visible_bars - 1);
+    let start = ((clamped_idx * WAVEFORM_BARS) / visible_bars).min(WAVEFORM_BARS - 1);
+    let end = (((clamped_idx + 1) * WAVEFORM_BARS) / visible_bars)
+        .max(start + 1)
+        .min(WAVEFORM_BARS);
+    let mut sum = 0u32;
+    let mut peak = 0u32;
+    let mut count = 0u32;
+    for &v in &bars[start..end] {
+        let vu = u32::from(v);
+        sum += vu;
+        if vu > peak {
+            peak = vu;
+        }
+        count += 1;
+    }
+    if count <= 1 {
+        peak as u8
+    } else {
+        let mean = sum / count;
+        ((mean * 65 + peak * 35) / 100).min(255) as u8
+    }
+}
+
+/// Returns the fine-scrub speed divisor (`1.0`, `2.0`, `4.0`, or `8.0`) while dragging on a
+/// waveform. Only activates for long tracks (`> 10 min`) when dragging vertically away from
+/// the waveform bar or holding `Shift`, keeping short tracks strictly 1:1.
+pub(crate) fn fine_scrub_speed_divisor(
+    duration_ms: u64,
+    vertical_offset_px: f32,
+    shift_held: bool,
+) -> f32 {
+    if duration_ms <= FINE_SCRUB_MIN_DURATION_MS {
+        return 1.0;
+    }
+    let offset = if vertical_offset_px.is_finite() {
+        vertical_offset_px.max(0.0)
+    } else {
+        0.0
+    };
+    let by_offset: f32 = if offset >= 136.0 {
+        8.0
+    } else if offset >= 72.0 {
+        4.0
+    } else if offset >= 24.0 {
+        2.0
+    } else {
+        1.0
+    };
+    if shift_held {
+        by_offset.max(4.0)
+    } else {
+        by_offset
+    }
+}
+
+/// Advances the preview scrub fraction from horizontal pointer motion scaled by `speed_divisor`,
+/// clamped cleanly into `[0.0, MAX_SEEK_FRACTION]`.
+pub(crate) fn advance_wave_scrub_frac(
+    current_frac: f32,
+    delta_x: f32,
+    wave_width: f32,
+    speed_divisor: f32,
+) -> f32 {
+    let base = if current_frac.is_finite() {
+        current_frac.clamp(0.0, MAX_SEEK_FRACTION)
+    } else {
+        0.0
+    };
+    if !delta_x.is_finite() || !wave_width.is_finite() || wave_width <= 0.0 {
+        return base;
+    }
+    let div = if speed_divisor.is_finite() {
+        speed_divisor.max(1.0)
+    } else {
+        1.0
+    };
+    (base + (delta_x / wave_width) / div).clamp(0.0, MAX_SEEK_FRACTION)
+}
+
+pub(crate) fn format_wave_scrub_label(secs: f64, speed_divisor: f32) -> String {
+    let ts = format_duration_secs(secs);
+    if speed_divisor >= 7.5 {
+        format!("{ts} · 1/8x")
+    } else if speed_divisor >= 3.5 {
+        format!("{ts} · 1/4x")
+    } else if speed_divisor >= 1.5 {
+        format!("{ts} · 1/2x")
+    } else {
+        ts
+    }
+}
+
 pub const WAVE_ROW_H: f32 = 156.0;
 pub const WAVE_ROW_GAP: f32 = 10.0;
 const WAVE_VIEWPORT_BUFFER_Y: f32 = 240.0;
@@ -255,14 +434,91 @@ pub fn track_wave_card(
             title_max_w,
         );
 
-        // ── Middle Row: Interactive 96-bar SoundCloud Waveform ──────────────────
+        // ── Middle Row: Interactive High-Density SoundCloud Waveform + Fine-Scrub ──
         let wave_r = Rect::from_min_size(
             pos2(content_left, top_y + 44.0),
             vec2(content_w, 56.0),
         );
+        let wave_id = id.with("wwave");
         let wave_resp = ui
-            .interact(wave_r, id.with("wwave"), Sense::click())
+            .interact(wave_r, wave_id, Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::PointingHand);
+
+        let (shift_held, escape_pressed, window_focused, primary_down) = ui.input(|i| {
+            (
+                i.modifiers.shift,
+                i.key_pressed(egui::Key::Escape),
+                i.viewport().focused.unwrap_or(true),
+                i.pointer.primary_down(),
+            )
+        });
+
+        let scrub_slot_id = egui::Id::new(WAVE_SCRUB_SLOT_KEY);
+        let mut active_scrub = ui
+            .ctx()
+            .data(|d| d.get_temp::<ActiveWaveScrub>(scrub_slot_id))
+            .filter(|s| s.widget_id == wave_id);
+
+        if !window_focused || escape_pressed {
+            if active_scrub.is_some() {
+                active_scrub = None;
+                clear_active_scrub(ui.ctx());
+            }
+        } else if wave_resp.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(pos) = wave_resp
+                .interact_pointer_pos()
+                .or_else(|| ui.ctx().pointer_interact_pos())
+            {
+                let start_frac = if wave_r.width() > 0.0 {
+                    ((pos.x - wave_r.left()) / wave_r.width()).clamp(0.0, MAX_SEEK_FRACTION)
+                } else {
+                    0.0
+                };
+                let scrub = ActiveWaveScrub {
+                    widget_id: wave_id,
+                    current_frac: start_frac,
+                    last_x: pos.x,
+                    speed_divisor: 1.0,
+                };
+                active_scrub = Some(scrub);
+                ui.ctx().data_mut(|d| d.insert_temp(scrub_slot_id, scrub));
+            }
+        }
+
+        let primary_dragged = wave_resp.dragged_by(egui::PointerButton::Primary);
+        if window_focused && !escape_pressed && primary_dragged {
+            if let Some(mut scrub) = active_scrub {
+                if let Some(pos) = wave_resp
+                    .interact_pointer_pos()
+                    .or_else(|| ui.ctx().pointer_interact_pos())
+                {
+                    step_wave_scrub(&mut scrub, pos, wave_r, track.duration_ms, shift_held);
+                    active_scrub = Some(scrub);
+                    ui.ctx().data_mut(|d| d.insert_temp(scrub_slot_id, scrub));
+                }
+            }
+        }
+
+        let mut scrub_commit_frac: Option<f32> = None;
+        if wave_resp.drag_stopped_by(egui::PointerButton::Primary) {
+            if let Some(mut scrub) = active_scrub.take() {
+                if should_commit_wave_scrub(window_focused, escape_pressed, primary_down) {
+                    if let Some(pos) = wave_resp
+                        .interact_pointer_pos()
+                        .or_else(|| ui.ctx().pointer_interact_pos())
+                    {
+                        step_wave_scrub(&mut scrub, pos, wave_r, track.duration_ms, shift_held);
+                    }
+                    scrub_commit_frac = Some(scrub.current_frac);
+                }
+            }
+            clear_active_scrub(ui.ctx());
+        } else if active_scrub.is_some() && !primary_dragged && !primary_down {
+            // Interrupted drags (e.g. card scrolled offscreen or another widget stole the
+            // pointer) intentionally cancel without seeking so playback never jumps unexpectedly.
+            active_scrub = None;
+            clear_active_scrub(ui.ctx());
+        }
 
         let real_bars = waveform.get_or_request(ui.ctx(), track.id, track.waveform_url.as_deref());
         let fallback;
@@ -275,21 +531,31 @@ pub fn track_wave_card(
         };
 
         let dur_secs = (track.duration_ms as f64) / 1000.0;
-        let played_frac = if is_current && dur_secs > 0.0 {
+        // Keep the released scrub position rendered on the commit frame so the waveform bar
+        // never snaps back to the old playback position before the seek action is applied.
+        let preview_frac = active_scrub.map(|s| s.current_frac).or(scrub_commit_frac);
+        let played_frac = if let Some(frac) = preview_frac {
+            frac
+        } else if is_current && dur_secs > 0.0 {
             (active_pos_secs / dur_secs).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
-        let hover_frac = wave_resp
-            .hover_pos()
-            .filter(|p| wave_r.contains(*p))
-            .map(|p| ((p.x - wave_r.left()) / wave_r.width()).clamp(0.0, 1.0));
+        let hover_frac = if preview_frac.is_some() {
+            None
+        } else {
+            wave_resp
+                .hover_pos()
+                .filter(|p| wave_r.contains(*p))
+                .map(|p| ((p.x - wave_r.left()) / wave_r.width()).clamp(0.0, 1.0))
+        };
 
         let baseline_y = wave_r.top() + wave_r.height() * 0.68;
         let max_up = (baseline_y - wave_r.top() - 2.0).max(8.0);
         let max_down = (wave_r.bottom() - baseline_y - 2.0).max(4.0);
-        let step_w = wave_r.width() / WAVEFORM_BARS as f32;
-        let bar_w = (step_w * 0.68).clamp(1.5, 4.5);
+        let visible_bars = compute_visible_bar_count(wave_r.width());
+        let step_w = wave_r.width() / visible_bars as f32;
+        let bar_w = (step_w * 0.67).clamp(1.5, 2.8);
 
         let base_alpha = if is_real { 1.0 } else { 0.68 };
         let played_top_col = accent;
@@ -299,13 +565,15 @@ pub fn track_wave_card(
         let idle_top_col = glass(0.46 * base_alpha);
         let idle_bot_col = glass(0.18 * base_alpha);
 
+        let show_progress = is_current || preview_frac.is_some();
         let painter = ui.painter();
-        for (i, &val) in bars.iter().enumerate() {
+        for i in 0..visible_bars {
+            let val = sample_waveform_bar(bars, i, visible_bars);
             let amp = (val as f32 / 255.0).clamp(0.07, 1.0);
-            let frac = (i as f32 + 0.5) / WAVEFORM_BARS as f32;
+            let frac = (i as f32 + 0.5) / visible_bars as f32;
             let x = wave_r.left() + i as f32 * step_w;
 
-            let is_played = is_current && frac <= played_frac;
+            let is_played = show_progress && frac <= played_frac;
             let is_hovered_bar = hover_frac.is_some_and(|hf| frac <= hf);
 
             let (top_col, bot_col) = if is_played {
@@ -330,32 +598,47 @@ pub fn track_wave_card(
             );
         }
 
-        // Hover vertical cursor line & floating timestamp pill
-        if let Some(hf) = hover_frac {
-            let hx = wave_r.left() + hf * wave_r.width();
-            painter.line_segment(
-                [pos2(hx, wave_r.top()), pos2(hx, wave_r.bottom())],
-                Stroke::new(1.0_f32, with_alpha(Color32::WHITE, 0.45)),
-            );
+        // Active drag-scrub or hover vertical cursor line & floating timestamp pill
+        let cursor_preview = active_scrub
+            .map(|s| (s.current_frac, s.speed_divisor, true))
+            .or_else(|| hover_frac.map(|hf| (hf, 1.0, false)));
+        if let Some((cf, speed_div, is_dragging)) = cursor_preview {
+            let cx = wave_r.left() + cf * wave_r.width();
+            let line_stroke = if is_dragging {
+                Stroke::new(1.5_f32, with_alpha(accent, 0.92))
+            } else {
+                Stroke::new(1.0_f32, with_alpha(Color32::WHITE, 0.45))
+            };
+            painter.line_segment([pos2(cx, wave_r.top()), pos2(cx, wave_r.bottom())], line_stroke);
             if dur_secs > 0.0 {
-                let tip_txt = format_duration_secs(dur_secs * f64::from(hf));
-                let tg = painter.layout_no_wrap(tip_txt, bold(10.0), Color32::WHITE);
+                let tip_txt = format_wave_scrub_label(dur_secs * f64::from(cf), speed_div);
+                let tip_col = if is_dragging && speed_div > 1.0 {
+                    lerp_color(accent, Color32::WHITE, 0.45)
+                } else {
+                    Color32::WHITE
+                };
+                let tg = painter.layout_no_wrap(tip_txt, bold(10.0), tip_col);
                 let pill_w = tg.size().x + 10.0;
                 let max_x = wave_r.right() - pill_w;
                 let pill_x = if wave_r.left() <= max_x {
-                    (hx - pill_w * 0.5).clamp(wave_r.left(), max_x)
+                    (cx - pill_w * 0.5).clamp(wave_r.left(), max_x)
                 } else {
                     wave_r.left()
                 };
                 let pill_r = Rect::from_min_size(pos2(pill_x, wave_r.top() - 2.0), vec2(pill_w, 16.0));
-                painter.rect_filled(pill_r, CornerRadius::same(4), shade(0.84));
-                painter.galley(pill_r.center() - tg.size() * 0.5, tg, Color32::WHITE);
+                painter.rect_filled(pill_r, CornerRadius::same(4), shade(0.86));
+                painter.galley(pill_r.center() - tg.size() * 0.5, tg, tip_col);
             }
         }
 
         // Elapsed badge (left of baseline when current) & total duration badge (right of baseline)
-        if is_current && active_pos_secs > 0.0 {
-            let cur_txt = format_duration_secs(active_pos_secs);
+        let shown_elapsed = if let Some(frac) = preview_frac {
+            dur_secs * f64::from(frac)
+        } else {
+            active_pos_secs
+        };
+        if (is_current || preview_frac.is_some()) && shown_elapsed > 0.0 {
+            let cur_txt = format_duration_secs(shown_elapsed);
             let cg = painter.layout_no_wrap(cur_txt, bold(10.0), accent);
             let badge_r = Rect::from_min_size(
                 pos2(wave_r.left(), baseline_y - 16.0),
@@ -376,9 +659,19 @@ pub fn track_wave_card(
             painter.galley(badge_r.center() - dg.size() * 0.5, dg, Color32::WHITE);
         }
 
-        if wave_resp.clicked() {
+        if active_scrub.is_some() || primary_dragged {
+            child_clicked = true;
+        }
+        if let Some(frac) = scrub_commit_frac {
+            if track.duration_ms > 0 {
+                act.seek_fraction = Some(frac);
+            } else {
+                act.play = true;
+            }
+            child_clicked = true;
+        } else if wave_resp.clicked() && wave_r.width() > 0.0 {
             if let Some(pos) = wave_resp.interact_pointer_pos() {
-                let frac = ((pos.x - wave_r.left()) / wave_r.width()).clamp(0.0, 0.995);
+                let frac = ((pos.x - wave_r.left()) / wave_r.width()).clamp(0.0, MAX_SEEK_FRACTION);
                 if track.duration_ms > 0 {
                     act.seek_fraction = Some(frac);
                 } else {
@@ -689,5 +982,111 @@ where
         hit,
         load_more_clicked,
         near_bottom,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_bar_count_adapts_to_width_and_clamps_to_buffer_bounds() {
+        assert_eq!(compute_visible_bar_count(0.0), WAVE_MIN_VISIBLE_BARS);
+        assert_eq!(compute_visible_bar_count(-50.0), WAVE_MIN_VISIBLE_BARS);
+        assert_eq!(compute_visible_bar_count(f32::NAN), WAVE_MIN_VISIBLE_BARS);
+        assert_eq!(compute_visible_bar_count(100.0), WAVE_MIN_VISIBLE_BARS);
+        assert_eq!(compute_visible_bar_count(300.0), 100);
+        assert_eq!(compute_visible_bar_count(660.0), 220);
+        assert_eq!(compute_visible_bar_count(1200.0), WAVEFORM_BARS);
+    }
+
+    #[test]
+    fn sample_waveform_bar_preserves_contrast_without_allocations() {
+        let mut bars = [20u8; WAVEFORM_BARS];
+        bars[128] = 250;
+        assert_eq!(sample_waveform_bar(&bars, 128, WAVEFORM_BARS), 250);
+        assert_eq!(sample_waveform_bar(&bars, 0, 128), 20);
+        // At half density (128 bars), index 64 blends slots 128 (250) and 129 (20):
+        // mean = 135, peak = 250 -> (135*65 + 250*35)/100 = 175.
+        assert_eq!(sample_waveform_bar(&bars, 64, 128), 175);
+    }
+
+    #[test]
+    fn fine_scrub_divisor_scales_only_for_tracks_over_10_minutes_and_shift() {
+        // Short track (<= 10 min): always 1:1 even when dragged vertically or with Shift.
+        assert_eq!(fine_scrub_speed_divisor(5 * 60 * 1000, 160.0, true), 1.0);
+        assert_eq!(
+            fine_scrub_speed_divisor(FINE_SCRUB_MIN_DURATION_MS, 160.0, true),
+            1.0
+        );
+
+        // Long track (> 10 min): smooth 1x -> 2x -> 4x -> 8x ladder by vertical offset.
+        let long_ms = 60 * 60 * 1000;
+        assert_eq!(fine_scrub_speed_divisor(long_ms, 0.0, false), 1.0);
+        assert_eq!(fine_scrub_speed_divisor(long_ms, 23.9, false), 1.0);
+        assert_eq!(fine_scrub_speed_divisor(long_ms, 24.0, false), 2.0);
+        assert_eq!(fine_scrub_speed_divisor(long_ms, 72.0, false), 4.0);
+        assert_eq!(fine_scrub_speed_divisor(long_ms, 136.0, false), 8.0);
+        assert_eq!(fine_scrub_speed_divisor(long_ms, f32::NAN, false), 1.0);
+
+        // Shift guarantees at least 1/4x precision, while deep vertical pull still reaches 1/8x.
+        assert_eq!(fine_scrub_speed_divisor(long_ms, 0.0, true), 4.0);
+        assert_eq!(fine_scrub_speed_divisor(long_ms, 30.0, true), 4.0);
+        assert_eq!(fine_scrub_speed_divisor(long_ms, 150.0, true), 8.0);
+    }
+
+    #[test]
+    fn advance_wave_scrub_frac_applies_fine_divisor_and_clamps_safely() {
+        // 1:1 drag: +100px across 500px width advances by +0.2.
+        let f1 = advance_wave_scrub_frac(0.3, 100.0, 500.0, 1.0);
+        assert!((f1 - 0.5).abs() < 1e-6);
+
+        // 1/4x fine scrub: +100px across 500px advances by +0.05.
+        let f4 = advance_wave_scrub_frac(0.3, 100.0, 500.0, 4.0);
+        assert!((f4 - 0.35).abs() < 1e-6);
+
+        // 1/8x fine scrub backwards: -80px across 400px moves by -0.025.
+        let f8 = advance_wave_scrub_frac(0.5, -80.0, 400.0, 8.0);
+        assert!((f8 - 0.475).abs() < 1e-6);
+
+        // Clamps safely to [0.0, MAX_SEEK_FRACTION] and survives degenerate inputs.
+        assert_eq!(
+            advance_wave_scrub_frac(0.95, 500.0, 500.0, 1.0),
+            MAX_SEEK_FRACTION
+        );
+        assert_eq!(advance_wave_scrub_frac(0.05, -500.0, 500.0, 1.0), 0.0);
+        assert_eq!(advance_wave_scrub_frac(0.4, f32::NAN, 500.0, 2.0), 0.4);
+        assert_eq!(advance_wave_scrub_frac(0.4, 50.0, 0.0, 2.0), 0.4);
+    }
+
+    #[test]
+    fn format_wave_scrub_label_and_clear_active_scrub_behave_cleanly() {
+        assert_eq!(format_wave_scrub_label(125.0, 1.0), "2:05");
+        assert_eq!(format_wave_scrub_label(125.0, 2.0), "2:05 · 1/2x");
+        assert_eq!(format_wave_scrub_label(125.0, 4.0), "2:05 · 1/4x");
+        assert_eq!(format_wave_scrub_label(125.0, 8.0), "2:05 · 1/8x");
+
+        let ctx = egui::Context::default();
+        let slot_id = egui::Id::new(WAVE_SCRUB_SLOT_KEY);
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                slot_id,
+                ActiveWaveScrub {
+                    widget_id: egui::Id::new("w1"),
+                    current_frac: 0.42,
+                    last_x: 120.0,
+                    speed_divisor: 4.0,
+                },
+            )
+        });
+        assert!(ctx.data(|d| d.get_temp::<ActiveWaveScrub>(slot_id)).is_some());
+        clear_active_scrub(&ctx);
+        assert!(ctx.data(|d| d.get_temp::<ActiveWaveScrub>(slot_id)).is_none());
+
+        // Only a focused, non-Escape primary-button release commits a scrub seek.
+        assert!(should_commit_wave_scrub(true, false, false));
+        assert!(!should_commit_wave_scrub(false, false, false));
+        assert!(!should_commit_wave_scrub(true, true, false));
+        assert!(!should_commit_wave_scrub(true, false, true));
     }
 }

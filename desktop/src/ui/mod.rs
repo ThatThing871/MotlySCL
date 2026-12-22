@@ -1186,6 +1186,7 @@ impl MotlyApp {
                 freed_heavy = true;
             }
             self.waveform.clear();
+            wave_card::clear_active_scrub(&self.egui_ctx);
         }
         if plan.clear_discover {
             self.clear_discover_state();
@@ -1357,6 +1358,7 @@ impl MotlyApp {
         self.output_devices.shrink_to_fit();
         self.artwork.release_gpu_textures();
         self.waveform.clear();
+        wave_card::clear_active_scrub(ctx);
         self.backdrop.release_texture();
         icons::clear_icon_cache(ctx);
         display_text::clear_wrapped_text_cache(ctx);
@@ -2157,6 +2159,9 @@ impl NativeApp for MotlyApp {
 
         let now = ctx.input(|i| i.time);
         let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if !window_focused {
+            wave_card::clear_active_scrub(ctx);
+        }
         self.drain_events(ctx);
         if self.hide_requested || self.explicit_quit_requested() {
             return;
@@ -2181,8 +2186,8 @@ impl NativeApp for MotlyApp {
         if self.artwork.drain_ready(ctx) > 0 {
             self.open_idle_trim.note_activity(Instant::now());
         }
-        if self.config.track_layout == TrackLayout::Wave {
-            self.waveform.poll(ctx);
+        if self.config.track_layout == TrackLayout::Wave && self.waveform.poll(ctx) > 0 {
+            self.open_idle_trim.note_activity(Instant::now());
         }
 
         let mut snap = self.audio.snapshot();
@@ -3015,6 +3020,7 @@ impl NativeApp for MotlyApp {
             self.artwork.set_thumb_size_px(px);
             if self.config.track_layout != TrackLayout::Wave {
                 self.waveform.clear();
+                wave_card::clear_active_scrub(ctx);
             }
             self.save_config();
         }
@@ -3203,6 +3209,8 @@ impl NativeApp for MotlyApp {
         }
         if main_action.close_playlist {
             self.selected_playlist_id = None;
+            self.waveform.clear();
+            wave_card::clear_active_scrub(ctx);
             if self.clear_cached_playlist_tracks(None) {
                 self.post_paint_trim_requested = true;
             }
@@ -3229,6 +3237,8 @@ impl NativeApp for MotlyApp {
         if main_action.profile.back {
             self.profile_view_open = false;
             self.clear_profile_state();
+            self.waveform.clear();
+            wave_card::clear_active_scrub(ctx);
             self.font_atlas_reclaim_armed = true;
             self.open_idle_trim.note_activity(Instant::now());
         }
@@ -4071,10 +4081,15 @@ impl NativeApp for MotlyApp {
         if self.active_tab != NavTab::Discover && self.discover_shelves_cache.is_some() {
             self.discover_shelves_cache = None;
         }
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            // Sweep any orphaned Wave scrub slot once visible cards finish handling release
+            // (e.g. pointer released after scrolling the dragged Wave card outside the viewport).
+            wave_card::clear_active_scrub(ctx);
+        }
         let library_lists_visible = !self.now_playing_open
             && now_playing_t <= 0.01
             && !self.miniplayer_mode
-            && self.active_tab != NavTab::Settings;
+            && (self.active_tab != NavTab::Settings || self.profile_view_open);
         if library_lists_visible {
             self.hidden_list_since = None;
             self.hidden_list_evicted = false;
@@ -4346,6 +4361,7 @@ impl MotlyApp {
             .clear();
         self.bookmarks.clear_memory();
         self.waveform.clear();
+        wave_card::clear_active_scrub(&self.egui_ctx);
         self.artwork.release_gpu_textures();
         self.artwork
             .set_thumb_size_px(match self.config.track_layout {
@@ -4443,6 +4459,7 @@ impl MotlyApp {
         // Release lightweight Wave bars & memoized Discover shelf indices immediately on
         // entering Now Playing / Settings / Miniplayer (0 flicker on return).
         self.waveform.clear();
+        wave_card::clear_active_scrub(ctx);
         self.discover_shelves_cache = None;
         if self.hidden_list_evicted {
             return;

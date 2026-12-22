@@ -266,6 +266,7 @@ impl MotlyApp {
         self.likes_native_paging_shifted = false;
         self.play_history_busy = false;
         self.waveform.clear();
+        super::wave_card::clear_active_scrub(&self.egui_ctx);
         self.clear_feed_state();
         self.clear_discover_state();
         self.playlists_busy = false;

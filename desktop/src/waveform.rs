@@ -5,9 +5,10 @@
 //!
 //! - **Zero idle overhead**: fetches strictly on demand when `TrackLayout::Wave` renders a
 //!   visible track card; `clear()` drops all entries on Tray hide / mode switch / logout.
-//! - **Tiny RAM ceiling**: 32 tracks × 96 `u8` bars ≈ **~3 KB** total RAM, lazily building a
+//! - **Tiny RAM ceiling**: 32 tracks × 256 `u8` bars = **8 KiB** total RAM, lazily building a
 //!   zero-idle-pool (`pool_max_idle_per_host(0)`), no-redirect HTTPS client backed by
 //!   `crate::api::shared_rustls_client_config()` (zero duplicate TLS root stores or idle sockets).
+//!   Zero disk I/O; raw HTTP buffers and JSON samples are dropped immediately after downsampling.
 //! - **Strict SSRF & size guard**: allows ONLY `https://wave.sndcdn.com/*.json` with no
 //!   userinfo/port and streams response chunks capped early at `256 KiB`.
 
@@ -22,8 +23,10 @@ use egui::Context;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-pub const WAVEFORM_BARS: usize = 96;
+pub const WAVEFORM_BARS: usize = 256;
 const WAVEFORM_LRU_CAPACITY: usize = 32;
+const WAVEFORM_RMS_WEIGHT: f64 = 0.65;
+const WAVEFORM_PEAK_WEIGHT: f64 = 0.35;
 const MAX_WAVEFORM_JSON_BYTES: usize = 256 * 1024;
 const MAX_WAVEFORM_URL_LEN: usize = 512;
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
@@ -79,28 +82,43 @@ pub fn is_trusted_waveform_url(raw: &str) -> bool {
         && !path.contains("..")
 }
 
-/// Downsamples raw SoundCloud waveform samples (~1800 points) to `WAVEFORM_BARS` (`96`) `u8`
-/// peaks using **max-per-bucket** aggregation so snare/kick transients stay crisp.
+/// Downsamples raw SoundCloud waveform samples (~1800 points) to `WAVEFORM_BARS` (`256`) `u8`
+/// bars using a **65% RMS + 35% peak** blend per bucket so short tracks stay punchy while
+/// long DJ sets (30–120 min) preserve clear intro / breakdown / drop dynamic contrast.
 pub fn downsample_waveform_samples(samples: &[f64]) -> [u8; WAVEFORM_BARS] {
-    let mut peaks = [0.0_f64; WAVEFORM_BARS];
+    let mut levels = [0.0_f64; WAVEFORM_BARS];
     let n = samples.len();
     if n == 0 {
         return [24u8; WAVEFORM_BARS];
     }
 
     let mut global_max = 0.0_f64;
-    for (bar_idx, peak_slot) in peaks.iter_mut().enumerate() {
+    for (bar_idx, level_slot) in levels.iter_mut().enumerate() {
         let start = (bar_idx * n) / WAVEFORM_BARS;
         let end = (((bar_idx + 1) * n) / WAVEFORM_BARS).max(start + 1).min(n);
         let mut bucket_max = 0.0_f64;
+        let mut sum_sq = 0.0_f64;
+        let mut valid_count = 0usize;
         for &val in &samples[start..end] {
-            if val.is_finite() && val > bucket_max {
-                bucket_max = val;
+            if val.is_finite() && val >= 0.0 {
+                if val > bucket_max {
+                    bucket_max = val;
+                }
+                sum_sq += val * val;
+                valid_count += 1;
             }
         }
-        *peak_slot = bucket_max;
-        if bucket_max > global_max {
-            global_max = bucket_max;
+        let blended = if valid_count == 0 {
+            0.0
+        } else if valid_count == 1 {
+            bucket_max
+        } else {
+            let rms = (sum_sq / valid_count as f64).sqrt();
+            WAVEFORM_RMS_WEIGHT * rms + WAVEFORM_PEAK_WEIGHT * bucket_max
+        };
+        *level_slot = blended;
+        if blended > global_max {
+            global_max = blended;
         }
     }
 
@@ -109,8 +127,8 @@ pub fn downsample_waveform_samples(samples: &[f64]) -> [u8; WAVEFORM_BARS] {
     }
 
     let mut out = [20u8; WAVEFORM_BARS];
-    for (dst, &peak) in out.iter_mut().zip(peaks.iter()) {
-        let norm = (peak / global_max).clamp(0.0, 1.0);
+    for (dst, &level) in out.iter_mut().zip(levels.iter()) {
+        let norm = (level / global_max).clamp(0.0, 1.0);
         // Subtle perceptual lift (gamma 0.85) so mid-level passages remain readable.
         let lifted = norm.powf(0.85);
         *dst = (16.0 + lifted * 239.0).round().clamp(16.0, 255.0) as u8;
@@ -165,10 +183,10 @@ impl WaveformCache {
     ) -> Self {
         let (tx, rx) = crossbeam_channel::bounded(WAVEFORM_LRU_CAPACITY);
         Self {
-            entries: lru::LruCache::new(
+            entries: lru::LruCache::sparse(
                 NonZeroUsize::new(WAVEFORM_LRU_CAPACITY).expect("non-zero"),
             ),
-            inflight: HashSet::with_capacity(MAX_INFLIGHT_DOWNLOADS),
+            inflight: HashSet::new(),
             failed: HashMap::new(),
             tx,
             rx,
@@ -181,9 +199,10 @@ impl WaveformCache {
     }
 
     /// Drains any completed waveform fetches into the bounded LRU cache.
-    pub fn poll(&mut self, ctx: &Context) {
+    /// Returns the number of newly cached waveforms so callers can schedule deferred idle cleanup.
+    pub fn poll(&mut self, ctx: &Context) -> usize {
         let current_gen = self.fetch_gen.load(Ordering::Acquire);
-        let mut updated = false;
+        let mut inserted = 0usize;
         while let Ok(msg) = self.rx.try_recv() {
             if msg.gen != current_gen {
                 continue;
@@ -195,7 +214,7 @@ impl WaveformCache {
             if let Some(bars) = msg.bars {
                 self.failed.remove(&msg.track_id);
                 self.entries.put(msg.track_id, bars);
-                updated = true;
+                inserted = inserted.saturating_add(1);
             } else {
                 if self.failed.len() >= MAX_FAILED_CACHE {
                     self.failed.clear();
@@ -203,9 +222,10 @@ impl WaveformCache {
                 self.failed.insert(msg.track_id, Instant::now());
             }
         }
-        if updated {
+        if inserted > 0 {
             ctx.request_repaint();
         }
+        inserted
     }
 
     /// Returns cached waveform bars immediately, or schedules one bounded lazy fetch if
@@ -291,10 +311,12 @@ impl WaveformCache {
         None
     }
 
-    /// Drops all cached waveform arrays and failure state (0 bytes retained in Tray or off-Wave).
+    /// Drops all cached waveform arrays, internal LRU hash buckets, and failure state
+    /// (0 bytes retained in Tray, on tab leave, or off-Wave).
     pub fn clear(&mut self) {
         self.fetch_gen.fetch_add(1, Ordering::AcqRel);
-        self.entries.clear();
+        self.entries =
+            lru::LruCache::sparse(NonZeroUsize::new(WAVEFORM_LRU_CAPACITY).expect("non-zero"));
         self.inflight.clear();
         self.inflight.shrink_to_fit();
         self.failed.clear();
@@ -317,6 +339,7 @@ async fn fetch_and_downsample(http: &reqwest::Client, url: &str) -> Option<[u8; 
             buf.extend_from_slice(&chunk);
         }
         let dto: WaveformJsonDto = serde_json::from_slice(&buf).ok()?;
+        drop(buf);
         if dto.samples.is_empty() {
             return None;
         }
@@ -369,18 +392,58 @@ mod tests {
     }
 
     #[test]
-    fn downsample_uses_max_per_bucket_and_handles_edge_inputs() {
-        let mut samples = vec![10.0; 1800];
-        samples[500] = 140.0; // sharp snare spike in middle-left bucket
-        samples[501] = f64::NAN;
-        let bars = downsample_waveform_samples(&samples);
+    fn downsample_blends_rms_and_peak_for_long_sets_and_handles_edge_inputs() {
+        // 1. Single isolated snare spike in a quiet track still pops to 255 while ignoring NaN/neg.
+        let mut single_spike = vec![10.0; 1800];
+        single_spike[500] = 140.0;
+        single_spike[501] = f64::NAN;
+        single_spike[502] = -50.0;
+        let bars = downsample_waveform_samples(&single_spike);
         assert_eq!(bars.len(), WAVEFORM_BARS);
-        let spike_bucket = (500 * WAVEFORM_BARS) / 1800;
+        assert_eq!(WAVEFORM_BARS, 256);
+        let bucket_for = |sample_idx: usize, total: usize| {
+            ((sample_idx + 1) * WAVEFORM_BARS - 1) / total
+        };
+        let spike_bucket = bucket_for(500, 1800);
         assert_eq!(bars[spike_bucket], 255);
         assert!(bars[0] < 100);
 
+        // 2. Long DJ set contrast: a sustained loud drop (all samples 140) must read strictly
+        // taller than a quiet breakdown containing one lone 140 transient, while the transient
+        // still stands clearly above pure silence/quiet (10).
+        let mut dj_set = vec![10.0; 1800];
+        dj_set[400] = 140.0; // lone kick inside quiet breakdown bucket
+        for s in &mut dj_set[1000..1100] {
+            *s = 140.0; // sustained full-energy drop
+        }
+        let set_bars = downsample_waveform_samples(&dj_set);
+        let quiet_idx = bucket_for(100, 1800);
+        let breakdown_spike_idx = bucket_for(400, 1800);
+        let drop_idx = bucket_for(1050, 1800);
+        assert_eq!(set_bars[drop_idx], 255);
+        assert!(
+            set_bars[breakdown_spike_idx] > set_bars[quiet_idx] + 50,
+            "breakdown transient should stay visibly punchy above quiet floor: spike={} quiet={}",
+            set_bars[breakdown_spike_idx],
+            set_bars[quiet_idx]
+        );
+        assert!(
+            set_bars[breakdown_spike_idx] + 40 < set_bars[drop_idx],
+            "sustained drop must stand clearly above a lone breakdown transient: drop={} spike={}",
+            set_bars[drop_idx],
+            set_bars[breakdown_spike_idx]
+        );
+
+        // 3. Edge inputs: empty, all-NaN, and fewer samples than WAVEFORM_BARS.
         let empty = downsample_waveform_samples(&[]);
-        assert!(empty.iter().all(|&b| b > 0));
+        assert!(empty.iter().all(|&b| b == 24));
+
+        let non_finite = downsample_waveform_samples(&[f64::NAN, f64::INFINITY, -1.0]);
+        assert!(non_finite.iter().all(|&b| b == 24));
+
+        let short = downsample_waveform_samples(&[20.0, 100.0, 40.0]);
+        assert_eq!(short.len(), WAVEFORM_BARS);
+        assert!(short.iter().copied().max().unwrap_or(0) == 255);
     }
 
     #[test]
@@ -416,7 +479,7 @@ mod tests {
             bars: Some(Arc::new([128u8; WAVEFORM_BARS])),
             cancelled: false,
         });
-        cache.poll(&ctx);
+        assert_eq!(cache.poll(&ctx), 0);
         assert!(cache.entries.get(&42).is_none());
 
         // A cancelled message (e.g. window hidden before request started) clears inflight
@@ -428,7 +491,7 @@ mod tests {
             bars: None,
             cancelled: true,
         });
-        cache.poll(&ctx);
+        assert_eq!(cache.poll(&ctx), 0);
         assert!(!cache.inflight.contains(&99));
         assert!(!cache.failed.contains_key(&99));
 
@@ -439,7 +502,14 @@ mod tests {
             bars: Some(Arc::new([200u8; WAVEFORM_BARS])),
             cancelled: false,
         });
-        cache.poll(&ctx);
+        assert_eq!(cache.poll(&ctx), 1);
         assert!(cache.entries.get(&42).is_some());
+        assert_eq!(cache.entries.len(), 1);
+
+        // Clearing releases every cached entry and shrinks tracking maps cleanly.
+        cache.clear();
+        assert_eq!(cache.entries.len(), 0);
+        assert!(cache.inflight.is_empty());
+        assert!(cache.failed.is_empty());
     }
 }
