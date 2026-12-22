@@ -339,6 +339,8 @@ impl MotlyApp {
         }
         if tab == SettingsTab::Storage {
             self.trigger_cache_stats_refresh();
+        } else if tab == SettingsTab::Lyrics {
+            self.trigger_lyrics_cache_stats_refresh();
         }
     }
 
@@ -356,6 +358,9 @@ impl MotlyApp {
                 if page.tab != NavTab::Settings {
                     self.output_devices.clear();
                     self.output_devices.shrink_to_fit();
+                }
+                if self.now_playing_open {
+                    self.ensure_visible_lyrics_loaded();
                 }
                 return;
             }
@@ -715,7 +720,8 @@ impl MotlyApp {
             return;
         }
         self.discover_busy = true;
-        self.discover_inflight_key = Some((self.discover_kind.clone(), self.discover_genre.clone()));
+        self.discover_inflight_key =
+            Some((self.discover_kind.clone(), self.discover_genre.clone()));
         self.discover_error = None;
         self.discover_gen = self.discover_gen.wrapping_add(1);
         let gen = self.discover_gen;
@@ -856,6 +862,10 @@ impl MotlyApp {
     }
 
     pub(super) fn trigger_lyrics(&mut self) {
+        self.trigger_lyrics_with_options(false);
+    }
+
+    pub(super) fn trigger_lyrics_with_options(&mut self, bypass_negative_cache: bool) {
         if !self.config.enable_lyrics
             || !self.now_playing_open
             || !self.show_lyrics
@@ -866,22 +876,43 @@ impl MotlyApp {
         let Some(track) = self.current_track().cloned() else {
             return;
         };
-        if self.lyrics.as_ref().is_some_and(|l| l.track_id == track.id) {
+        if !bypass_negative_cache && self.lyrics.as_ref().is_some_and(|l| l.track_id == track.id) {
             return;
+        }
+        if bypass_negative_cache {
+            crate::api::lyrics::reset_circuit_breakers();
         }
         self.abort_inflight_lyrics();
         self.lyrics_busy = true;
         self.lyrics_error = None;
         self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
         let gen = self.lyrics_gen;
-        let http = self.client.media_http_client();
+        // Neutral HTTPS-only no-redirect client (zero SoundCloud auth headers, zero redirects).
+        let no_redirect_http = self.client.no_redirect_http_client();
+        let opts = crate::api::lyrics::LyricsLookupOptions {
+            enable_lyricsplus: self.config.enable_lyricsplus,
+            lyricsplus_mirror: self.config.lyricsplus_mirror.clone(),
+            cache_dir: Some(self.paths.lyrics_cache_dir.clone()),
+            bypass_negative_cache,
+            write_epoch: Some((
+                Arc::clone(&self.lyrics_cache_epoch),
+                self.lyrics_cache_epoch.load(Ordering::SeqCst),
+            )),
+        };
         let tx = self.event_tx.clone();
         let wake = self.wake_ui_closure();
         let handle = self.rt.spawn(async move {
             let dur_secs = track.duration_ms as f64 / 1000.0;
             let res = tokio::time::timeout(
                 crate::api::lyrics::TOTAL_LYRICS_TIMEOUT,
-                fetch_lyrics_for_track(&http, track.id, &track.title, &track.artist, dur_secs),
+                fetch_lyrics_for_track_with_options(
+                    &no_redirect_http,
+                    track.id,
+                    &track.title,
+                    &track.artist,
+                    dur_secs,
+                    opts,
+                ),
             )
             .await;
             match res {

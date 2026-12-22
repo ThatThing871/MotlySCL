@@ -1226,6 +1226,12 @@ impl MotlyApp {
                         self.cache_tracks = tracks;
                     }
                 }
+                AppEvent::LyricsCacheStatsLoaded { gen, bytes, tracks } => {
+                    if gen == self.lyrics_cache_stats_gen {
+                        self.lyrics_cache_bytes = bytes;
+                        self.lyrics_cache_tracks = tracks;
+                    }
+                }
                 AppEvent::AudioEnded => {
                     self.play_next(true);
                 }

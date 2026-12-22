@@ -53,7 +53,11 @@ use crate::api::importer::{
     extract_playlist_seeds, load_imported_playlists, match_seeds_on_soundcloud,
     save_imported_playlists,
 };
-use crate::api::lyrics::{fetch_lyrics_for_track, TrackLyrics};
+use crate::api::lyrics::{
+    clear_lyrics_cache_dir, fetch_lyrics_for_track_with_options, lyrics_cache_stats,
+    quiesce_and_drain_lyrics_cache_writes, reset_circuit_breakers, reset_provider,
+    validate_lyricsplus_mirror_url, LyricsProviderId, TrackLyrics, DEFAULT_LYRICSPLUS_MIRROR,
+};
 use crate::api::made_for_you::DiscoverShelf;
 use crate::api::oauth_login::run_browser_oauth_flow;
 use crate::api::{SoundCloudClient, MOTLY_AUTH_API_HOST};
@@ -193,6 +197,7 @@ pub struct MotlyApp {
     web_boost_gen: u64,
     web_boost_error: Option<String>,
     discord_id_input: String,
+    lyricsplus_mirror_input: String,
     loaded_script_fonts: u8,
 
     output_devices: Vec<String>,
@@ -200,6 +205,9 @@ pub struct MotlyApp {
     cache_bytes: u64,
     cache_tracks: usize,
     cache_stats_gen: u64,
+    lyrics_cache_bytes: u64,
+    lyrics_cache_tracks: usize,
+    lyrics_cache_stats_gen: u64,
     pending_settings_trim_at: Option<Instant>,
 
     search_query: String,
@@ -359,6 +367,9 @@ pub struct MotlyApp {
     /// Monotonic epoch bumped under `wrapped_io_lock()` during Factory Reset to fence any
     /// already-queued `listening_stats.json` background writes.
     wrapped_write_epoch: Arc<AtomicU64>,
+    /// Monotonic epoch bumped under `lyrics_cache_io_lock()` during Factory Reset / Clear Lyrics
+    /// Cache to fence any already-queued background lyrics cache writes.
+    lyrics_cache_epoch: Arc<AtomicU64>,
     url_resolve_busy: bool,
     url_resolve_gen: u64,
     wrapped_export_busy: bool,
@@ -439,7 +450,8 @@ impl MotlyApp {
         let cfg_path = paths.config_path.clone();
         let cache_dir = paths.audio_cache_dir.clone();
         let crash_log_path = paths.crash_log_path.clone();
-        let migration_failed_read_only = matches!(migration_outcome, MigrationOutcome::Failed { .. });
+        let migration_failed_read_only =
+            matches!(migration_outcome, MigrationOutcome::Failed { .. });
         if migration_failed_read_only {
             config.lock_read_only(cfg_path.clone());
         }
@@ -656,6 +668,7 @@ impl MotlyApp {
         let crash_log_path_str = crash_log_path.display().to_string();
 
         let initial_discord_id = config.discord_client_id.clone().unwrap_or_default();
+        let initial_lyricsplus_mirror = config.lyricsplus_mirror.clone().unwrap_or_default();
         let initial_prev_window_size = config
             .window_size
             .and_then(crate::platform::window_geometry::sanitize_window_size)
@@ -719,12 +732,16 @@ impl MotlyApp {
             web_boost_gen: 0,
             web_boost_error: None,
             discord_id_input: initial_discord_id,
+            lyricsplus_mirror_input: initial_lyricsplus_mirror,
             loaded_script_fonts: 0,
             output_devices,
             output_devices_gen: 0,
             cache_bytes,
             cache_tracks,
             cache_stats_gen: 0,
+            lyrics_cache_bytes: 0,
+            lyrics_cache_tracks: 0,
+            lyrics_cache_stats_gen: 0,
             pending_settings_trim_at: None,
             search_query: String::new(),
             search_mode: SearchMode::Tracks,
@@ -854,6 +871,7 @@ impl MotlyApp {
             migration_failed_read_only,
             pending_secret_service_reset: false,
             wrapped_write_epoch: Arc::new(AtomicU64::new(0)),
+            lyrics_cache_epoch: Arc::new(AtomicU64::new(0)),
             url_resolve_busy: false,
             url_resolve_gen: 0,
             wrapped_export_busy: false,
@@ -1209,6 +1227,7 @@ impl MotlyApp {
         self.backdrop.release_texture();
         icons::clear_icon_cache(ctx);
         display_text::clear_wrapped_text_cache(ctx);
+        self.reset_lyrics_state();
         lyrics_view::clear_lyrics_cache(ctx);
         ctx.clear_animations();
         reset_fonts_for_sleep(ctx, &mut self.loaded_script_fonts);
@@ -1542,12 +1561,7 @@ impl MotlyApp {
         let _ = store.save_sync(&self.cfg_path);
     }
 
-    fn apply_feature_flags(
-        &mut self,
-        ctx: &egui::Context,
-        window: &Window,
-        trim_os_memory: bool,
-    ) {
+    fn apply_feature_flags(&mut self, ctx: &egui::Context, window: &Window, trim_os_memory: bool) {
         set_backdrop_effects_enabled(self.config.enable_backdrop_effects);
         glass_gl::set_shader_enabled(self.config.enable_liquid_glass_shader);
         if !self.config.enable_backdrop_effects {
@@ -1680,6 +1694,12 @@ impl MotlyApp {
         {
             self.settings_tab = SettingsTab::Audio;
         }
+        if !self.config.enable_lyrics
+            && self.active_tab == NavTab::Settings
+            && self.settings_tab == SettingsTab::Lyrics
+        {
+            self.settings_tab = SettingsTab::Audio;
+        }
 
         if self.config.enable_speed_pitch {
             self.audio.set_speed(self.config.playback_speed);
@@ -1757,6 +1777,27 @@ impl MotlyApp {
         self.rt.spawn_blocking(move || {
             let (bytes, tracks) = audio.cache_stats();
             let _ = tx.send(AppEvent::CacheStatsLoaded { gen, bytes, tracks });
+            wake();
+        });
+    }
+
+    fn reload_lyrics_for_source_change(&mut self, ctx: &egui::Context) {
+        self.reset_lyrics_state();
+        reset_provider(LyricsProviderId::LyricsPlus);
+        quiesce_and_drain_lyrics_cache_writes(&self.lyrics_cache_epoch);
+        lyrics_view::clear_lyrics_cache(ctx);
+        self.ensure_visible_lyrics_loaded();
+    }
+
+    pub(super) fn trigger_lyrics_cache_stats_refresh(&mut self) {
+        self.lyrics_cache_stats_gen = self.lyrics_cache_stats_gen.wrapping_add(1);
+        let gen = self.lyrics_cache_stats_gen;
+        let dir = self.paths.lyrics_cache_dir.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn_blocking(move || {
+            let (bytes, tracks) = lyrics_cache_stats(&dir);
+            let _ = tx.send(AppEvent::LyricsCacheStatsLoaded { gen, bytes, tracks });
             wake();
         });
     }
@@ -2233,8 +2274,11 @@ impl NativeApp for MotlyApp {
                 } else {
                     None
                 };
-                match classify_global_paste(&pasted, bm_target.is_some(), bm_target.and_then(|(_, d)| d))
-                {
+                match classify_global_paste(
+                    &pasted,
+                    bm_target.is_some(),
+                    bm_target.and_then(|(_, d)| d),
+                ) {
                     GlobalPasteAction::ImportBookmarks => {
                         if let Some((track_id, dur_opt)) = bm_target {
                             self.import_bookmarks_text(ctx, track_id, dur_opt, &pasted);
@@ -2294,7 +2338,8 @@ impl NativeApp for MotlyApp {
             if mini_action.exit_miniplayer {
                 self.toggle_miniplayer(ctx, window);
             }
-            if self.config.artwork_mode != ArtworkMode::NowPlayingOnly && self.artwork.release_hero()
+            if self.config.artwork_mode != ArtworkMode::NowPlayingOnly
+                && self.artwork.release_hero()
             {
                 self.post_paint_trim_requested = true;
             }
@@ -2594,7 +2639,9 @@ impl NativeApp for MotlyApp {
                     self.trigger_following_feed(false);
                 } else if tab == NavTab::Search {
                     if self.search_query.trim().is_empty() {
-                        ctx.memory_mut(|m| m.request_focus(egui::Id::new("motly_search_page_input")));
+                        ctx.memory_mut(|m| {
+                            m.request_focus(egui::Id::new("motly_search_page_input"))
+                        });
                     } else if self.search_results.is_empty()
                         && self.search_users.is_empty()
                         && !self.search_busy
@@ -2673,9 +2720,12 @@ impl NativeApp for MotlyApp {
                 web_boost_busy: self.web_boost_busy,
                 web_boost_error: self.web_boost_error.as_deref(),
                 discord_id_input: &mut self.discord_id_input,
+                lyricsplus_mirror_input: &mut self.lyricsplus_mirror_input,
                 output_devices: &self.output_devices,
                 cache_bytes: self.cache_bytes,
                 cache_tracks: self.cache_tracks,
+                lyrics_cache_bytes: self.lyrics_cache_bytes,
+                lyrics_cache_tracks: self.lyrics_cache_tracks,
                 cfg_path: &self.cfg_path_str,
                 data_dir: &self.data_dir_str,
                 cache_path: &self.cache_dir_str,
@@ -3123,7 +3173,7 @@ impl NativeApp for MotlyApp {
             self.seek_to(secs, snap.is_playing);
         }
         if main_action.now_playing.fetch_lyrics {
-            self.trigger_lyrics();
+            self.trigger_lyrics_with_options(main_action.now_playing.fetch_lyrics_force);
         }
         if main_action.now_playing.start_radio {
             if let Some(tid) = self.current_track().map(|t| t.id) {
@@ -3349,6 +3399,63 @@ impl NativeApp for MotlyApp {
             let msg = tr(self.config.language).discord_id_saved_toast;
             self.show_toast(ctx, ToastKind::Info, msg);
         }
+        if st.lyrics_source_changed {
+            self.reload_lyrics_for_source_change(ctx);
+        }
+        if st.save_lyricsplus_mirror {
+            let trimmed = self.lyricsplus_mirror_input.trim();
+            if trimmed.is_empty() || trimmed.trim_end_matches('/') == DEFAULT_LYRICSPLUS_MIRROR {
+                self.config.lyricsplus_mirror = None;
+                self.lyricsplus_mirror_input.clear();
+                self.save_config();
+                self.reload_lyrics_for_source_change(ctx);
+                let msg = tr(self.config.language).lyricsplus_mirror_saved_toast;
+                self.show_toast(ctx, ToastKind::Success, msg);
+            } else {
+                match validate_lyricsplus_mirror_url(trimmed) {
+                    Ok(clean) => {
+                        self.config.lyricsplus_mirror = Some(clean.clone());
+                        self.lyricsplus_mirror_input = clean;
+                        self.save_config();
+                        self.reload_lyrics_for_source_change(ctx);
+                        let msg = tr(self.config.language).lyricsplus_mirror_saved_toast;
+                        self.show_toast(ctx, ToastKind::Success, msg);
+                    }
+                    Err(_) => {
+                        let msg = tr(self.config.language).lyricsplus_mirror_invalid_toast;
+                        self.show_toast(ctx, ToastKind::Error, msg);
+                    }
+                }
+            }
+        }
+        if st.reset_lyricsplus_mirror {
+            self.config.lyricsplus_mirror = None;
+            self.lyricsplus_mirror_input.clear();
+            self.save_config();
+            self.reload_lyrics_for_source_change(ctx);
+            let msg = tr(self.config.language).lyricsplus_mirror_saved_toast;
+            self.show_toast(ctx, ToastKind::Info, msg);
+        }
+        if st.clear_lyrics_cache {
+            self.abort_inflight_lyrics();
+            self.lyrics_cache_stats_gen = self.lyrics_cache_stats_gen.wrapping_add(1);
+            match clear_lyrics_cache_dir(&self.paths.lyrics_cache_dir, &self.lyrics_cache_epoch) {
+                Ok(_) => {
+                    self.lyrics_cache_bytes = 0;
+                    self.lyrics_cache_tracks = 0;
+                    reset_circuit_breakers();
+                    let msg = tr(self.config.language).lyrics_cache_cleared_toast;
+                    self.show_toast(ctx, ToastKind::Success, msg);
+                }
+                Err(e) => {
+                    self.trigger_lyrics_cache_stats_refresh();
+                    self.show_toast(ctx, ToastKind::Error, e);
+                }
+            }
+        }
+        if st.refresh_lyrics_cache_stats {
+            self.trigger_lyrics_cache_stats_refresh();
+        }
         if st.config_changed {
             self.save_config();
             self.presence.sync_config(&self.config);
@@ -3371,9 +3478,12 @@ impl NativeApp for MotlyApp {
             self.reset_lyrics_state();
             lyrics_view::clear_lyrics_cache(ctx);
         } else if !self.now_playing_open || !self.show_lyrics {
-            // Free rendered layout jobs immediately when Lyrics is closed, while keeping the
-            // tiny (~8 KB) parsed `TrackLyrics` for the active song so reopening is instant
-            // with zero redundant LRCLib/NetEase network calls.
+            // Drop both layout cache and parsed `TrackLyrics` immediately when Lyrics is closed
+            // so lyrics keep 0 B resident RAM while inactive; reopening reads from the on-disk
+            // `lyrics_cache/` in ~0.3ms with zero redundant network requests.
+            if self.lyrics.is_some() || self.lyrics_busy || self.lyrics_error.is_some() {
+                self.reset_lyrics_state();
+            }
             lyrics_view::clear_lyrics_cache(ctx);
         }
 
@@ -3473,8 +3583,11 @@ impl NativeApp for MotlyApp {
             }
         }
 
-        let queue_drawer_t =
-            crate::ui::spring::overlay_open_spring(ctx, "motly_qd_drawer_t", self.queue_drawer_open);
+        let queue_drawer_t = crate::ui::spring::overlay_open_spring(
+            ctx,
+            "motly_qd_drawer_t",
+            self.queue_drawer_open,
+        );
         if self.queue_drawer_open || queue_drawer_t > 0.01 {
             let qd = render_queue_drawer(
                 ctx,
@@ -3600,8 +3713,7 @@ impl NativeApp for MotlyApp {
             self.close_bookmarks_popover();
         }
         let bm_visible = bm_open && current_track_cloned.is_some();
-        let bookmarks_t =
-            crate::ui::spring::overlay_open_spring(ctx, "motly_bm_pop_t", bm_visible);
+        let bookmarks_t = crate::ui::spring::overlay_open_spring(ctx, "motly_bm_pop_t", bm_visible);
         if let Some(track) = current_track_cloned
             .as_ref()
             .filter(|_| bm_visible || bookmarks_t > 0.01)
@@ -3784,8 +3896,7 @@ impl NativeApp for MotlyApp {
         let active_art_url = current_track_cloned
             .as_ref()
             .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()));
-        let lyrics_active =
-            self.now_playing_open && self.show_lyrics && self.config.enable_lyrics;
+        let lyrics_active = self.now_playing_open && self.show_lyrics && self.config.enable_lyrics;
         let synced_lyrics_active =
             lyrics_active && self.lyrics.as_ref().is_some_and(|l| !l.synced.is_empty());
         if lyrics_active {
@@ -3819,8 +3930,11 @@ impl NativeApp for MotlyApp {
 
         // ── 6. Ultra-Low-CPU Frame Pacing ────────────────────────────────────
         // Never uses ControlFlow::Poll; idles at 0.0% CPU when paused or in System Tray.
-        // Only engage native VSync smooth pacing when synced lyrics lines actually exist.
-        self.lyrics_smooth_pacing = synced_lyrics_active && snap.is_playing;
+        // Only engage native VSync smooth pacing when Karaoke / interlude / scroll animations
+        // genuinely require 60/120Hz; steady-state Karaoke-OFF wakes strictly on line boundaries.
+        let lyrics_smooth_needed =
+            synced_lyrics_active && main_action.now_playing.lyrics_needs_smooth_pacing;
+        self.lyrics_smooth_pacing = lyrics_smooth_needed && snap.is_playing;
         let visible_spinner = self.any_visible_spinner();
         let animating_ui = crossfading || accent_shifting || sheet_animating;
         let in_now_playing =
@@ -3828,16 +3942,23 @@ impl NativeApp for MotlyApp {
         let living_backdrop_active = self.config.enable_backdrop_effects
             && chrome::living_backdrop_motion_scale(self.config.backdrop_style, in_now_playing)
                 > 0.0;
-        if let Some(delay) = compute_repaint_delay(FramePacingInput {
+        let mut delay = compute_repaint_delay(FramePacingInput {
             window_focused,
             is_playing: snap.is_playing,
             toast_active,
             visible_spinner,
             animating_ui,
             kawarp_backdrop: living_backdrop_active,
-            now_playing_active: self.now_playing_open && !synced_lyrics_active,
-            synced_lyrics_active,
-        }) {
+            now_playing_active: self.now_playing_open && !lyrics_smooth_needed,
+            synced_lyrics_active: lyrics_smooth_needed,
+        });
+        if let Some(wake_secs) = main_action.now_playing.lyrics_next_wake_secs {
+            if wake_secs.is_finite() {
+                let wake_dur = Duration::from_secs_f64(wake_secs.clamp(0.0, 60.0));
+                delay = Some(delay.map_or(wake_dur, |d| d.min(wake_dur)));
+            }
+        }
+        if let Some(delay) = delay {
             ctx.request_repaint_after(delay);
         }
     }
@@ -3900,6 +4021,8 @@ impl MotlyApp {
         self.audio.stop();
         let progress_drained = self.progress_saver.begin_quiesce_and_drain();
         crate::wrapped::quiesce_and_drain_wrapped_writes(&self.wrapped_write_epoch);
+        self.abort_inflight_lyrics();
+        quiesce_and_drain_lyrics_cache_writes(&self.lyrics_cache_epoch);
 
         // 3. Cancel all background fetches, invalidate stale generations (including `active_load_gen`
         //    so in-flight track loads/crossfades cannot repopulate state), and strip live client
@@ -3985,6 +4108,12 @@ impl MotlyApp {
         self.eq_preset_name.shrink_to_fit();
         self.discord_id_input.clear();
         self.discord_id_input.shrink_to_fit();
+        self.lyricsplus_mirror_input.clear();
+        self.lyricsplus_mirror_input.shrink_to_fit();
+        self.lyrics_cache_stats_gen = self.lyrics_cache_stats_gen.wrapping_add(1);
+        self.lyrics_cache_bytes = 0;
+        self.lyrics_cache_tracks = 0;
+        reset_circuit_breakers();
 
         self.likes_tracks.clear();
         self.likes_tracks.shrink_to_fit();
@@ -4054,10 +4183,11 @@ impl MotlyApp {
         self.bookmarks.clear_memory();
         self.waveform.clear();
         self.artwork.release_gpu_textures();
-        self.artwork.set_thumb_size_px(match self.config.track_layout {
-            TrackLayout::List => THUMB_SIZE_LIST_PX,
-            TrackLayout::Grid | TrackLayout::Wave => THUMB_SIZE_GRID_PX,
-        });
+        self.artwork
+            .set_thumb_size_px(match self.config.track_layout {
+                TrackLayout::List => THUMB_SIZE_LIST_PX,
+                TrackLayout::Grid | TrackLayout::Wave => THUMB_SIZE_GRID_PX,
+            });
         self.cache_bytes = 0;
         self.cache_tracks = 0;
         self.available_update = None;
@@ -4524,8 +4654,10 @@ mod tests {
             toast_active: false,
             visible_spinner: false,
             animating_ui: false,
-            kawarp_backdrop: chrome::living_backdrop_motion_scale(BackdropStyle::AmbientGlow, false)
-                > 0.0,
+            kawarp_backdrop: chrome::living_backdrop_motion_scale(
+                BackdropStyle::AmbientGlow,
+                false,
+            ) > 0.0,
             now_playing_active: false,
             synced_lyrics_active: false,
         });
@@ -4580,9 +4712,7 @@ mod tests {
         // When Bookmarks is closed, extracting the SoundCloud URL still works normally.
         assert_eq!(
             classify_global_paste(tracklist_with_url, false, Some(300.0)),
-            GlobalPasteAction::OpenSoundCloudUrl(
-                "https://soundcloud.com/artist/track".to_string()
-            )
+            GlobalPasteAction::OpenSoundCloudUrl("https://soundcloud.com/artist/track".to_string())
         );
 
         // Non-URL plain text falls through to Bookmarks feedback when open, or no-op when closed.

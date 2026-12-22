@@ -13,6 +13,7 @@ use egui::{
     Stroke, StrokeKind, Ui,
 };
 
+use crate::api::lyrics::DEFAULT_LYRICSPLUS_MIRROR;
 use crate::audio::eq::{preset_name, response_db, BANDS, BAND_LABELS, MAX_DB, PRESETS};
 use crate::config::{
     AccentMode, AppConfig, BackdropStyle, CustomEqPreset, ThemePreset, TransitionMode,
@@ -27,7 +28,7 @@ use crate::presence::discord::DEFAULT_DISCORD_APP_ID;
 use crate::ui::audio_fx_view::{render_bass_boost_card, render_space_reverb_card};
 use crate::ui::icons::{
     paint_brand_mark, paint_lucide, LUCIDE_AUDIO_LINES, LUCIDE_COMPASS, LUCIDE_LAYOUT_GRID,
-    LUCIDE_PLAYLISTS, LUCIDE_REFRESH, LUCIDE_SLIDERS, LUCIDE_SPEAKER, LUCIDE_USER,
+    LUCIDE_MIC, LUCIDE_PLAYLISTS, LUCIDE_REFRESH, LUCIDE_SLIDERS, LUCIDE_SPEAKER, LUCIDE_USER,
 };
 use crate::ui::login_view::{render_account_login_card, LoginViewProps};
 use crate::ui::performance_view::render_performance_tab;
@@ -58,6 +59,9 @@ pub struct SettingsViewProps<'a> {
     pub web_boost_busy: bool,
     pub web_boost_error: Option<&'a str>,
     pub discord_id_input: &'a mut String,
+    pub lyricsplus_mirror_input: &'a mut String,
+    pub lyrics_cache_bytes: u64,
+    pub lyrics_cache_tracks: usize,
     pub cfg_path: &'a str,
     pub data_dir: &'a str,
     pub cache_path: &'a str,
@@ -110,6 +114,11 @@ pub struct SettingsAction {
     pub features_restored_toast: bool,
     pub save_discord_id: bool,
     pub reset_discord_id: bool,
+    pub lyrics_source_changed: bool,
+    pub save_lyricsplus_mirror: bool,
+    pub reset_lyricsplus_mirror: bool,
+    pub clear_lyrics_cache: bool,
+    pub refresh_lyrics_cache_stats: bool,
     pub open_reset_modal: bool,
 }
 
@@ -124,9 +133,12 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
     if *props.active_tab == SettingsTab::Equalizer && !any_audio_fx_enabled {
         *props.active_tab = SettingsTab::Audio;
     }
+    if *props.active_tab == SettingsTab::Lyrics && !props.config.enable_lyrics {
+        *props.active_tab = SettingsTab::Audio;
+    }
 
     // Apple macOS System Settings categories with semantic squircle badge colors.
-    let mut categories: Vec<(SettingsTab, &str, &'static str, Color32)> = Vec::with_capacity(7);
+    let mut categories: Vec<(SettingsTab, &str, &'static str, Color32)> = Vec::with_capacity(8);
     categories.push((
         SettingsTab::Audio,
         s.tab_audio,
@@ -147,6 +159,14 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
         LUCIDE_LAYOUT_GRID,
         Color32::from_rgb(10, 132, 255),
     ));
+    if props.config.enable_lyrics {
+        categories.push((
+            SettingsTab::Lyrics,
+            s.lyrics_tab,
+            LUCIDE_MIC,
+            Color32::from_rgb(255, 69, 130),
+        ));
+    }
     categories.push((
         SettingsTab::Performance,
         s.tab_performance,
@@ -184,6 +204,8 @@ pub fn render_settings_view(ui: &mut Ui, mut props: SettingsViewProps<'_>) -> Se
             act.refresh_devices = true;
         } else if target == SettingsTab::Storage {
             act.refresh_cache_stats = true;
+        } else if target == SettingsTab::Lyrics {
+            act.refresh_lyrics_cache_stats = true;
         }
     };
 
@@ -470,6 +492,19 @@ fn render_settings_detail_scroll(
                 }
                 SettingsTab::Appearance => {
                     render_appearance_tab(ui, action, props.config, props.accent)
+                }
+                SettingsTab::Lyrics => {
+                    if props.config.enable_lyrics {
+                        render_lyrics_tab(
+                            ui,
+                            action,
+                            props.config,
+                            props.lyricsplus_mirror_input,
+                            props.lyrics_cache_bytes,
+                            props.lyrics_cache_tracks,
+                            props.accent,
+                        )
+                    }
                 }
                 SettingsTab::Performance => {
                     render_performance_tab(ui, action, props.config, props.accent)
@@ -1843,6 +1878,113 @@ fn render_appearance_tab(
             ) {
                 action.config_changed = true;
             }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_lyrics_tab(
+    ui: &mut Ui,
+    action: &mut SettingsAction,
+    config: &mut AppConfig,
+    lyricsplus_mirror_input: &mut String,
+    lyrics_cache_bytes: u64,
+    lyrics_cache_tracks: usize,
+    accent: Color32,
+) {
+    let lang = config.language;
+    let s = tr(lang);
+
+    // ── Card 1: Playback Display & Built-in Default Providers ────────────────
+    section_card(ui, s.lyrics_settings_title, s.lyrics_settings_sub, |ui| {
+        if setting_toggle_row(
+            ui,
+            "settings_lyrics_karaoke",
+            s.lyrics_karaoke_toggle_title,
+            s.lyrics_karaoke_toggle_sub,
+            &mut config.karaoke_lyrics,
+            accent,
+        ) {
+            action.config_changed = true;
+        }
+
+        card_divider(ui);
+
+        about_kv_row(
+            ui,
+            s.lyrics_default_sources_label,
+            "LRCLIB v2 (Word & Line Sync) · NetEase (YRC / LRC) · Lyrist · Lyrics.ovh",
+            false,
+        );
+    });
+
+    // ── Card 2: Optional LyricsPlus (KPOE) Opt-in Source ─────────────────────
+    section_card(ui, s.lyricsplus_card_title, s.lyricsplus_card_sub, |ui| {
+        if setting_toggle_row(
+            ui,
+            "settings_enable_lyricsplus",
+            s.lyricsplus_toggle_title,
+            s.lyricsplus_toggle_sub,
+            &mut config.enable_lyricsplus,
+            accent,
+        ) {
+            action.config_changed = true;
+            action.lyrics_source_changed = true;
+        }
+
+        card_divider(ui);
+
+        ui.label(
+            egui::RichText::new(s.lyricsplus_mirror_label)
+                .font(regular(12.0))
+                .color(ui_text_muted()),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            let max_box_w = ui.available_width().max(140.0);
+            let box_w = (max_box_w - 196.0).clamp(160.0, 380.0).min(max_box_w);
+            let edit = framed_text_input(
+                ui,
+                "lyricsplus_mirror_input",
+                lyricsplus_mirror_input,
+                DEFAULT_LYRICSPLUS_MIRROR,
+                box_w,
+                accent,
+            );
+            let submitted = pill_button(ui, s.lyricsplus_save_btn, true, accent).clicked()
+                || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if submitted {
+                action.save_lyricsplus_mirror = true;
+            }
+            if pill_button(ui, s.lyricsplus_reset_btn, false, accent).clicked() {
+                action.reset_lyricsplus_mirror = true;
+            }
+        });
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(s.lyricsplus_privacy_note)
+                    .font(regular(11.5))
+                    .color(ui_text_muted()),
+            )
+            .wrap(),
+        );
+    });
+
+    // ── Card 3: Zero-RAM Lyrics Disk Cache ───────────────────────────────────
+    section_card(ui, s.lyrics_cache_card_title, s.lyrics_cache_card_sub, |ui| {
+        let kb = lyrics_cache_bytes as f64 / 1024.0;
+        let size_str = if kb >= 1024.0 {
+            format!("{:.2} MB", kb / 1024.0)
+        } else {
+            format!("{:.1} KB", kb)
+        };
+        let usage = format!("{size_str} · {lyrics_cache_tracks} / 128");
+        about_kv_row(ui, s.lyrics_cache_usage_label, &usage, false);
+        ui.add_space(10.0);
+        if pill_button(ui, s.lyrics_cache_clear_btn, false, accent).clicked() {
+            action.clear_lyrics_cache = true;
         }
     });
 }

@@ -555,6 +555,12 @@ pub struct AppConfig {
     pub show_remaining_time: bool,
     #[serde(default = "default_true")]
     pub karaoke_lyrics: bool,
+    /// Optional opt-in LyricsPlus (KPOE) karaoke source (OFF by default).
+    #[serde(default)]
+    pub enable_lyricsplus: bool,
+    /// Optional custom HTTPS-only LyricsPlus mirror base URL (defaults to `https://lyricsplus.binimum.org`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lyricsplus_mirror: Option<String>,
 
     // Appearance & Language
     #[serde(default)]
@@ -799,6 +805,8 @@ impl Default for AppConfig {
             space_reverb: SpaceReverbConfig::default(),
             show_remaining_time: false,
             karaoke_lyrics: true,
+            enable_lyricsplus: false,
+            lyricsplus_mirror: None,
             language: Language::default(),
             theme_preset: ThemePreset::LiquidGlass,
             backdrop_style: BackdropStyle::Kawarp,
@@ -1334,6 +1342,10 @@ impl AppConfig {
             .discord_client_id
             .as_deref()
             .and_then(normalize_discord_client_id);
+        cfg.lyricsplus_mirror = cfg
+            .lyricsplus_mirror
+            .as_deref()
+            .and_then(|raw| crate::api::lyrics::validate_lyricsplus_mirror_url(raw).ok());
         cfg.volume = if cfg.volume.is_finite() {
             cfg.volume.clamp(0.0, 1.0)
         } else {

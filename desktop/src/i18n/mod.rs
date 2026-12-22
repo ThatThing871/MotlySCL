@@ -434,6 +434,26 @@ pub struct Strings {
     pub lyrics_retry: &'static str,
     pub lyrics_copy: &'static str,
     pub lyrics_copy_line: &'static str,
+    pub lyrics_settings_title: &'static str,
+    pub lyrics_settings_sub: &'static str,
+    pub lyrics_karaoke_toggle_title: &'static str,
+    pub lyrics_karaoke_toggle_sub: &'static str,
+    pub lyrics_default_sources_label: &'static str,
+    pub lyricsplus_card_title: &'static str,
+    pub lyricsplus_card_sub: &'static str,
+    pub lyricsplus_toggle_title: &'static str,
+    pub lyricsplus_toggle_sub: &'static str,
+    pub lyricsplus_mirror_label: &'static str,
+    pub lyricsplus_save_btn: &'static str,
+    pub lyricsplus_reset_btn: &'static str,
+    pub lyricsplus_privacy_note: &'static str,
+    pub lyricsplus_mirror_saved_toast: &'static str,
+    pub lyricsplus_mirror_invalid_toast: &'static str,
+    pub lyrics_cache_card_title: &'static str,
+    pub lyrics_cache_card_sub: &'static str,
+    pub lyrics_cache_usage_label: &'static str,
+    pub lyrics_cache_clear_btn: &'static str,
+    pub lyrics_cache_cleared_toast: &'static str,
     pub import_hint_text: &'static str,
     pub import_name_hint: &'static str,
     pub import_no_matches: &'static str,
@@ -881,10 +901,7 @@ pub fn eq_preset_label(lang: Language, preset_key: &'static str) -> &'static str
     }
 }
 
-pub fn bass_preset_label(
-    lang: Language,
-    preset: crate::audio::BassBoostPreset,
-) -> &'static str {
+pub fn bass_preset_label(lang: Language, preset: crate::audio::BassBoostPreset) -> &'static str {
     use crate::audio::BassBoostPreset as P;
     match (lang, preset) {
         (Language::Vietnamese, P::Off) => "Tắt",

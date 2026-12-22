@@ -9,7 +9,7 @@ use egui::{Color32, ColorImage};
 use image::imageops::FilterType;
 use std::path::Path;
 
-use crate::api::lyrics::{LyricLine, TrackLyrics};
+use crate::api::lyrics::{LyricLine, SyncPrecision, TrackLyrics};
 use crate::artwork::{extract_accent_color, extract_artwork_palette, ArtworkCache};
 use crate::audio::SleepTimerStatus;
 use crate::config::{AccentMode, BackdropStyle, ThemePreset, TransitionMode};
@@ -597,48 +597,73 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
         synced: vec![
             LyricLine {
                 time_secs: 50.76,
+                end_secs: None,
                 text: "Tell me what you hate about me".to_string(),
                 words: Vec::new(),
+                is_background: false,
+                singer: None,
             },
             LyricLine {
                 time_secs: 54.06,
+                end_secs: None,
                 text: "Whatever it is, I'm sorry".to_string(),
                 words: Vec::new(),
+                is_background: false,
+                singer: None,
             },
             LyricLine {
                 time_secs: 64.02,
+                end_secs: None,
                 text: "I know I can be dramatic".to_string(),
                 words: Vec::new(),
+                is_background: false,
+                singer: None,
             },
             LyricLine {
                 time_secs: 67.29,
+                end_secs: None,
                 text: "But everybody said we had it".to_string(),
                 words: Vec::new(),
+                is_background: false,
+                singer: None,
             },
             LyricLine {
                 time_secs: 76.44,
+                end_secs: None,
                 text: "I'm coming to terms with a broken heart".to_string(),
                 words: Vec::new(),
+                is_background: false,
+                singer: None,
             },
             LyricLine {
                 time_secs: 79.48,
+                end_secs: None,
                 text: "I guess that sometimes good things fall apart".to_string(),
                 words: Vec::new(),
+                is_background: false,
+                singer: None,
             },
             LyricLine {
                 time_secs: 89.43,
+                end_secs: None,
                 text: "When you said it was real, guess I really did believe you".to_string(),
                 words: Vec::new(),
+                is_background: false,
+                singer: None,
             },
             LyricLine {
                 time_secs: 92.82,
+                end_secs: None,
                 text: "Did you fake how you feel when we parked down by the river?".to_string(),
                 words: Vec::new(),
+                is_background: false,
+                singer: None,
             },
         ],
         plain: None,
         instrumental: false,
         source: Some("LRCLib".to_string()),
+        precision: SyncPrecision::Line,
     });
 
     let theme_preset = match std::env::var("MOTLY_DEMO_THEME").ok().as_deref() {

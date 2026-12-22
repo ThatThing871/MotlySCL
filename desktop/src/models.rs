@@ -165,6 +165,7 @@ pub enum SettingsTab {
     Audio,
     Equalizer,
     Appearance,
+    Lyrics,
     Performance,
     Storage,
     Account,
@@ -516,6 +517,11 @@ pub enum AppEvent {
         devices: Vec<String>,
     },
     CacheStatsLoaded {
+        gen: u64,
+        bytes: u64,
+        tracks: usize,
+    },
+    LyricsCacheStatsLoaded {
         gen: u64,
         bytes: u64,
         tracks: usize,

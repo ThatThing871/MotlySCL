@@ -94,6 +94,9 @@ pub struct NowPlayingAction {
     pub clear_queue: bool,
     pub open_artist: Option<u64>,
     pub fetch_lyrics: bool,
+    pub fetch_lyrics_force: bool,
+    pub lyrics_needs_smooth_pacing: bool,
+    pub lyrics_next_wake_secs: Option<f64>,
     pub start_radio: bool,
 }
 
@@ -1133,6 +1136,11 @@ fn render_giant_lyrics_column(
     if out.fetch_lyrics {
         action.fetch_lyrics = true;
     }
+    if out.fetch_lyrics_force {
+        action.fetch_lyrics_force = true;
+    }
+    action.lyrics_needs_smooth_pacing = out.needs_smooth_pacing;
+    action.lyrics_next_wake_secs = out.next_wake_secs;
     if let Some(off) = out.set_sync_offset {
         action.set_lyrics_offset = Some(off);
     }

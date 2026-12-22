@@ -59,6 +59,7 @@ pub struct AppPaths {
     pub config_path: PathBuf,
     pub cache_dir: PathBuf,
     pub audio_cache_dir: PathBuf,
+    pub lyrics_cache_dir: PathBuf,
     pub library_cache_path: PathBuf,
     pub logs_dir: PathBuf,
     pub crash_log_path: PathBuf,
@@ -94,6 +95,7 @@ impl AppPaths {
         let config_path = data_dir.join("config.json");
         let cache_dir = data_dir.join("cache");
         let audio_cache_dir = cache_dir.join("audio");
+        let lyrics_cache_dir = cache_dir.join("lyrics_cache");
         let library_cache_path = cache_dir.join("library_cache.json");
         let logs_dir = data_dir.join("logs");
         let crash_log_path = logs_dir.join("crash.log");
@@ -106,6 +108,7 @@ impl AppPaths {
             config_path,
             cache_dir,
             audio_cache_dir,
+            lyrics_cache_dir,
             library_cache_path,
             logs_dir,
             crash_log_path,
@@ -124,6 +127,7 @@ impl AppPaths {
         let data_dir = lexical_normalize_path(&data_dir, is_windows);
         let config_path = data_dir.join("config.json");
         let audio_cache_dir = cache_dir.join("audio");
+        let lyrics_cache_dir = cache_dir.join("lyrics_cache");
         let library_cache_path = cache_dir.join("library_cache.json");
         let crash_log_path = logs_dir.join("crash.log");
         let scope_key = compute_scope_key(&data_dir, is_windows);
@@ -135,6 +139,7 @@ impl AppPaths {
             config_path,
             cache_dir,
             audio_cache_dir,
+            lyrics_cache_dir,
             library_cache_path,
             logs_dir,
             crash_log_path,
@@ -1033,6 +1038,21 @@ fn is_motly_audio_cache_file(name: &str) -> bool {
             || name.ends_with(".tmp"))
 }
 
+/// Matches strictly MotlySCL lyrics cache artifacts inside `lyrics_cache/` (`track_*.json`,
+/// `track_*.tmp`, or atomic write temps `track_*.json.tmp.<pid>.<seq>`) so unrelated files
+/// are never removed during cache clear or Factory Reset.
+pub(crate) fn is_motly_lyrics_cache_file(name: &str) -> bool {
+    if !name.starts_with("track_") {
+        return false;
+    }
+    if name.ends_with(".json") || name.ends_with(".tmp") {
+        return true;
+    }
+    name.split_once(".json.tmp.").is_some_and(|(_, tail)| {
+        !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    })
+}
+
 /// Scans an already-verified non-symlink directory, removes only files whose UTF-8 basename
 /// satisfies `should_remove`, and records every enumeration/removal error into `report`.
 fn purge_matching_files_in_dir(
@@ -1088,6 +1108,16 @@ fn purge_audio_cache_dir(audio_dir: &Path, report: &mut PurgeReport) {
     }
     purge_matching_files_in_dir(audio_dir, is_motly_audio_cache_file, report);
     let _ = fs::remove_dir(audio_dir);
+}
+
+/// Removes only MotlySCL lyrics cache artifacts (`.json`/`.tmp`) inside `lyrics_dir`,
+/// guarding against symlinks via `inspect_real_dir` and preserving unrelated files.
+fn purge_lyrics_cache_dir(lyrics_dir: &Path, report: &mut PurgeReport) {
+    if !inspect_real_dir(lyrics_dir, report) {
+        return;
+    }
+    purge_matching_files_in_dir(lyrics_dir, is_motly_lyrics_cache_file, report);
+    let _ = fs::remove_dir(lyrics_dir);
 }
 
 /// Deletes strictly allowlisted MotlySCL data files, caches, and logs without ever calling
@@ -1165,6 +1195,7 @@ fn purge_all_app_data_with_policy(
             purge_matching_files_in_dir(&paths.cache_dir, is_owned_temp_file, &mut report);
         }
         purge_audio_cache_dir(&paths.audio_cache_dir, &mut report);
+        purge_lyrics_cache_dir(&paths.lyrics_cache_dir, &mut report);
         if paths.cache_dir != paths.data_dir {
             let _ = fs::remove_dir(&paths.cache_dir);
         }
@@ -1911,5 +1942,104 @@ mod tests {
 
         let _ = fs::remove_dir_all(&win_root);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn purge_all_app_data_clears_lyrics_cache_in_setup_and_portable_and_refuses_symlink() {
+        // 1. Portable mode: deletes allowlisted `track_*.json` & `.tmp` while preserving foreign files.
+        let portable_root = unique_temp_dir("purge_lyrics_portable");
+        let portable_paths =
+            AppPaths::unified_root(StorageMode::Portable, false, portable_root.clone(), false);
+        fs::create_dir_all(&portable_paths.lyrics_cache_dir).expect("mkdir portable lyrics");
+        let p_json = portable_paths
+            .lyrics_cache_dir
+            .join("track_42_0123456789abcdef.json");
+        let p_atomic_tmp = portable_paths
+            .lyrics_cache_dir
+            .join("track_42_0123456789abcdef.json.tmp.99.1");
+        let p_tmp = portable_paths.lyrics_cache_dir.join("track_42.tmp");
+        let p_foreign = portable_paths.lyrics_cache_dir.join("user_notes.txt");
+        fs::write(&p_json, b"{}").expect("p_json");
+        fs::write(&p_atomic_tmp, b"{}").expect("p_atomic_tmp");
+        fs::write(&p_tmp, b"{}").expect("p_tmp");
+        fs::write(&p_foreign, b"keep").expect("p_foreign");
+
+        let p_report = purge_all_app_data(&portable_paths);
+        assert!(p_report.errors.is_empty(), "errors: {:?}", p_report.errors);
+        assert!(!p_json.exists());
+        assert!(!p_atomic_tmp.exists());
+        assert!(!p_tmp.exists());
+        assert!(p_foreign.exists(), "foreign files must never be removed");
+        let _ = fs::remove_dir_all(&portable_root);
+
+        // 2. Setup mode (split roots like Linux/macOS AND unified Windows Setup): clears & removes dir.
+        let setup_data = unique_temp_dir("purge_lyrics_setup_data");
+        let setup_cache = unique_temp_dir("purge_lyrics_setup_cache");
+        let setup_logs = unique_temp_dir("purge_lyrics_setup_logs");
+        let setup_paths = AppPaths::split_roots(
+            setup_data.clone(),
+            setup_cache.clone(),
+            setup_logs.clone(),
+            false,
+        );
+        fs::create_dir_all(&setup_paths.lyrics_cache_dir).expect("mkdir setup lyrics");
+        let s_json = setup_paths
+            .lyrics_cache_dir
+            .join("track_7_fedcba9876543210.json");
+        let s_tmp = setup_paths
+            .lyrics_cache_dir
+            .join("track_7_fedcba9876543210.json.tmp.12.0");
+        fs::write(&s_json, b"{}").expect("s_json");
+        fs::write(&s_tmp, b"{}").expect("s_tmp");
+
+        let s_report = purge_all_app_data_with_policy(&setup_paths, false, true);
+        assert!(s_report.errors.is_empty(), "errors: {:?}", s_report.errors);
+        assert!(!s_json.exists());
+        assert!(!s_tmp.exists());
+        assert!(!setup_paths.lyrics_cache_dir.exists());
+        let _ = fs::remove_dir_all(&setup_data);
+        let _ = fs::remove_dir_all(&setup_cache);
+        let _ = fs::remove_dir_all(&setup_logs);
+
+        let win_setup_root = unique_temp_dir("purge_lyrics_win_setup");
+        let win_setup_paths =
+            AppPaths::unified_root(StorageMode::Installed, false, win_setup_root.clone(), true);
+        fs::create_dir_all(&win_setup_paths.lyrics_cache_dir).expect("mkdir win lyrics");
+        let w_json = win_setup_paths
+            .lyrics_cache_dir
+            .join("track_8_0011223344556677.json");
+        fs::write(&w_json, b"{}").expect("w_json");
+        let w_report = purge_all_app_data_with_policy(&win_setup_paths, true, true);
+        assert!(w_report.errors.is_empty(), "errors: {:?}", w_report.errors);
+        assert!(!w_json.exists());
+        assert!(!win_setup_paths.lyrics_cache_dir.exists());
+        let _ = fs::remove_dir_all(&win_setup_root);
+
+        // 3. Symlinked `lyrics_cache/` must NEVER be traversed and must record an error.
+        #[cfg(unix)]
+        {
+            let outside = unique_temp_dir("purge_lyrics_symlink_outside");
+            let victim = outside.join("track_99_0000000000000000.json");
+            fs::write(&victim, b"do not delete").expect("victim");
+
+            let sym_root = unique_temp_dir("purge_lyrics_symlink_root");
+            let sym_paths =
+                AppPaths::unified_root(StorageMode::Portable, false, sym_root.clone(), false);
+            fs::create_dir_all(&sym_paths.cache_dir).expect("mkdir cache");
+            std::os::unix::fs::symlink(&outside, &sym_paths.lyrics_cache_dir)
+                .expect("symlink lyrics_cache");
+
+            let sym_report = purge_all_app_data(&sym_paths);
+            assert!(
+                victim.exists(),
+                "purge must never traverse symlinked lyrics_cache"
+            );
+            assert!(
+                !sym_report.errors.is_empty(),
+                "symlinked lyrics_cache must be reported in PurgeReport.errors"
+            );
+            let _ = fs::remove_dir_all(&sym_root);
+            let _ = fs::remove_dir_all(&outside);
+        }
     }
 }
