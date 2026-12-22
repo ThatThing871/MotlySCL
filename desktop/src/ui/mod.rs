@@ -1415,6 +1415,7 @@ impl MotlyApp {
 
     fn restore_visible_ui(&mut self) {
         self.hide_requested = false;
+        self.audio.wake_for_ui_restore();
         self.headless.release_queue_if_visible();
         if let Some(ref tray) = self.tray {
             tray.mark_shown();

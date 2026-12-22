@@ -244,7 +244,7 @@ pub fn set_playback_activity(active: bool) {
         (true, false) => {
             objc2::rc::autoreleasepool(|_pool| {
                 let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
-                    NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical,
+                    NSActivityOptions::UserInitiated,
                     ns_string!("Playing SoundCloud audio in background"),
                 );
                 *guard = Some(SendActivity(token));

@@ -20,6 +20,7 @@ use rodio::Source;
 use crate::audio::bass_boost::{BassBoostParams, PunchyBassProcessor};
 use crate::audio::eq::EqParams;
 use crate::audio::loudness::{LoudnessAgc, LoudnessParams};
+use crate::audio::pitch::PitchBufferReclaimer;
 use crate::audio::space_reverb::{
     ReverbBufferExchange, SpaceReverbConfig, SpaceReverbParams, SpaceReverbState,
 };
@@ -103,6 +104,7 @@ pub struct MasterFxHandles {
     pub bass_boost: Arc<BassBoostParams>,
     pub space_reverb: Arc<SpaceReverbParams>,
     pub reverb_exchange: Arc<ReverbBufferExchange>,
+    pub pitch_reclaimer: Arc<PitchBufferReclaimer>,
     pub reverb_needs_supply: Arc<AtomicBool>,
     pub crossfade_active: Arc<AtomicBool>,
     /// Co-owned `(sample_rate, ReverbSlot)` entries for currently alive `<= 2ch` sources.
@@ -120,6 +122,7 @@ impl Default for MasterFxHandles {
             bass_boost: Arc::new(BassBoostParams::default()),
             space_reverb: Arc::new(SpaceReverbParams::default()),
             reverb_exchange: Arc::new(ReverbBufferExchange::new()),
+            pitch_reclaimer: Arc::new(PitchBufferReclaimer::new()),
             reverb_needs_supply: Arc::new(AtomicBool::new(false)),
             crossfade_active: Arc::new(AtomicBool::new(false)),
             live_reverb_slots: Arc::new(Mutex::new(Vec::new())),
@@ -539,8 +542,7 @@ impl<S: Source> MasterFxSource<S> {
         let loudness_running = self.loudness_agc.is_active();
         let bass_might_run = self.bass.is_active() || self.bass_enabled_hint;
         let any_stage_fx = loudness_running || bass_might_run || self.reverb_attached;
-        let want_limiter =
-            any_stage_fx || self.crossfade_active_cached || self.eq_unclamped_cached;
+        let want_limiter = any_stage_fx || self.crossfade_active_cached || self.eq_unclamped_cached;
         if want_limiter {
             if !self.limiter_active {
                 self.limiter.reset_filters();
@@ -1150,8 +1152,8 @@ mod tests {
             SamplesBuffer::new(nz!(2), nz!(48_000), data),
             handles_hot.eq_params.clone(),
         );
-        let peak = MasterFxSource::new(eq_src, handles_hot)
-            .fold(0.0_f32, |acc, x| acc.max(x.abs()));
+        let peak =
+            MasterFxSource::new(eq_src, handles_hot).fold(0.0_f32, |acc, x| acc.max(x.abs()));
         assert!(
             peak <= HARD_CAP + 1e-5,
             "unclamped EQ boost exceeded master limiter cap: peak={peak}"
@@ -1225,14 +1227,14 @@ mod tests {
 
         // Rare >2ch fallback applies frame-aligned 6 ms fade-in on seek.
         let data4 = vec![0.6_f32; 4_800 * 4];
-        let mut src4 = MasterFxSource::new(
-            SamplesBuffer::new(nz!(4), nz!(48_000), data4),
-            handles,
-        );
+        let mut src4 = MasterFxSource::new(SamplesBuffer::new(nz!(4), nz!(48_000), data4), handles);
         src4.try_seek(Duration::from_millis(20)).unwrap();
         for ch in 0..4 {
             let s = src4.next().unwrap();
-            assert!(s.abs() < 1e-5, "4ch seek frame 0 ch={ch} must be 0.0, got {s}");
+            assert!(
+                s.abs() < 1e-5,
+                "4ch seek frame 0 ch={ch} must be 0.0, got {s}"
+            );
         }
         for _ in 0..(400 * 4) {
             let _ = src4.next().unwrap();
@@ -1260,7 +1262,10 @@ mod tests {
                 settled_peak = settled_peak.max(prev.abs());
             }
         }
-        assert!(settled_peak < 0.60, "expected AGC attenuation, got peak={settled_peak}");
+        assert!(
+            settled_peak < 0.60,
+            "expected AGC attenuation, got peak={settled_peak}"
+        );
 
         // Disable Normalize mid-stream: must glide smoothly over ~25 ms without a click step.
         handles.loudness.set_enabled(false);

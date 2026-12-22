@@ -23,11 +23,80 @@ use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rodio::source::SeekError;
 use rodio::Source;
+
+const PITCH_RECLAIM_CHANNEL_CAP: usize = 16;
+
+/// Retired WSOLA or resampler scratch buffers moved off the real-time audio thread
+/// via a bounded `std::sync::mpsc::sync_channel(16)` so `free()` never runs inside
+/// the CPAL/WASAPI/CoreAudio callback.
+pub(crate) enum PitchReclaimPacket {
+    Ola {
+        window: Vec<f32>,
+        overlap: Vec<f32>,
+        ref_tail_mono: Vec<f32>,
+        in_mono: Vec<f32>,
+        pref_sq: Vec<f32>,
+        in_buf: VecDeque<f32>,
+        out_buf: VecDeque<f32>,
+    },
+    Resamp {
+        raw_hist: Vec<f32>,
+        frame_scratch: Vec<f32>,
+        resamp_ring: VecDeque<f32>,
+        resamp_out: VecDeque<f32>,
+    },
+}
+
+/// Lock-free RT-to-background buffer reclaimer for `TimePitchSource`, backed by
+/// `std::sync::mpsc::sync_channel(16)` (zero new crate dependencies).
+///
+/// Each `TimePitchSource` clones its own `SyncSender` off-thread during construction
+/// and calls non-blocking `try_send` on the audio thread; `AudioEngine` drains and
+/// drops retired allocations off-thread in `service_fx_buffers()`.
+pub struct PitchBufferReclaimer {
+    tx_factory: Mutex<SyncSender<PitchReclaimPacket>>,
+    rx: Mutex<Receiver<PitchReclaimPacket>>,
+}
+
+impl Default for PitchBufferReclaimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PitchBufferReclaimer {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::sync_channel(PITCH_RECLAIM_CHANNEL_CAP);
+        Self {
+            tx_factory: Mutex::new(tx),
+            rx: Mutex::new(rx),
+        }
+    }
+
+    /// Off-thread: clones a dedicated bounded sender for a newly created `TimePitchSource`.
+    pub(crate) fn sender(&self) -> SyncSender<PitchReclaimPacket> {
+        self.tx_factory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Off-thread: drops all retired WSOLA/resampler buffers returned by audio threads.
+    pub fn drain_reclaimed(&self) -> usize {
+        let mut dropped = 0usize;
+        let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+        while rx.try_recv().is_ok() {
+            dropped += 1;
+        }
+        dropped
+    }
+}
 
 /// Lock-free atomic speed & pitch parameters shared between UI and audio output threads.
 pub struct TimePitchParams {
@@ -58,7 +127,8 @@ impl TimePitchParams {
         let stretch = (self.speed() / pitch_ratio).clamp(0.25, 4.0);
         self.pitch_ratio_bits
             .store(pitch_ratio.to_bits(), Ordering::Relaxed);
-        self.stretch_bits.store(stretch.to_bits(), Ordering::Relaxed);
+        self.stretch_bits
+            .store(stretch.to_bits(), Ordering::Relaxed);
         self.passthrough.store(
             (stretch - 1.0).abs() < 0.005 && (pitch_ratio - 1.0).abs() < 0.0005,
             Ordering::Relaxed,
@@ -211,23 +281,30 @@ pub struct TimePitchSource<S: Source> {
     cached_resample_ratio: f32,
     last_param_gen: u64,
     check_counter: u8,
+    reclaim_tx: Option<SyncSender<PitchReclaimPacket>>,
+    ola_reclaim_deferred: bool,
+    resamp_reclaim_deferred: bool,
 }
 
 impl<S: Source> TimePitchSource<S> {
+    /// Standalone constructor without off-thread reclaimer (used by DSP benchmarks and unit tests).
+    #[allow(dead_code)]
     pub fn new(inner: S, params: Arc<TimePitchParams>) -> Self {
-        Self::with_nudge(inner, params, None)
+        Self::with_nudge_and_reclaimer(inner, params, None, None)
     }
 
-    pub fn with_nudge(
+    pub(crate) fn with_nudge_and_reclaimer(
         inner: S,
         params: Arc<TimePitchParams>,
         nudge_bits: Option<Arc<AtomicU32>>,
+        reclaim_tx: Option<SyncSender<PitchReclaimPacket>>,
     ) -> Self {
         let channels = inner.channels().get().max(1) as usize;
         let sample_rate = inner.sample_rate().get();
         // ~40ms periodic Hann window (even length => hop_out = win_frames / 2 sums to exact 1.0).
         // ±12ms WSOLA search radius spans a full cycle down to ~41 Hz bass fundamentals.
-        // All buffers allocate lazily on first non-1.0x use and shrink back to 0 in passthrough.
+        // All buffers allocate lazily on first non-1.0x use and move off-thread for reclamation
+        // in passthrough without calling `shrink_to_fit()` / `free()` on the audio callback thread.
         let win_frames = (((sample_rate as usize) * 40 / 1000).clamp(512, 4096)) & !1;
         let hop_out = win_frames / 2;
         let seek_radius = ((sample_rate as usize) * 12 / 1000).clamp(128, 768);
@@ -267,6 +344,9 @@ impl<S: Source> TimePitchSource<S> {
             cached_resample_ratio: resample_ratio,
             last_param_gen,
             check_counter: 0,
+            reclaim_tx,
+            ola_reclaim_deferred: false,
+            resamp_reclaim_deferred: false,
         }
     }
 
@@ -305,6 +385,7 @@ impl<S: Source> TimePitchSource<S> {
     }
 
     fn ensure_ola_buffers(&mut self) {
+        self.ola_reclaim_deferred = false;
         if self.window.is_empty() {
             self.window = (0..self.win_frames)
                 .map(|i| 0.5 * (1.0 - (TAU * i as f32 / self.win_frames as f32).cos()))
@@ -317,50 +398,172 @@ impl<S: Source> TimePitchSource<S> {
         }
     }
 
+    #[inline]
+    fn has_ola_capacity(&self) -> bool {
+        self.window.capacity() > 0
+            || self.overlap.capacity() > 0
+            || self.ref_tail_mono.capacity() > 0
+            || self.in_mono.capacity() > 0
+            || self.pref_sq.capacity() > 0
+            || self.in_buf.capacity() > 0
+            || self.out_buf.capacity() > 0
+    }
+
+    fn restore_ola_packet(&mut self, packet: PitchReclaimPacket) {
+        if let PitchReclaimPacket::Ola {
+            window,
+            overlap,
+            ref_tail_mono,
+            in_mono,
+            pref_sq,
+            in_buf,
+            out_buf,
+        } = packet
+        {
+            self.window = window;
+            self.overlap = overlap;
+            self.ref_tail_mono = ref_tail_mono;
+            self.in_mono = in_mono;
+            self.pref_sq = pref_sq;
+            self.in_buf = in_buf;
+            self.out_buf = out_buf;
+        }
+    }
+
     fn release_ola_buffers(&mut self) {
-        if self.in_buf.is_empty() && self.out_buf.is_empty() && !self.window.is_empty() {
-            self.window.clear();
-            self.window.shrink_to_fit();
-            self.overlap.clear();
-            self.overlap.shrink_to_fit();
-            self.ref_tail_mono.clear();
-            self.ref_tail_mono.shrink_to_fit();
-            self.in_mono.clear();
-            self.in_mono.shrink_to_fit();
-            self.pref_sq.clear();
-            self.pref_sq.shrink_to_fit();
-            self.in_buf.shrink_to_fit();
-            self.out_buf.shrink_to_fit();
-            self.has_overlap_tail = false;
-            self.next_nominal_in = 0.0;
+        if !self.in_buf.is_empty() || !self.out_buf.is_empty() || !self.has_ola_capacity() {
+            return;
+        }
+        self.has_overlap_tail = false;
+        self.next_nominal_in = 0.0;
+
+        let Some(ref tx) = self.reclaim_tx else {
+            if !self.window.is_empty() {
+                self.window.clear();
+                self.overlap.clear();
+                self.ref_tail_mono.clear();
+                self.in_mono.clear();
+                self.pref_sq.clear();
+            }
+            return;
+        };
+        if self.ola_reclaim_deferred && self.check_counter != 0 {
+            return;
+        }
+
+        let packet = PitchReclaimPacket::Ola {
+            window: std::mem::take(&mut self.window),
+            overlap: std::mem::take(&mut self.overlap),
+            ref_tail_mono: std::mem::take(&mut self.ref_tail_mono),
+            in_mono: std::mem::take(&mut self.in_mono),
+            pref_sq: std::mem::take(&mut self.pref_sq),
+            in_buf: std::mem::take(&mut self.in_buf),
+            out_buf: std::mem::take(&mut self.out_buf),
+        };
+        match tx.try_send(packet) {
+            Ok(()) => {
+                self.ola_reclaim_deferred = false;
+            }
+            Err(TrySendError::Full(pkt)) => {
+                // Reclaim queue temporarily full: park buffers back without dropping/freeing
+                // on the RT audio thread and retry periodically once the watcher drains it.
+                self.restore_ola_packet(pkt);
+                self.ola_reclaim_deferred = true;
+            }
+            Err(TrySendError::Disconnected(pkt)) => {
+                self.restore_ola_packet(pkt);
+                self.window.clear();
+                self.overlap.clear();
+                self.ref_tail_mono.clear();
+                self.in_mono.clear();
+                self.pref_sq.clear();
+                self.reclaim_tx = None;
+                self.ola_reclaim_deferred = false;
+            }
         }
     }
 
     fn ensure_resamp_buffers(&mut self) {
+        self.resamp_reclaim_deferred = false;
         let ch = self.channels;
         if self.raw_hist.capacity() == 0 {
             self.raw_hist.reserve(3 * ch);
-            self.frame_scratch.resize(ch, 0.0);
             self.resamp_ring.reserve(4 * ch);
             self.resamp_out.reserve(ch * 4);
+        }
+        if self.frame_scratch.len() != ch {
+            self.frame_scratch.resize(ch, 0.0);
+        }
+    }
+
+    #[inline]
+    fn has_resamp_capacity(&self) -> bool {
+        self.raw_hist.capacity() > 0
+            || self.frame_scratch.capacity() > 0
+            || self.resamp_ring.capacity() > 0
+            || self.resamp_out.capacity() > 0
+    }
+
+    fn restore_resamp_packet(&mut self, packet: PitchReclaimPacket) {
+        if let PitchReclaimPacket::Resamp {
+            raw_hist,
+            frame_scratch,
+            resamp_ring,
+            resamp_out,
+        } = packet
+        {
+            self.raw_hist = raw_hist;
+            self.frame_scratch = frame_scratch;
+            self.resamp_ring = resamp_ring;
+            self.resamp_out = resamp_out;
         }
     }
 
     fn release_resamp_buffers(&mut self) {
-        if self.resamp_out.is_empty() && self.resamp_ring.is_empty() && self.raw_hist.capacity() > 0
+        if !self.resamp_out.is_empty()
+            || !self.resamp_ring.is_empty()
+            || !self.has_resamp_capacity()
         {
-            self.raw_hist.clear();
-            self.raw_hist.shrink_to_fit();
-            self.frame_scratch.clear();
-            self.frame_scratch.shrink_to_fit();
-            self.raw_hist_len = 0;
-            self.resamp_ring.clear();
-            self.resamp_ring.shrink_to_fit();
-            self.resamp_out.shrink_to_fit();
-            self.resamp_pos = 0.0;
-            self.resamp_initialized = false;
-            self.resamp_eof = false;
-            self.resamp_tail_frames = 0;
+            return;
+        }
+        self.raw_hist_len = 0;
+        self.resamp_pos = 0.0;
+        self.resamp_initialized = false;
+        self.resamp_eof = false;
+        self.resamp_tail_frames = 0;
+
+        let Some(ref tx) = self.reclaim_tx else {
+            if !self.raw_hist.is_empty() || !self.frame_scratch.is_empty() {
+                self.raw_hist.clear();
+                self.frame_scratch.clear();
+            }
+            return;
+        };
+        if self.resamp_reclaim_deferred && self.check_counter != 0 {
+            return;
+        }
+
+        let packet = PitchReclaimPacket::Resamp {
+            raw_hist: std::mem::take(&mut self.raw_hist),
+            frame_scratch: std::mem::take(&mut self.frame_scratch),
+            resamp_ring: std::mem::take(&mut self.resamp_ring),
+            resamp_out: std::mem::take(&mut self.resamp_out),
+        };
+        match tx.try_send(packet) {
+            Ok(()) => {
+                self.resamp_reclaim_deferred = false;
+            }
+            Err(TrySendError::Full(pkt)) => {
+                self.restore_resamp_packet(pkt);
+                self.resamp_reclaim_deferred = true;
+            }
+            Err(TrySendError::Disconnected(pkt)) => {
+                self.restore_resamp_packet(pkt);
+                self.raw_hist.clear();
+                self.frame_scratch.clear();
+                self.reclaim_tx = None;
+                self.resamp_reclaim_deferred = false;
+            }
         }
     }
 
@@ -375,8 +578,8 @@ impl<S: Source> TimePitchSource<S> {
 
     fn advance_input_window(&mut self) {
         let ch = self.channels;
-        let keep_from = (self.next_nominal_in.floor() as isize - self.seek_radius as isize)
-            .max(0) as usize;
+        let keep_from =
+            (self.next_nominal_in.floor() as isize - self.seek_radius as isize).max(0) as usize;
         if keep_from == 0 {
             return;
         }
@@ -792,13 +995,7 @@ impl<S: Source> TimePitchSource<S> {
             let ring = self.resamp_ring.make_contiguous();
             let t = self.resamp_pos.clamp(0.0, 1.0) as f32;
             for c in 0..ch {
-                let val = catmull_rom(
-                    ring[c],
-                    ring[ch + c],
-                    ring[2 * ch + c],
-                    ring[3 * ch + c],
-                    t,
-                );
+                let val = catmull_rom(ring[c], ring[ch + c], ring[2 * ch + c], ring[3 * ch + c], t);
                 self.resamp_out.push_back(val);
             }
         }
@@ -858,8 +1055,7 @@ impl<S: Source> Iterator for TimePitchSource<S> {
         // speed/pitch changed (immediate refresh) or AutoMix/WSOLA is active (every 64 samples).
         let cur_gen = self.params.generation();
         if cur_gen != self.last_param_gen
-            || (self.check_counter == 0
-                && (self.nudge_bits.is_some() || !self.cached_wsola_bypass))
+            || (self.check_counter == 0 && (self.nudge_bits.is_some() || !self.cached_wsola_bypass))
         {
             self.refresh_params();
         }
@@ -883,6 +1079,21 @@ impl<S: Source> Iterator for TimePitchSource<S> {
             self.resamp_ring.clear();
             self.release_resamp_buffers();
             None
+        }
+    }
+}
+
+impl<S: Source> Drop for TimePitchSource<S> {
+    fn drop(&mut self) {
+        if self.reclaim_tx.is_some() {
+            self.in_buf.clear();
+            self.out_buf.clear();
+            self.ola_reclaim_deferred = false;
+            self.release_ola_buffers();
+            self.resamp_ring.clear();
+            self.resamp_out.clear();
+            self.resamp_reclaim_deferred = false;
+            self.release_resamp_buffers();
         }
     }
 }
@@ -953,10 +1164,8 @@ mod tests {
     fn passthrough_preserves_exact_samples() {
         let params = Arc::new(TimePitchParams::default());
         let data: Vec<f32> = (0..256).map(|i| (i as f32 - 128.0) / 128.0).collect();
-        let src = TimePitchSource::new(
-            SamplesBuffer::new(nz!(2), nz!(44100), data.clone()),
-            params,
-        );
+        let src =
+            TimePitchSource::new(SamplesBuffer::new(nz!(2), nz!(44100), data.clone()), params);
         let out: Vec<f32> = src.collect();
         assert_eq!(out, data);
     }
@@ -998,12 +1207,15 @@ mod tests {
 
     #[test]
     fn passthrough_mode_keeps_zero_ola_buffer_allocations_and_frees_on_return() {
+        let reclaimer = PitchBufferReclaimer::new();
         let params = Arc::new(TimePitchParams::default());
         let sr = 48_000usize;
         let samples = vec![0.15f32; sr * 2 * 2];
-        let mut src = TimePitchSource::new(
+        let mut src = TimePitchSource::with_nudge_and_reclaimer(
             SamplesBuffer::new(nz!(2), nz!(48000), samples),
             params.clone(),
+            None,
+            Some(reclaimer.sender()),
         );
 
         for _ in 0..128 {
@@ -1031,6 +1243,10 @@ mod tests {
         assert_eq!(src.overlap.capacity(), 0);
         assert_eq!(src.in_buf.capacity(), 0);
         assert_eq!(src.out_buf.capacity(), 0);
+        assert!(
+            reclaimer.drain_reclaimed() >= 1,
+            "OLA buffers must be transferred off-thread via PitchBufferReclaimer"
+        );
     }
 
     fn stereo_sine(freq_hz: f32, amp: f32, sr: u32, secs: f32) -> Vec<f32> {
@@ -1139,14 +1355,16 @@ mod tests {
 
     #[test]
     fn automix_nudge_adjusts_tempo_and_returns_cleanly_to_passthrough() {
+        let reclaimer = PitchBufferReclaimer::new();
         let params = Arc::new(TimePitchParams::default());
         let nudge = Arc::new(AtomicU32::new(1.05f32.to_bits()));
         let sr = 48_000u32;
         let samples = stereo_sine(440.0, 0.5, sr, 2.0);
-        let mut src = TimePitchSource::with_nudge(
+        let mut src = TimePitchSource::with_nudge_and_reclaimer(
             SamplesBuffer::new(nz!(2), nz!(48000), samples),
             params,
             Some(nudge.clone()),
+            Some(reclaimer.sender()),
         );
 
         let mut left = Vec::with_capacity(sr as usize);
@@ -1171,6 +1389,10 @@ mod tests {
         );
         assert_eq!(src.raw_hist.capacity(), 0);
         assert_eq!(src.frame_scratch.capacity(), 0);
+        assert!(
+            reclaimer.drain_reclaimed() >= 1,
+            "resampler buffers must be transferred off-thread via PitchBufferReclaimer"
+        );
     }
 
     #[test]
@@ -1187,9 +1409,8 @@ mod tests {
             let start = (sr as usize) / 10;
             let end = left.len().saturating_sub((sr as usize) / 10);
             assert!(end > start + 2000);
-            let rms = (left[start..end].iter().map(|s| s * s).sum::<f32>()
-                / (end - start) as f32)
-                .sqrt();
+            let rms =
+                (left[start..end].iter().map(|s| s * s).sum::<f32>() / (end - start) as f32).sqrt();
             assert!(
                 rms > 0.25 && rms < 0.45,
                 "Unexpected RMS={rms:.4} at {speed}x {pitch_st:+.1} st"
@@ -1222,8 +1443,10 @@ mod tests {
 
         let sr = 48_000u32;
         let samples = stereo_sine(440.0, 0.5, sr, 0.25);
-        let mut src =
-            TimePitchSource::new(SamplesBuffer::new(nz!(2), nz!(48000), samples), params.clone());
+        let mut src = TimePitchSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48000), samples),
+            params.clone(),
+        );
 
         // Consume a few samples in 1.0x passthrough so check_counter != 0.
         for _ in 0..17 {
@@ -1240,5 +1463,78 @@ mod tests {
         assert_eq!(src.last_param_gen, 1);
         assert!((src.cached_resample_ratio - 2.0).abs() < 1e-5);
         assert!(!src.cached_wsola_bypass);
+    }
+
+    #[test]
+    fn pitch_buffer_reclaimer_moves_ola_and_resamp_buffers_off_rt_thread() {
+        let reclaimer = PitchBufferReclaimer::new();
+        let params = Arc::new(TimePitchParams::default());
+        params.set_speed(1.35);
+        params.set_pitch_semitones(3.0);
+
+        let sr = 48_000u32;
+        let samples = stereo_sine(440.0, 0.5, sr, 1.0);
+        let mut src = TimePitchSource::with_nudge_and_reclaimer(
+            SamplesBuffer::new(nz!(2), nz!(48000), samples),
+            params.clone(),
+            None,
+            Some(reclaimer.sender()),
+        );
+
+        // Engage both WSOLA and pitch resampler buffers.
+        for _ in 0..4096 {
+            assert!(src.next().is_some());
+        }
+        assert!(src.has_ola_capacity());
+        assert!(src.has_resamp_capacity());
+
+        // Return to 1.0x passthrough and drain exit bridge -> both stages hand off buffers.
+        params.set_speed(1.0);
+        params.set_pitch_semitones(0.0);
+        for _ in 0..8192 {
+            assert!(src.next().is_some());
+        }
+        assert!(
+            !src.has_ola_capacity(),
+            "WSOLA buffers must be moved out to reclaimer once passthrough settles"
+        );
+        assert!(
+            !src.has_resamp_capacity(),
+            "Resampler buffers must be moved out to reclaimer once passthrough settles"
+        );
+        assert_eq!(reclaimer.drain_reclaimed(), 2);
+        assert_eq!(reclaimer.drain_reclaimed(), 0);
+
+        // Full-channel backpressure: park buffers safely on RT thread until drained, then retry.
+        let filler = reclaimer.sender();
+        for _ in 0..PITCH_RECLAIM_CHANNEL_CAP {
+            filler
+                .try_send(PitchReclaimPacket::Resamp {
+                    raw_hist: Vec::new(),
+                    frame_scratch: Vec::new(),
+                    resamp_ring: VecDeque::new(),
+                    resamp_out: VecDeque::new(),
+                })
+                .unwrap();
+        }
+        params.set_pitch_semitones(2.0);
+        for _ in 0..2048 {
+            assert!(src.next().is_some());
+        }
+        assert!(src.has_resamp_capacity());
+        params.set_pitch_semitones(0.0);
+        for _ in 0..8192 {
+            assert!(src.next().is_some());
+        }
+        // Channel was full, so buffers stay parked safely on `src` (never dropped on RT).
+        assert!(src.has_ola_capacity());
+        assert!(src.has_resamp_capacity());
+        assert_eq!(reclaimer.drain_reclaimed(), PITCH_RECLAIM_CHANNEL_CAP);
+        for _ in 0..128 {
+            assert!(src.next().is_some());
+        }
+        assert!(!src.has_ola_capacity());
+        assert!(!src.has_resamp_capacity());
+        assert_eq!(reclaimer.drain_reclaimed(), 2);
     }
 }

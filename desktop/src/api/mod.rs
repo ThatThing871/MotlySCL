@@ -554,12 +554,33 @@ impl SoundCloudClient {
 
 const MAX_API_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_API_ERROR_BYTES: usize = 8 * 1024;
+const MAX_BOUNDED_PREALLOC_BYTES: usize = 4 * 1024 * 1024;
+
+/// Validates an optional `Content-Length` header against `max_bytes` and returns a safe
+/// pre-allocation capacity capped at `4 MiB` so valid responses avoid repeated `Vec` growth
+/// while oversized responses fail fast before reading the body.
+fn checked_bounded_prealloc(content_length: Option<u64>, max_bytes: usize) -> Result<usize, String> {
+    let Some(cl) = content_length else {
+        return Ok(0);
+    };
+    if cl > max_bytes as u64 {
+        return Err(format!(
+            "Response body Content-Length ({cl}) exceeded {max_bytes} byte safety limit"
+        ));
+    }
+    let cap = usize::try_from(cl)
+        .unwrap_or(max_bytes)
+        .min(max_bytes)
+        .min(MAX_BOUNDED_PREALLOC_BYTES);
+    Ok(cap)
+}
 
 pub(crate) async fn read_bounded_bytes(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut buf = Vec::new();
+    let initial_cap = checked_bounded_prealloc(resp.content_length(), max_bytes)?;
+    let mut buf = Vec::with_capacity(initial_cap);
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -955,5 +976,27 @@ mod tests {
         );
         let _ = client.no_redirect_http_client();
         assert!(client.no_redirect_http.get().is_some());
+    }
+
+    #[test]
+    fn bounded_prealloc_fast_rejects_oversized_content_length_and_caps_at_4mib() {
+        assert_eq!(checked_bounded_prealloc(None, MAX_API_JSON_BYTES), Ok(0));
+        assert_eq!(
+            checked_bounded_prealloc(Some(64 * 1024), MAX_API_JSON_BYTES),
+            Ok(64 * 1024)
+        );
+        // Valid 12 MiB payload under 16 MiB limit caps prealloc at 4 MiB.
+        assert_eq!(
+            checked_bounded_prealloc(Some(12 * 1024 * 1024), MAX_API_JSON_BYTES),
+            Ok(MAX_BOUNDED_PREALLOC_BYTES)
+        );
+        // Small limit (e.g. 256 KiB waveform) respects max_bytes as upper bound.
+        assert_eq!(
+            checked_bounded_prealloc(Some(256 * 1024), 256 * 1024),
+            Ok(256 * 1024)
+        );
+        // Declared Content-Length strictly above max_bytes rejects immediately.
+        assert!(checked_bounded_prealloc(Some(256 * 1024 + 1), 256 * 1024).is_err());
+        assert!(checked_bounded_prealloc(Some(u64::MAX), MAX_API_JSON_BYTES).is_err());
     }
 }
