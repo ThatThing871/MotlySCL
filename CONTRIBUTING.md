@@ -72,6 +72,22 @@ If your PR changes `desktop/Cargo.toml`:
 - Refresh `desktop/Cargo.lock` and confirm `cargo metadata --locked --format-version 1 >/dev/null` succeeds.
 - Gate every OS-only import (`windows-sys`, `objc2`, Unix `PermissionsExt`/`OpenOptionsExt`, etc.) cleanly with `#[cfg(...)]` so Linux, Windows, and macOS CI all pass `-D warnings`.
 
+### Audio DSP benchmarks (CodSpeed)
+
+`desktop/benches/audio_dsp.rs` measures the real-time audio chain every played sample goes through (EQ, speed/pitch, loudness, bass boost, reverb, limiter, resampler). The [CodSpeed workflow](.github/workflows/codspeed.yml) runs it on every pull request and reports CPU regressions as a PR comment.
+
+The bench compiles the DSP modules in `desktop/src/audio/` directly with `#[path]`, so keep `bass_boost`, `eq`, `fx_chain`, `loudness`, `pitch`, `resampler` and `space_reverb` free of dependencies on the rest of the app (UI, network, config).
+
+Run them locally inside `desktop/`:
+
+```bash
+cargo install cargo-codspeed --locked
+cargo codspeed build -m simulation
+cargo codspeed run -m simulation
+```
+
+Without the [CodSpeed CLI](https://codspeed.io/docs/cli) this only checks that the benchmarks run; `codspeed run -m simulation -- cargo codspeed run -m simulation` measures them.
+
 ---
 
 ## 3. Hard Guardrails (Protecting ~3.9 MB Tray RAM & Reliability)

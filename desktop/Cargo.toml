@@ -49,6 +49,14 @@ unicode-bidi-mirroring = "0.4"
 unicode-segmentation = "1"
 unicode-linebreak = "0.1"
 
+[dev-dependencies]
+# CodSpeed-instrumented drop-in for `divan`; see benches/audio_dsp.rs.
+divan = { version = "6.2.0", package = "codspeed-divan-compat" }
+
+[[bench]]
+name = "audio_dsp"
+harness = false
+
 [target.'cfg(target_os = "linux")'.dependencies]
 egui-winit = { version = "0.33", default-features = false, features = ["x11", "wayland"] }
 glutin = { version = "0.32", default-features = false, features = ["glx", "x11", "wayland", "egl"] }
