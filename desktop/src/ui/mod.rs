@@ -137,6 +137,62 @@ const HIDDEN_LIST_EVICT_DELAY: Duration = Duration::from_secs(7);
 const LIBRARY_KAWARP_IDLE_DELAY: Duration = Duration::from_secs(6);
 const NOW_PLAYING_IDLE_DELAY: Duration = Duration::from_secs(30);
 const OPEN_IDLE_TRIM_DELAY: Duration = Duration::from_secs(20);
+const SIDEBAR_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+const POST_ANIM_TRIM_DELAY: Duration = Duration::from_millis(250);
+
+/// Debounced persistence for `sidebar_collapsed`: never runs synchronous `save_config()` /
+/// `sync_all()` during a click or active spring frame. Starts a 400 ms countdown strictly
+/// AFTER the sidebar spring settles, and flushes synchronously on app exit / tray / minimize.
+#[derive(Debug, Default)]
+struct DeferredConfigSave {
+    dirty: bool,
+    save_at: Option<Instant>,
+}
+
+impl DeferredConfigSave {
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.save_at = None;
+    }
+
+    fn clear(&mut self) {
+        self.dirty = false;
+        self.save_at = None;
+    }
+
+    fn poll_due(&mut self, animating: bool, now: Instant) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        if animating {
+            self.save_at = None;
+            return false;
+        }
+        match self.save_at {
+            None => {
+                self.save_at = Some(now + SIDEBAR_SAVE_DEBOUNCE);
+                false
+            }
+            Some(due) if now >= due => {
+                self.dirty = false;
+                self.save_at = None;
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.save_at
+    }
+
+    fn take_pending_for_flush(&mut self) -> bool {
+        let was_dirty = self.dirty;
+        self.dirty = false;
+        self.save_at = None;
+        was_dirty
+    }
+}
 
 /// One-shot debounced open-window heap trim schedule: fires exactly ONCE ~20s after the
 /// most recent artwork decode burst or overlay/drawer/playlist close, then stays completely
@@ -507,6 +563,16 @@ pub struct MotlyApp {
     /// One-shot flag telling `runner.rs` to reclaim process pages AFTER `paint_and_update_textures`
     /// + `swap_buffers` finish deleting freed GPU textures / FBOs.
     post_paint_trim_requested: bool,
+    /// True while the floating Sidebar spring is actively expanding or collapsing.
+    sidebar_animating: bool,
+    /// True while any UI spring or sheet/sidebar transition is actively animating this frame.
+    ui_animation_active: bool,
+    /// Debounced `sidebar_collapsed` persistence (saves 400 ms after spring settles, or on exit).
+    pending_sidebar_save: DeferredConfigSave,
+    /// Defers `ctx.clear_animations()` from tab switches until the closing sidebar finishes settling.
+    pending_clear_animations: bool,
+    /// Defers immediate post-paint working-set trims until ~250 ms after active UI motion settles.
+    pending_trim_after_motion: bool,
     /// Armed whenever a high-glyph view (Lyrics, Discover, Artist Profile) was rendered or left
     /// so the next quiet transition runs a single bounded check (`>= 4 MiB`) to reclaim the atlas.
     font_atlas_reclaim_armed: bool,
@@ -1019,6 +1085,11 @@ impl MotlyApp {
             hidden_list_since: None,
             hidden_list_evicted: false,
             post_paint_trim_requested: false,
+            sidebar_animating: false,
+            ui_animation_active: false,
+            pending_sidebar_save: DeferredConfigSave::default(),
+            pending_clear_animations: false,
+            pending_trim_after_motion: false,
             font_atlas_reclaim_armed: false,
             open_idle_trim: OpenIdleTrimSchedule::default(),
             had_overlay_open: false,
@@ -1206,8 +1277,13 @@ impl MotlyApp {
         let mut freed_heavy = false;
         if plan.clear_animations_and_media_caches {
             // Bound `egui::AnimationManager` growth across scrolled virtualized track lists
-            // without ever clearing animations mid-frame (which would jitter hover transitions).
-            self.egui_ctx.clear_animations();
+            // without ever clearing animations mid-collapse (which would snap Sidebar hover
+            // fades while closing after a tab click).
+            if self.sidebar_animating {
+                self.pending_clear_animations = true;
+            } else {
+                self.egui_ctx.clear_animations();
+            }
             track_anim::clear();
             let active_art = self
                 .current_track()
@@ -1381,6 +1457,10 @@ impl MotlyApp {
         self.hidden_list_since = None;
         self.hidden_list_evicted = false;
         self.post_paint_trim_requested = false;
+        self.sidebar_animating = false;
+        self.ui_animation_active = false;
+        self.pending_clear_animations = false;
+        self.pending_trim_after_motion = false;
         self.font_atlas_reclaim_armed = false;
         self.open_idle_trim.clear();
         self.had_overlay_open = false;
@@ -1463,12 +1543,14 @@ impl MotlyApp {
             .save_to_with_mode(&self.cfg_path, self.paths.mode)
         {
             Ok(None) => {
-                // Clean save: credentials persisted, clear any prior warning state.
+                // Clean save: credentials and latest sidebar state persisted.
+                self.pending_sidebar_save.clear();
                 self.secret_store_warned = false;
             }
             Ok(Some(_warning)) => {
                 // Config file was written; only credentials could not be protected
                 // (no Secret Service). Warn once, not on every subsequent save.
+                self.pending_sidebar_save.clear();
                 if signed_in && !self.secret_store_warned {
                     self.secret_store_warned = true;
                     let s = tr(self.config.language);
@@ -2098,6 +2180,12 @@ impl NativeApp for MotlyApp {
         if forward_pending_tray_playback_actions(&self.tray_rx, &self.headless.tx) {
             self.explicit_quit = true;
         }
+        if !self.data_purged_clean
+            && !self.migration_failed_read_only
+            && self.pending_sidebar_save.take_pending_for_flush()
+        {
+            self.save_config();
+        }
         let snap = self.audio.snapshot();
         if snap.has_track {
             self.persist_current_progress(
@@ -2119,6 +2207,12 @@ impl NativeApp for MotlyApp {
     }
 
     fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context) {
+        if !self.data_purged_clean
+            && !self.migration_failed_read_only
+            && self.pending_sidebar_save.take_pending_for_flush()
+        {
+            self.save_config();
+        }
         self.release_idle_ui_resources(ctx);
         if let Some(ref tray) = self.tray {
             tray.mark_minimized();
@@ -2153,8 +2247,16 @@ impl NativeApp for MotlyApp {
         self.lyrics_smooth_pacing
     }
 
+    fn wants_smooth_ui_animation(&self) -> bool {
+        self.ui_animation_active
+    }
+
     fn take_post_paint_trim_request(&mut self) -> bool {
-        if self.lyrics_smooth_pacing {
+        if self.lyrics_smooth_pacing || self.ui_animation_active {
+            if self.post_paint_trim_requested {
+                self.post_paint_trim_requested = false;
+                self.pending_trim_after_motion = true;
+            }
             return false;
         }
         std::mem::replace(&mut self.post_paint_trim_requested, false)
@@ -2167,6 +2269,9 @@ impl NativeApp for MotlyApp {
     fn on_exit(&mut self, window: &Window) {
         if !self.data_purged_clean && !self.migration_failed_read_only {
             self.persist_window_geometry_on_exit(window);
+            if self.pending_sidebar_save.take_pending_for_flush() {
+                self.save_config();
+            }
             self.flush_progress_sync_on_exit();
         }
         self.presence.shutdown();
@@ -2181,6 +2286,8 @@ impl NativeApp for MotlyApp {
         }
         let _font_atlas_sync = theme::begin_frame_font_atlas_sync(ctx);
         track_anim::begin_frame();
+        spring::begin_frame();
+        self.sidebar_animating = false;
         self.track_window_geometry(window);
 
         // macOS: AppKit throws if the main menu is replaced while it is still
@@ -2564,6 +2671,8 @@ impl NativeApp for MotlyApp {
                 .and_then(|t| t.artwork_url.as_deref().or(t.artist_avatar_url.as_deref()));
             self.run_hidden_list_cache_eviction(ctx, mini_active_art);
             let mini_toast_active = self.render_toast(ctx, now);
+            self.ui_animation_active = spring::any_active_this_frame();
+            self.poll_deferred_sidebar_save(ctx);
             self.poll_deferred_trim(ctx);
             track_anim::prune();
             if mini_toast_active {
@@ -2856,8 +2965,12 @@ impl NativeApp for MotlyApp {
                     lang: self.config.language,
                 },
             );
+            self.sidebar_animating = side_action.animating;
+            if side_action.collapsed_changed {
+                self.mark_sidebar_state_dirty();
+            }
             if let Some(tab) = side_action.tab_clicked {
-                self.config.sidebar_collapsed = true;
+                self.collapse_sidebar_smoothly(ctx);
                 if tab == NavTab::Settings && page_before_sidebar.tab != NavTab::Settings {
                     self.return_page = Some(page_before_sidebar);
                 } else if tab != NavTab::Settings {
@@ -2902,6 +3015,7 @@ impl NativeApp for MotlyApp {
                 }
             }
             if let Some(pid) = side_action.open_playlist {
+                self.collapse_sidebar_smoothly(ctx);
                 let was_profile = self.profile_view_open;
                 self.profile_view_open = false;
                 self.clear_profile_state();
@@ -2910,20 +3024,17 @@ impl NativeApp for MotlyApp {
                 if was_profile || freed_heavy {
                     self.post_paint_trim_requested = true;
                 }
-                self.config.sidebar_collapsed = true;
                 self.trigger_playlist_tracks(pid, true);
             }
-            if side_action.collapsed_changed {
-                self.save_config();
-            }
             if let Some(q) = side_action.submit_search {
-                self.config.sidebar_collapsed = true;
+                self.collapse_sidebar_smoothly(ctx);
                 self.trigger_search(q, false);
             }
             if side_action.clear_search {
                 self.clear_search_state();
             }
             if side_action.open_account_settings {
+                self.collapse_sidebar_smoothly(ctx);
                 self.toggle_settings(SettingsTab::Account);
             }
             if let Some(url) = side_action.open_update_url {
@@ -4187,6 +4298,9 @@ impl NativeApp for MotlyApp {
             self.run_hidden_list_cache_eviction(ctx, active_art_url);
         }
 
+        self.ui_animation_active =
+            spring::any_active_this_frame() || sheet_animating || self.sidebar_animating;
+        self.poll_deferred_sidebar_save(ctx);
         self.poll_deferred_trim(ctx);
         track_anim::prune();
 
@@ -4235,8 +4349,65 @@ impl NativeApp for MotlyApp {
 }
 
 impl MotlyApp {
+    fn mark_sidebar_state_dirty(&mut self) {
+        if self.migration_failed_read_only {
+            return;
+        }
+        self.data_purged_clean = false;
+        self.pending_sidebar_save.mark_dirty();
+    }
+
+    fn collapse_sidebar_smoothly(&mut self, ctx: &egui::Context) {
+        if !self.config.sidebar_collapsed {
+            self.config.sidebar_collapsed = true;
+            self.mark_sidebar_state_dirty();
+            if crate::ui::theme::backdrop_effects_enabled() {
+                self.sidebar_animating = true;
+                spring::mark_active();
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn poll_deferred_sidebar_save(&mut self, ctx: &egui::Context) {
+        if self.data_purged_clean || self.migration_failed_read_only {
+            self.pending_sidebar_save.clear();
+            return;
+        }
+        let now_inst = Instant::now();
+        if self
+            .pending_sidebar_save
+            .poll_due(self.sidebar_animating, now_inst)
+        {
+            self.save_config();
+        } else if let Some(due) = self.pending_sidebar_save.next_deadline() {
+            ctx.request_repaint_after(due.saturating_duration_since(now_inst));
+        }
+    }
+
     fn poll_deferred_trim(&mut self, ctx: &egui::Context) {
         let now_inst = Instant::now();
+        if self.ui_animation_active {
+            // Never clear animations or trim OS pages mid-slide; schedule a single trim
+            // ~250 ms after the sidebar/sheet spring settles.
+            if self.post_paint_trim_requested {
+                self.post_paint_trim_requested = false;
+                self.pending_trim_after_motion = true;
+            }
+            return;
+        }
+        if self.pending_clear_animations {
+            self.pending_clear_animations = false;
+            ctx.clear_animations();
+        }
+        if self.pending_trim_after_motion {
+            self.pending_trim_after_motion = false;
+            let due = now_inst + POST_ANIM_TRIM_DELAY;
+            self.pending_settings_trim_at = Some(
+                self.pending_settings_trim_at
+                    .map_or(due, |prev| prev.max(due)),
+            );
+        }
         if let Some(trim_at) = self.pending_settings_trim_at {
             if now_inst >= trim_at {
                 self.pending_settings_trim_at = None;
@@ -4523,6 +4694,7 @@ impl MotlyApp {
         self.migration_failed_read_only = false;
         // Keep `data_purged_clean = true` (and `progress_saver` quiesced) so exiting right after
         // Reset leaves zero files written back to disk.
+        self.pending_sidebar_save.clear();
         self.data_purged_clean = true;
 
         let s = tr(toast_lang);
@@ -5097,6 +5269,48 @@ mod tests {
         sched.note_activity(t_burst2);
         sched.clear();
         assert_eq!(sched.next_deadline(), None);
+    }
+
+    #[test]
+    fn deferred_config_save_waits_for_animation_settle_debounces_and_flushes_on_exit() {
+        let t0 = Instant::now();
+        let mut saver = DeferredConfigSave::default();
+        assert!(!saver.poll_due(false, t0));
+        assert_eq!(saver.next_deadline(), None);
+
+        // Toggle while animating: never saves and never arms countdown mid-flight.
+        saver.mark_dirty();
+        assert!(!saver.poll_due(true, t0));
+        assert_eq!(saver.next_deadline(), None);
+        assert!(!saver.poll_due(true, t0 + Duration::from_secs(1)));
+        assert_eq!(saver.next_deadline(), None);
+
+        // Once settled, arms 400 ms debounce without blocking the settle frame itself.
+        let t_settle = t0 + Duration::from_millis(250);
+        assert!(!saver.poll_due(false, t_settle));
+        assert_eq!(
+            saver.next_deadline(),
+            Some(t_settle + SIDEBAR_SAVE_DEBOUNCE)
+        );
+        assert!(!saver.poll_due(false, t_settle + Duration::from_millis(200)));
+
+        // Re-animating mid-countdown cancels the deadline until motion settles again.
+        assert!(!saver.poll_due(true, t_settle + Duration::from_millis(250)));
+        assert_eq!(saver.next_deadline(), None);
+
+        let t_settle2 = t_settle + Duration::from_millis(500);
+        assert!(!saver.poll_due(false, t_settle2));
+        assert!(saver.poll_due(false, t_settle2 + SIDEBAR_SAVE_DEBOUNCE));
+        // Fires strictly once, then disarms completely (0 Hz idle).
+        assert_eq!(saver.next_deadline(), None);
+        assert!(!saver.poll_due(false, t_settle2 + Duration::from_secs(5)));
+
+        // Closing the app before debounce elapses flushes synchronously once.
+        saver.mark_dirty();
+        assert!(!saver.poll_due(true, t_settle2));
+        assert!(saver.take_pending_for_flush());
+        assert!(!saver.take_pending_for_flush());
+        assert!(!saver.poll_due(false, t_settle2 + Duration::from_secs(1)));
     }
 
     #[test]

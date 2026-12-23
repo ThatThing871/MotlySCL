@@ -161,6 +161,12 @@ pub trait NativeApp {
     fn wants_smooth_lyrics_pacing(&self) -> bool {
         false
     }
+    /// Returns `true` while any UI spring or sidebar/sheet transition is actively animating
+    /// so the runner keeps native VSync fluidity even while the pointer moves, without
+    /// disabling the 60 Hz free-hover cap or 0% CPU idle sleep once settled.
+    fn wants_smooth_ui_animation(&self) -> bool {
+        false
+    }
     /// Returns `true` once after a discrete UI/GPU cache eviction or tab leave so the
     /// runner can reclaim freed pages AFTER `paint_and_update_textures` + `swap_buffers`
     /// have released evicted OpenGL textures and FBOs (never during smooth 60fps animations).
@@ -458,15 +464,18 @@ fn cursor_move_repaint_deadline(
 ///
 /// `egui` returns `Duration::ZERO` on every pass whose `raw_input.events` is non-empty,
 /// including free-hover `PointerMoved` passes. Without clamping that zero delay on
-/// hover-only frames (`!primary_down`), `next_repaint` resets to `now` and falls down to
-/// the 8 ms wait floor (~125 Hz) instead of honoring the ~60 Hz (`16 ms`) hover cap.
+/// hover-only frames (`!any_button_down && !active_ui_animation`), `next_repaint` resets
+/// to `now` and falls down to the 8 ms wait floor (~125 Hz) instead of honoring the
+/// ~60 Hz (`16 ms`) hover cap. While a UI spring animation is active, zero-delay repaints
+/// pass straight through so moving the cursor never drops animations to 30 FPS.
 fn viewport_repaint_deadline(
     delay: Duration,
     hover_only_input: bool,
+    active_ui_animation: bool,
     pass_start: Instant,
     now: Instant,
 ) -> Instant {
-    if hover_only_input && delay.is_zero() {
+    if hover_only_input && !active_ui_animation && delay.is_zero() {
         (pass_start + CURSOR_MOVE_MIN_INTERVAL).max(now)
     } else {
         now + delay
@@ -690,13 +699,18 @@ fn compute_wait_deadline(
     next_repaint: Option<Instant>,
     startup_trim_at: Option<Instant>,
     redraw_watchdog_at: Option<Instant>,
+    active_ui_animation: bool,
     now: Instant,
 ) -> Option<Instant> {
     let earliest = [next_repaint, startup_trim_at, redraw_watchdog_at]
         .into_iter()
         .flatten()
         .min();
-    earliest.map(|t| t.max(now + Duration::from_millis(8)))
+    if active_ui_animation {
+        earliest.map(|t| t.max(now))
+    } else {
+        earliest.map(|t| t.max(now + Duration::from_millis(8)))
+    }
 }
 
 #[must_use]
@@ -1155,6 +1169,7 @@ impl MotlyRunner {
         let mut cancel_close = false;
         let mut actions_requested: Vec<ActionRequested> = Vec::new();
         let gpu_occluded = Self::is_gpu_occluded(st);
+        let active_ui_anim = st.app.wants_smooth_ui_animation();
         for (
             _,
             ViewportOutput {
@@ -1173,6 +1188,7 @@ impl MotlyRunner {
                     let when = viewport_repaint_deadline(
                         delay,
                         hover_only_input,
+                        active_ui_anim,
                         pass_start,
                         Instant::now(),
                     );
@@ -1373,10 +1389,18 @@ impl MotlyRunner {
                 AMBIENT_GPU_IDLE_RELEASE_FRAMES,
             );
             st.gl_state.swap_buffers();
-            let want_trim =
-                fbos_released || ambient_released || st.app.take_post_paint_trim_request();
-            if want_trim && !st.app.wants_smooth_lyrics_pacing() {
+            let gpu_released = fbos_released || ambient_released;
+            let app_trim = st.app.take_post_paint_trim_request();
+            if (gpu_released || app_trim) && !st.app.wants_smooth_lyrics_pacing() && !active_ui_anim
+            {
                 crate::platform::trim_process_memory();
+            } else if gpu_released {
+                // Retain GPU-release cleanup until active animations settle instead of dropping it.
+                let deferred = Instant::now() + Duration::from_millis(250);
+                st.startup_trim_at = Some(
+                    st.startup_trim_at
+                        .map_or(deferred, |prev| prev.min(deferred)),
+                );
             }
 
             if !hidden.load(Ordering::Acquire)
@@ -1866,7 +1890,11 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         } else if resp.repaint && !st.occluded && st.gl_state.window.is_minimized() != Some(true) {
             let now = Instant::now();
             let due = if is_cursor_moved {
-                cursor_move_repaint_deadline(st.last_paint_at, st.held_mouse_buttons != 0, now)
+                cursor_move_repaint_deadline(
+                    st.last_paint_at,
+                    st.held_mouse_buttons != 0 || st.app.wants_smooth_ui_animation(),
+                    now,
+                )
             } else {
                 now
             };
@@ -1912,10 +1940,19 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
 
         let now = Instant::now();
+        let occluded = Self::is_gpu_occluded(st);
+        let active_ui_anim = st.app.wants_smooth_ui_animation() && !occluded;
+        let smooth_lyrics_visible = st.app.wants_smooth_lyrics_pacing() && !occluded;
         if let Some(trim_at) = st.startup_trim_at {
             if now >= trim_at {
-                st.startup_trim_at = None;
-                crate::platform::trim_process_memory();
+                if active_ui_anim || smooth_lyrics_visible {
+                    // Defer past active visible animations so we never stall mid-slide
+                    // AND never leave an expired `<= now` deadline in `compute_wait_deadline`.
+                    st.startup_trim_at = Some(now + Duration::from_millis(250));
+                } else {
+                    st.startup_trim_at = None;
+                    crate::platform::trim_process_memory();
+                }
             }
         }
 
@@ -1962,8 +1999,13 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 let cover_tick = Some(now + COVER_RECHECK_INTERVAL);
                 #[cfg(not(target_os = "windows"))]
                 let cover_tick: Option<Instant> = None;
-                let target =
-                    compute_wait_deadline(st.next_repaint, st.startup_trim_at, cover_tick, now);
+                let target = compute_wait_deadline(
+                    st.next_repaint,
+                    st.startup_trim_at,
+                    cover_tick,
+                    false,
+                    now,
+                );
                 if let Some(deadline) = target {
                     event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
                 } else {
@@ -1986,9 +2028,17 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             st.redraw_queued_at = None;
         }
 
+        let redraw_timeout = if active_ui_anim {
+            SMOOTH_LYRICS_WATCHDOG
+        } else {
+            REDRAW_QUEUE_TIMEOUT
+        };
+
         // Self-heal any dropped/coalesced `RDW_INTERNALPAINT` after DWM / elevated window teardown.
         if let Some(queued_at) = st.redraw_queued_at {
-            if !Self::is_gpu_occluded(st) && !is_redraw_pending(Some(queued_at), now) {
+            if !Self::is_gpu_occluded(st)
+                && !is_redraw_pending_within(Some(queued_at), now, redraw_timeout)
+            {
                 st.redraw_queued_at = Some(now);
                 st.gl_state.window.request_redraw();
             }
@@ -2002,21 +2052,25 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                     // state (audio track advance, OAuth completion, tray sync) and park again.
                     st.redraw_queued_at = None;
                     Self::paint_frame(st, &self.window_hidden, event_loop);
-                } else if !is_redraw_pending(st.redraw_queued_at, now) {
+                } else if !is_redraw_pending_within(st.redraw_queued_at, now, redraw_timeout) {
                     st.redraw_queued_at = Some(now);
                     st.gl_state.window.request_redraw();
                 }
                 if !event_loop.exiting() {
-                    let redraw_watchdog = st.redraw_queued_at.map(|t| t + REDRAW_QUEUE_TIMEOUT);
+                    let redraw_watchdog = st.redraw_queued_at.map(|t| t + redraw_timeout);
                     let aux = compute_aux_deadline(
                         redraw_watchdog,
                         st.covered_by_foreground,
                         st.next_repaint.is_some(),
                         now,
                     );
-                    if let Some(target) =
-                        compute_wait_deadline(st.next_repaint, st.startup_trim_at, aux, now)
-                    {
+                    if let Some(target) = compute_wait_deadline(
+                        st.next_repaint,
+                        st.startup_trim_at,
+                        aux,
+                        active_ui_anim,
+                        now,
+                    ) {
                         event_loop.set_control_flow(ControlFlow::WaitUntil(target));
                     } else {
                         event_loop.set_control_flow(ControlFlow::Wait);
@@ -2026,14 +2080,20 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             }
         }
 
-        let redraw_watchdog = st.redraw_queued_at.map(|t| t + REDRAW_QUEUE_TIMEOUT);
+        let redraw_watchdog = st.redraw_queued_at.map(|t| t + redraw_timeout);
         let aux = compute_aux_deadline(
             redraw_watchdog,
             st.covered_by_foreground,
             st.next_repaint.is_some(),
             now,
         );
-        if let Some(target) = compute_wait_deadline(st.next_repaint, st.startup_trim_at, aux, now) {
+        if let Some(target) = compute_wait_deadline(
+            st.next_repaint,
+            st.startup_trim_at,
+            aux,
+            active_ui_anim,
+            now,
+        ) {
             event_loop.set_control_flow(ControlFlow::WaitUntil(target));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -2091,36 +2151,47 @@ mod tests {
     #[test]
     fn wait_deadline_picks_earliest_and_clamps_minimum_gap() {
         let now = Instant::now();
-        assert_eq!(compute_wait_deadline(None, None, None, now), None);
+        assert_eq!(compute_wait_deadline(None, None, None, false, now), None);
 
         let trim = now + Duration::from_secs(4);
         assert_eq!(
-            compute_wait_deadline(None, Some(trim), None, now),
+            compute_wait_deadline(None, Some(trim), None, false, now),
             Some(trim)
         );
 
         let repaint = now + Duration::from_millis(250);
         assert_eq!(
-            compute_wait_deadline(Some(repaint), Some(trim), None, now),
+            compute_wait_deadline(Some(repaint), Some(trim), None, false, now),
             Some(repaint)
         );
 
         let trim_soon = now + Duration::from_millis(20);
         assert_eq!(
-            compute_wait_deadline(Some(repaint), Some(trim_soon), None, now),
+            compute_wait_deadline(Some(repaint), Some(trim_soon), None, false, now),
             Some(trim_soon)
         );
 
         // Pending redraw watchdog prevents infinite Wait if a WM_PAINT is dropped
         let watchdog = now + REDRAW_QUEUE_TIMEOUT;
         assert_eq!(
-            compute_wait_deadline(None, Some(trim), Some(watchdog), now),
+            compute_wait_deadline(None, Some(trim), Some(watchdog), false, now),
             Some(watchdog)
+        );
+
+        // Idle mode preserves the 8ms sleep floor; active UI animation honors exact short deadlines.
+        let near = now + Duration::from_millis(2);
+        assert_eq!(
+            compute_wait_deadline(Some(near), None, None, false, now),
+            Some(now + Duration::from_millis(8))
+        );
+        assert_eq!(
+            compute_wait_deadline(Some(near), None, None, true, now),
+            Some(near)
         );
 
         // Tiny sub-8ms timer is clamped so the event loop never hot-spins.
         let tiny = now + Duration::from_millis(1);
-        let clamped = compute_wait_deadline(Some(tiny), None, None, now).unwrap();
+        let clamped = compute_wait_deadline(Some(tiny), None, None, false, now).unwrap();
         assert!(clamped >= now + Duration::from_millis(8));
     }
 
@@ -2386,18 +2457,24 @@ mod tests {
         // free-hover cadence stays ~60 Hz instead of dropping to the 8ms wait floor.
         let now_after_pass = t0 + Duration::from_millis(2);
         assert_eq!(
-            viewport_repaint_deadline(Duration::ZERO, true, t0, now_after_pass),
+            viewport_repaint_deadline(Duration::ZERO, true, false, t0, now_after_pass),
             t0 + CURSOR_MOVE_MIN_INTERVAL
+        );
+        // While a UI spring animation is running, hover-only passes keep immediate cadence
+        // so moving the cursor during Sidebar/sheet slides never drops frames to 30 FPS.
+        assert_eq!(
+            viewport_repaint_deadline(Duration::ZERO, true, true, t0, now_after_pass),
+            now_after_pass
         );
         // Non-hover passes (clicks, keys, drags, scroll) keep zero-delay immediate repaints.
         assert_eq!(
-            viewport_repaint_deadline(Duration::ZERO, false, t0, now_after_pass),
+            viewport_repaint_deadline(Duration::ZERO, false, false, t0, now_after_pass),
             now_after_pass
         );
         // Explicit non-zero delays (e.g. 33ms animation or 333ms idle drift) stay untouched.
         let anim_delay = Duration::from_millis(33);
         assert_eq!(
-            viewport_repaint_deadline(anim_delay, true, t0, now_after_pass),
+            viewport_repaint_deadline(anim_delay, true, false, t0, now_after_pass),
             now_after_pass + anim_delay
         );
 

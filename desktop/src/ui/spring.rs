@@ -7,12 +7,56 @@
 //! Automatically settles cleanly to the exact target with zero velocity and stops
 //! requesting repaints so the event loop stays at `0% CPU` when idle.
 
+use std::cell::Cell;
+
 use egui::{Context, Id};
 
 use crate::ui::theme::backdrop_effects_enabled;
 
 const MAX_DT_SECS: f32 = 0.05;
 const SUBSTEP_SECS: f32 = 1.0 / 120.0;
+
+thread_local! {
+    static SPRING_ACTIVE_THIS_FRAME: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Resets the per-frame active-spring flag at the beginning of `MotlyApp::update`.
+pub(crate) fn begin_frame() {
+    SPRING_ACTIVE_THIS_FRAME.with(|flag| flag.set(false));
+}
+
+/// Marks a UI spring / transition active on the current frame so `runner.rs` preserves
+/// full native VSync cadence without applying the free-hover throttle or idle sleep clamp.
+pub(crate) fn mark_active() {
+    SPRING_ACTIVE_THIS_FRAME.with(|flag| flag.set(true));
+}
+
+/// Returns `true` if any UI spring moved or was triggered during the current frame.
+pub(crate) fn any_active_this_frame() -> bool {
+    SPRING_ACTIVE_THIS_FRAME.with(Cell::get)
+}
+
+/// Caps elapsed spring time by `egui::InputState::stable_dt` as well as `MAX_DT_SECS`
+/// so the first frame after reactive idle sleep ramps smoothly from rest instead of
+/// teleporting `50ms` in a single frame.
+pub(crate) fn effective_spring_dt(raw_dt: f32, stable_dt: f32, at_target: bool) -> f32 {
+    let clamped_raw = if raw_dt.is_finite() {
+        raw_dt.clamp(0.0, MAX_DT_SECS)
+    } else {
+        0.0
+    };
+    let safe_stable = if stable_dt.is_finite() && stable_dt > 0.0 {
+        stable_dt.clamp(0.0, MAX_DT_SECS)
+    } else {
+        clamped_raw
+    };
+    let dt = clamped_raw.min(safe_stable);
+    if dt <= 1e-6 && !at_target {
+        SUBSTEP_SECS
+    } else {
+        dt
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SpringState {
@@ -84,7 +128,7 @@ pub fn spring_f32(
     damping: f32,
     pos_eps: f32,
 ) -> (f32, f32) {
-    let now = ctx.input(|i| i.time);
+    let (now, stable_dt) = ctx.input(|i| (i.time, i.stable_dt));
     if !backdrop_effects_enabled() {
         return (target, 0.0);
     }
@@ -101,18 +145,12 @@ pub fn spring_f32(
         return (target, 0.0);
     }
 
-    let dt = ((now - state.last_time) as f32).clamp(0.0, MAX_DT_SECS);
+    let raw_dt = (now - state.last_time) as f32;
     state.last_time = now;
 
-    // If the target jumped while the app was idle (dt == 0 on first frame after wake),
-    // seed a single nominal substep so motion begins immediately on the very next frame.
-    let eff_dt = if dt <= 1e-6 && (state.pos - target).abs() > pos_eps {
-        SUBSTEP_SECS
-    } else {
-        dt
-    };
-
     let vel_eps = (pos_eps * 12.0).max(0.01);
+    let at_target = (state.pos - target).abs() <= pos_eps && state.vel.abs() <= vel_eps;
+    let eff_dt = effective_spring_dt(raw_dt, stable_dt, at_target);
     let moving = state.step(target, eff_dt, stiffness, damping, pos_eps, vel_eps);
 
     ctx.data_mut(|d| {
@@ -120,6 +158,7 @@ pub fn spring_f32(
     });
 
     if moving {
+        mark_active();
         ctx.request_repaint();
     }
 
@@ -277,5 +316,72 @@ mod tests {
         assert!(!moving);
         assert_eq!(s.pos, 0.0);
         assert_eq!(s.vel, 0.0);
+    }
+
+    #[test]
+    fn effective_spring_dt_caps_idle_sleep_gap_to_stable_dt_and_seeds_zero_dt() {
+        let frame_60hz = 1.0_f32 / 60.0;
+        // After a long reactive idle sleep (5s raw gap), clamp to predicted stable_dt (~16.67ms)
+        // instead of teleporting MAX_DT_SECS (50ms) on Frame 1.
+        let after_idle = effective_spring_dt(5.0, frame_60hz, false);
+        assert!((after_idle - frame_60hz).abs() < 1e-6);
+
+        // Zero-dt wake when off target seeds one gentle 120Hz substep so motion starts cleanly.
+        assert!((effective_spring_dt(0.0, frame_60hz, false) - SUBSTEP_SECS).abs() < 1e-6);
+        // Zero-dt while already settled stays 0.0.
+        assert_eq!(effective_spring_dt(0.0, frame_60hz, true), 0.0);
+        // Non-finite / zero stable_dt falls back cleanly to clamped raw_dt.
+        assert!((effective_spring_dt(0.012, f32::NAN, false) - 0.012).abs() < 1e-6);
+        assert!((effective_spring_dt(0.25, 0.0, false) - MAX_DT_SECS).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sidebar_macos_spring_reaches_90_percent_near_220ms_without_overshoot() {
+        let mut s = SpringState::new(1.0, 0.0);
+        let dt = 1.0_f32 / 60.0;
+        // Frame 1 with stable_dt should ramp gently (< 6% of travel), never teleport +25%.
+        let moving_f1 = s.step(0.0, dt, 320.0, 35.8, 0.002, 0.024);
+        assert!(moving_f1);
+        assert!(
+            1.0 - s.pos < 0.06,
+            "first frame must ease smoothly from rest, got expand_t={}",
+            1.0 - s.pos
+        );
+        // At ~217ms (13 frames at 60Hz), critically damped macOS spring reaches ~90% completion.
+        for _ in 1..13 {
+            s.step(0.0, dt, 320.0, 35.8, 0.002, 0.024);
+            assert!(
+                (0.0..=1.0).contains(&s.pos),
+                "critically damped sidebar must not overshoot: {}",
+                s.pos
+            );
+        }
+        let expand_217ms = 1.0 - s.pos;
+        assert!(
+            (0.85..=0.95).contains(&expand_217ms),
+            "expected ~90% near 220ms, got {expand_217ms}"
+        );
+        // Settles cleanly with zero residual velocity within 1 second.
+        let mut moving = true;
+        for _ in 0..60 {
+            moving = s.step(0.0, dt, 320.0, 35.8, 0.002, 0.024);
+            assert!((0.0..=1.0).contains(&s.pos));
+            if !moving {
+                break;
+            }
+        }
+        assert!(!moving);
+        assert_eq!(s.pos, 0.0);
+        assert_eq!(s.vel, 0.0);
+    }
+
+    #[test]
+    fn active_spring_flag_resets_per_frame() {
+        begin_frame();
+        assert!(!any_active_this_frame());
+        mark_active();
+        assert!(any_active_this_frame());
+        begin_frame();
+        assert!(!any_active_this_frame());
     }
 }
