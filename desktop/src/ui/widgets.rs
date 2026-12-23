@@ -1010,6 +1010,31 @@ pub fn paint_spinner(painter: &Painter, center: Pos2, radius: f32, time: f64, co
     painter.add(Shape::line(pts, Stroke::new(2.2_f32, color)));
 }
 
+/// Paints single-line truncated text onto any `Painter` (including clipped sub-painters)
+/// without creating a child `Ui` or advancing the parent's auto-ID counter.
+///
+/// Uses `Color32::PLACEHOLDER` inside the `LayoutJob` so animating text alpha/color
+/// hits `egui::GalleyCache` on every frame instead of re-shaping text from scratch.
+pub fn paint_text_elided_on(
+    ctx: &egui::Context,
+    painter: &Painter,
+    pos: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> Rect {
+    let mut job = egui::text::LayoutJob::single_section(
+        elided_text(ctx, text, &font, max_width.max(12.0)).into_owned(),
+        egui::text::TextFormat::simple(font, Color32::PLACEHOLDER),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(12.0));
+    let galley = ctx.fonts_mut(|f| f.layout_job(job));
+    let rect = Rect::from_min_size(pos, galley.size());
+    painter.galley(pos, galley, color);
+    rect
+}
+
 pub fn text_elided(
     ui: &Ui,
     pos: Pos2,
@@ -1018,15 +1043,7 @@ pub fn text_elided(
     color: Color32,
     max_width: f32,
 ) -> Rect {
-    let mut job = egui::text::LayoutJob::single_section(
-        elided_text(ui.ctx(), text, &font, max_width.max(12.0)).into_owned(),
-        egui::text::TextFormat::simple(font, color),
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(12.0));
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
-    let rect = Rect::from_min_size(pos, galley.size());
-    ui.painter().galley(pos, galley, color);
-    rect
+    paint_text_elided_on(ui.ctx(), ui.painter(), pos, text, font, color, max_width)
 }
 
 pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> Response {

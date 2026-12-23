@@ -36,6 +36,11 @@ pub(crate) fn any_active_this_frame() -> bool {
     SPRING_ACTIVE_THIS_FRAME.with(Cell::get)
 }
 
+/// Reads the current cached spring position without advancing or allocating state.
+pub(crate) fn peek_f32(ctx: &Context, id: Id) -> Option<f32> {
+    ctx.data(|d| d.get_temp::<SpringState>(id).map(|s| s.pos))
+}
+
 /// Caps elapsed spring time by `egui::InputState::stable_dt` as well as `MAX_DT_SECS`
 /// so the first frame after reactive idle sleep ramps smoothly from rest instead of
 /// teleporting `50ms` in a single frame.

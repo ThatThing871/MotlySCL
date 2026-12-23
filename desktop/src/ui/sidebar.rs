@@ -23,7 +23,8 @@ use crate::ui::theme::{
     regular, semibold, ui_text_muted, ui_text_primary, ui_text_secondary, with_alpha, GREEN_GO,
 };
 use crate::ui::widgets::{
-    paint_artwork, paint_floating_glass_panel, paint_luminous_tab_pill, paint_spinner, text_elided,
+    paint_artwork, paint_floating_glass_panel, paint_luminous_tab_pill, paint_spinner,
+    paint_text_elided_on,
 };
 use crate::updater::UpdateInfo;
 
@@ -43,12 +44,28 @@ const SIDEBAR_FULL_INNER_W: f32 = SIDEBAR_FULL_W - SIDEBAR_INNER_PAD_X * 2.0;
 const SIDEBAR_RAIL_ICON_X: f32 = (SIDEBAR_RAIL_W - SIDEBAR_INNER_PAD_X * 2.0) * 0.5;
 /// Unified leading X offset for all expanded text & brand elements.
 const SIDEBAR_LABEL_X: f32 = 52.0;
-/// Critically-damped macOS-style spring (~220 ms perceptual completion, zero overshoot).
+/// Critically-damped macOS-style spring (~220 ms perceptual completion, zero overshoot)
+/// with sub-0.2px HiDPI settle precision so the landing tail never snaps perceptibly.
 const SIDEBAR_SPRING_STIFFNESS: f32 = 320.0;
 const SIDEBAR_SPRING_DAMPING: f32 = 35.8;
-const SIDEBAR_SPRING_POS_EPS: f32 = 0.002;
-const SIDEBAR_SPRING_VEL_EPS: f32 = 0.024;
-const SIDEBAR_SETTLED_RAIL_T: f32 = 0.998;
+const SIDEBAR_SPRING_POS_EPS: f32 = 0.0006;
+const SIDEBAR_SPRING_VEL_EPS: f32 = 0.01;
+const SIDEBAR_SETTLED_RAIL_T: f32 = 0.9994;
+
+#[inline]
+fn snap_px(val: f32, ppp: f32) -> f32 {
+    let scale = ppp.max(0.5);
+    (val * scale).round() / scale
+}
+
+#[inline]
+fn effective_prev_collapse_t(effects_enabled: bool, cached_pos: Option<f32>) -> f32 {
+    if effects_enabled {
+        cached_pos.unwrap_or(0.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
 
 pub struct SidebarProps<'a> {
     pub active_tab: &'a mut NavTab,
@@ -68,6 +85,7 @@ pub struct SidebarProps<'a> {
     pub frameless: bool,
     pub player_bar_dock: Rect,
     pub any_modal_open: bool,
+    pub any_overlay_open: bool,
     pub enable_discover: bool,
     pub enable_following_feed: bool,
     pub available_update: Option<&'a UpdateInfo>,
@@ -91,19 +109,29 @@ pub struct SidebarAction {
 }
 
 /// Chooses a single consistent `egui::Order` and `GlassPass` across the entire expand, open,
-/// and collapse flight so the Sidebar never switches `LayerId` or triggers a surprise mid-slide
-/// Foreground FBO blur pass when its expanding edge crosses the Player Capsule (~63% width on
-/// default 1180×760 windows).
+/// and collapse flight:
+/// - Keeps a constant `Order::Foreground` whenever no popover/drawer/modal is open so opening
+///   and closing the Sidebar NEVER tears down/recreates its `egui::LayerId` at the endpoints.
+/// - Drops the settled rail behind overlays (`Order::Middle`) strictly when an overlay/modal
+///   is open so dark modal scrims always cover the collapsed rail cleanly.
+/// - Tests Player Bar intersection against `full_expanded_rect` (not the animating `glass_rect`)
+///   so `GlassPass` never flips mid-slide at ~63% width on default 1180×760 windows.
 fn resolve_sidebar_layer_and_pass(
     collapsed: bool,
     collapse_t: f32,
     any_modal_open: bool,
+    any_overlay_open: bool,
     full_expanded_rect: Rect,
     player_bar_dock: Rect,
 ) -> (egui::Order, crate::ui::glass_gl::GlassPass) {
-    let is_overlay_expanded = !(collapsed && collapse_t >= SIDEBAR_SETTLED_RAIL_T);
-    if !is_overlay_expanded {
-        return (egui::Order::Middle, crate::ui::glass_gl::GlassPass::Middle);
+    let is_settled_rail = collapsed && collapse_t >= SIDEBAR_SETTLED_RAIL_T;
+    if is_settled_rail {
+        let order = if any_overlay_open {
+            egui::Order::Middle
+        } else {
+            egui::Order::Foreground
+        };
+        return (order, crate::ui::glass_gl::GlassPass::Middle);
     }
     let will_intersect_player_bar = full_expanded_rect.intersects(player_bar_dock);
     let glass_pass = if any_modal_open || will_intersect_player_bar {
@@ -116,7 +144,7 @@ fn resolve_sidebar_layer_and_pass(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_clipped_elided(
-    ui: &mut Ui,
+    ui: &Ui,
     clip: Rect,
     pos: Pos2,
     text: &str,
@@ -127,10 +155,24 @@ fn paint_clipped_elided(
     if !clip.is_positive() {
         return;
     }
-    let text_bounds = Rect::from_min_size(pos, vec2(fixed_max_width.max(12.0), 22.0));
-    let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_bounds));
-    text_ui.set_clip_rect(clip);
-    text_elided(&text_ui, pos, text, font, color, fixed_max_width);
+    let clipped = ui.painter().with_clip_rect(clip);
+    paint_text_elided_on(ui.ctx(), &clipped, pos, text, font, color, fixed_max_width);
+}
+
+/// Paints single-line text using `Color32::PLACEHOLDER` in the `LayoutJob` so animating
+/// `label_alpha` / hover colors hits `egui::GalleyCache` on every frame with 0 re-shaping.
+fn paint_text_cached(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    pos: Pos2,
+    anchor: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER));
+    let draw_pos = anchor.anchor_size(pos, galley.size()).min;
+    painter.galley(draw_pos, galley, color);
 }
 
 fn wake_sidebar_motion(ctx: &egui::Context, action: &mut SidebarAction) {
@@ -145,10 +187,69 @@ fn wake_sidebar_motion(ctx: &egui::Context, action: &mut SidebarAction) {
 pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAction {
     let mut action = SidebarAction::default();
     let s = tr(props.lang);
+    let ppp = ctx.pixels_per_point().max(0.5);
+    let screen = ctx.content_rect();
+    let panel_alpha = props.opacity_mul.clamp(0.0, 1.0);
+    let glass_h = snap_px(
+        (screen.height() - SIDEBAR_OUTER_INSET * 2.0).max(160.0),
+        ppp,
+    );
+    let glass_min = pos2(
+        snap_px(screen.left() + SIDEBAR_OUTER_INSET, ppp),
+        snap_px(screen.top() + SIDEBAR_OUTER_INSET, ppp),
+    );
+    let collapse_sp_id = Id::new("motly_sidebar_collapse_sp");
+    let focus_flag_id = Id::new("motly_sb_pending_search_focus");
+
+    // Process keyboard (`Ctrl+F`, `Esc`) and click-outside dismissal BEFORE evaluating the
+    // spring so those transitions begin sliding on Frame 0 with zero 1-frame click lag.
+    let shortcut_focus = !props.now_playing_open
+        && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
+    if shortcut_focus {
+        if *props.active_tab == NavTab::Search && *props.collapsed {
+            ctx.memory_mut(|m| m.request_focus(Id::new("motly_search_page_input")));
+        } else {
+            if *props.collapsed {
+                *props.collapsed = false;
+                wake_sidebar_motion(ctx, &mut action);
+            }
+            ctx.data_mut(|d| d.insert_temp(focus_flag_id, true));
+        }
+    }
+    if !*props.collapsed
+        && !action.collapsed_changed
+        && panel_alpha > 0.5
+        && !egui::Popup::is_any_open(ctx)
+        && !props.any_overlay_open
+    {
+        let prev_t = effective_prev_collapse_t(
+            backdrop_effects_enabled(),
+            crate::ui::spring::peek_f32(ctx, collapse_sp_id),
+        );
+        let prev_w = snap_px(
+            egui::lerp(SIDEBAR_RAIL_W..=SIDEBAR_FULL_W, 1.0 - prev_t),
+            ppp,
+        );
+        let prev_glass_rect = Rect::from_min_size(glass_min, vec2(prev_w, glass_h));
+        let dock_top = screen.bottom() - crate::ui::player_bar::PLAYER_BAR_HEIGHT - 12.0;
+        let dismissed = ctx.input(|i| {
+            let esc = i.key_pressed(egui::Key::Escape) && !ctx.wants_keyboard_input();
+            let clicked_outside = i.pointer.primary_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !prev_glass_rect.contains(p) && p.y < dock_top);
+            esc || clicked_outside
+        });
+        if dismissed {
+            *props.collapsed = true;
+            wake_sidebar_motion(ctx, &mut action);
+        }
+    }
+
     let collapse_target = if *props.collapsed { 1.0 } else { 0.0 };
     let (t_raw, t_vel) = crate::ui::spring::spring_f32(
         ctx,
-        Id::new("motly_sidebar_collapse_sp"),
+        collapse_sp_id,
         collapse_target,
         SIDEBAR_SPRING_STIFFNESS,
         SIDEBAR_SPRING_DAMPING,
@@ -156,27 +257,23 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
     );
     let t = t_raw.clamp(0.0, 1.0);
     let expand_t = (1.0 - t).clamp(0.0, 1.0);
-    action.animating = (t_raw - collapse_target).abs() > SIDEBAR_SPRING_POS_EPS
+    action.animating |= (t_raw - collapse_target).abs() > SIDEBAR_SPRING_POS_EPS
         || t_vel.abs() > SIDEBAR_SPRING_VEL_EPS;
 
-    let width = egui::lerp(SIDEBAR_RAIL_W..=SIDEBAR_FULL_W, expand_t);
+    // Snap dynamic width to the physical pixel grid so the GLSL glass bezel (`u_rect_px`)
+    // and 2D egui strokes/clips step in 1:1 lockstep with zero slow-tail edge shimmer.
+    let width = snap_px(egui::lerp(SIDEBAR_RAIL_W..=SIDEBAR_FULL_W, expand_t), ppp);
     let is_rail = t > 0.5;
-    let panel_alpha = props.opacity_mul.clamp(0.0, 1.0);
-    let label_curve = ((expand_t - 0.14) / 0.86).clamp(0.0, 1.0);
-    let label_alpha = label_curve * label_curve * panel_alpha;
+    let label_t = ((expand_t - 0.08) / 0.92).clamp(0.0, 1.0);
+    let label_alpha = label_t * label_t * (3.0 - 2.0 * label_t) * panel_alpha;
 
-    let screen = ctx.content_rect();
-    let glass_h = (screen.height() - SIDEBAR_OUTER_INSET * 2.0).max(160.0);
-    let glass_min = pos2(
-        screen.left() + SIDEBAR_OUTER_INSET,
-        screen.top() + SIDEBAR_OUTER_INSET,
-    );
     let glass_rect = Rect::from_min_size(glass_min, vec2(width, glass_h));
     let full_expanded_rect = Rect::from_min_size(glass_min, vec2(SIDEBAR_FULL_W, glass_h));
     let (sidebar_order, glass_pass) = resolve_sidebar_layer_and_pass(
         *props.collapsed,
         t,
         props.any_modal_open,
+        props.any_overlay_open,
         full_expanded_rect,
         props.player_bar_dock,
     );
@@ -295,7 +392,9 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                     8.0,
                     with_alpha(Color32::WHITE, label_alpha),
                 );
-                brand_painter.text(
+                paint_text_cached(
+                    ctx,
+                    &brand_painter,
                     pos2(badge_r.right() + 9.0, head_rect.center().y),
                     Align2::LEFT_CENTER,
                     "MotlySCL",
@@ -305,20 +404,6 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             }
 
             // ── Integrated Search Pill (Single Consistent TextEdit, Zero 86% Jump) ─
-            let focus_flag_id = Id::new("motly_sb_pending_search_focus");
-            let shortcut_focus = !props.now_playing_open
-                && body.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
-            if shortcut_focus {
-                if *props.active_tab == NavTab::Search && *props.collapsed {
-                    ctx.memory_mut(|m| m.request_focus(Id::new("motly_search_page_input")));
-                } else {
-                    if *props.collapsed {
-                        *props.collapsed = false;
-                        wake_sidebar_motion(ctx, &mut action);
-                    }
-                    ctx.data_mut(|d| d.insert_temp(focus_flag_id, true));
-                }
-            }
             let edit_id = Id::new("motly_search_input");
             if *props.collapsed {
                 ctx.data_mut(|d| {
@@ -329,7 +414,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 }
             }
 
-            let search_slot_h = 8.0 + 38.0 * expand_t;
+            let search_slot_h = snap_px(8.0 + 38.0 * expand_t, ppp);
             let (search_slot, _) = body
                 .allocate_exact_size(vec2(body.available_width(), search_slot_h), Sense::hover());
             if label_alpha > 0.02 && search_slot.height() > 10.0 {
@@ -393,7 +478,11 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                     ),
                 )
                 .intersect(pill_clip);
-                let mut edit_ui = body.new_child(egui::UiBuilder::new().max_rect(text_rect));
+                let mut edit_ui = body.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("motly_sb_search_edit_child")
+                        .max_rect(text_rect),
+                );
                 edit_ui.set_clip_rect(text_clip);
                 let edit = edit_ui.add(
                     egui::TextEdit::singleline(props.search_query)
@@ -588,14 +677,14 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             body.add_space(8.0);
 
             let spacing_y = body.spacing().item_spacing.y;
-            let update_h = egui::lerp(38.0_f32..=48.0_f32, expand_t);
+            let update_h = snap_px(egui::lerp(38.0_f32..=48.0_f32, expand_t), ppp);
             let update_reserve = if props.available_update.is_some() {
                 4.0 + update_h + spacing_y
             } else {
                 0.0
             };
             let footer_divider_h = 11.0_f32;
-            let footer_content_h = egui::lerp(44.0_f32..=78.0_f32, t);
+            let footer_content_h = snap_px(egui::lerp(44.0_f32..=78.0_f32, t), ppp);
             let footer_total_h = footer_divider_h + footer_content_h;
             let bottom_reserve = spacing_y + update_reserve + footer_total_h;
             let list_h = (body.available_height() - bottom_reserve).max(0.0);
@@ -605,7 +694,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 // all the way to `0.0px` never hits an 8px `item_spacing.y` cliff.
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if !props.playlists.is_empty() {
-                    let head_h = 18.0 * expand_t;
+                    let head_h = snap_px(18.0 * expand_t, ppp);
                     if head_h > 0.05 {
                         let (hdr_r, _) = ui.allocate_exact_size(
                             vec2(ui.available_width(), head_h),
@@ -614,7 +703,9 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                         if label_alpha > 0.01 {
                             let hdr_painter =
                                 ui.painter().with_clip_rect(hdr_r.intersect(content_clip));
-                            hdr_painter.text(
+                            paint_text_cached(
+                                ctx,
+                                &hdr_painter,
                                 pos2(hdr_r.left() + 8.0, hdr_r.center().y),
                                 Align2::LEFT_CENTER,
                                 s.sidebar_playlists_header,
@@ -638,14 +729,20 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                             let selected = !props.now_playing_open
                                 && *props.active_tab == NavTab::Playlists
                                 && props.selected_playlist_id == Some(pl.id);
-                            let (rect, mut resp) = ui.allocate_exact_size(
+                            let (rect, _) = ui.allocate_exact_size(
                                 vec2(ui.available_width(), 44.0),
-                                Sense::click(),
+                                Sense::hover(),
                             );
                             if !ui.is_rect_visible(rect) {
                                 continue;
                             }
-                            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                            let mut resp = ui
+                                .interact(
+                                    rect,
+                                    ui.id().with(("motly_sb_pl", pl.id)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
                             if is_rail {
                                 resp = display_tooltip(resp, &pl.title);
                             }
@@ -773,7 +870,9 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 // Keep the leading ↑ update glyph anchored on the +27px rail spine in both
                 // rail and expanded states so the card expands smoothly without snapping at 50%.
                 let arrow_c = pos2(ur.left() + SIDEBAR_RAIL_ICON_X, ur.center().y);
-                body.painter().text(
+                paint_text_cached(
+                    ctx,
+                    body.painter(),
                     arrow_c,
                     Align2::CENTER_CENTER,
                     "↑",
@@ -786,7 +885,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                     let upd_clip = ur.intersect(content_clip);
                     let fixed_upd_tw = (SIDEBAR_FULL_INNER_W - SIDEBAR_LABEL_X - 28.0).max(40.0);
                     paint_clipped_elided(
-                        &mut body,
+                        &body,
                         upd_clip,
                         pos2(ur.left() + SIDEBAR_LABEL_X, ur.top() + 7.0),
                         &title_txt,
@@ -795,7 +894,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                         fixed_upd_tw,
                     );
                     paint_clipped_elided(
-                        &mut body,
+                        &body,
                         upd_clip,
                         pos2(ur.left() + SIDEBAR_LABEL_X, ur.top() + 24.0),
                         s.update_now_btn,
@@ -929,7 +1028,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                     None => (s.account_signin_tip, s.nav_settings),
                 };
                 paint_clipped_elided(
-                    &mut body,
+                    &body,
                     acc_clip,
                     pos2(tx, av_c.y - 14.5),
                     name,
@@ -938,7 +1037,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                     fixed_acc_tw,
                 );
                 paint_clipped_elided(
-                    &mut body,
+                    &body,
                     acc_clip,
                     pos2(tx, av_c.y + 1.5),
                     sub,
@@ -1018,28 +1117,6 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             }
         });
 
-    // Clicking outside the expanded overlay Liquid Glass sidebar (or pressing Esc) folds it
-    // smoothly back to the compact icon rail without shifting any page underneath.
-    if !*props.collapsed
-        && !action.collapsed_changed
-        && panel_alpha > 0.5
-        && !egui::Popup::is_any_open(ctx)
-    {
-        let dock_top = screen.bottom() - crate::ui::player_bar::PLAYER_BAR_HEIGHT - 12.0;
-        let dismissed = ctx.input(|i| {
-            let esc = i.key_pressed(egui::Key::Escape) && !ctx.wants_keyboard_input();
-            let clicked_outside = i.pointer.primary_pressed()
-                && i.pointer
-                    .interact_pos()
-                    .is_some_and(|p| !glass_rect.contains(p) && p.y < dock_top);
-            esc || clicked_outside
-        });
-        if dismissed {
-            *props.collapsed = true;
-            wake_sidebar_motion(ctx, &mut action);
-        }
-    }
-
     action
 }
 
@@ -1075,10 +1152,12 @@ fn paint_account_avatar(
             .unwrap_or('S')
             .to_uppercase()
             .to_string();
-        ui.painter().text(
+        paint_text_cached(
+            ui.ctx(),
+            ui.painter(),
             center,
             Align2::CENTER_CENTER,
-            ch,
+            &ch,
             bold(12.5),
             with_alpha(Color32::WHITE, alpha),
         );
@@ -1112,14 +1191,20 @@ fn render_nav_row(
     panel_alpha: f32,
     accent: Color32,
 ) -> bool {
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-    resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    // Allocate geometry with hover sense and bind interaction to a stable per-tab ID so
+    // conditional sibling widgets (e.g. Search TextEdit) can NEVER shift nav auto-IDs and
+    // flash the adjacent icon's accent state when collapsing or expanding.
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    let row_id = ui.id().with(("motly_sb_nav", tab as u8));
+    let mut resp = ui
+        .interact(rect, row_id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
     if is_rail {
         resp = resp.on_hover_text(label);
     }
 
-    let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.14));
-    let s = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.18));
+    let h = ease_out_cubic(anim_bool(ui.ctx(), row_id.with("h"), resp.hovered(), 0.14));
+    let s = ease_out_cubic(anim_bool(ui.ctx(), row_id.with("s"), selected, 0.18));
 
     if !selected && h > 0.01 {
         ui.painter()
@@ -1199,7 +1284,9 @@ fn render_nav_row(
     if label_alpha > 0.02 {
         let text_painter = ui.painter().with_clip_rect(content_clip);
         let fg = lerp_color(ui_text_secondary(), ui_text_primary(), (h + s).min(1.0));
-        text_painter.text(
+        paint_text_cached(
+            ui.ctx(),
+            &text_painter,
             pos2(rect.left() + SIDEBAR_LABEL_X, rect.center().y),
             Align2::LEFT_CENTER,
             label,
@@ -1213,10 +1300,13 @@ fn render_nav_row(
 
         // Anchor badge to the fixed expanded right edge so it never slides over the tab label.
         if let Some(count) = badge {
-            text_painter.text(
+            let count_str = count.to_string();
+            paint_text_cached(
+                ui.ctx(),
+                &text_painter,
                 pos2(rect.left() + SIDEBAR_FULL_INNER_W - 10.0, rect.center().y),
                 Align2::RIGHT_CENTER,
-                count.to_string(),
+                &count_str,
                 regular(11.5),
                 with_alpha(ui_text_muted(), label_alpha),
             );
@@ -1239,8 +1329,14 @@ mod tests {
         let full_rect = Rect::from_min_size(pos2(12.0, 12.0), vec2(SIDEBAR_FULL_W, 736.0));
         let default_dock = Rect::from_min_size(pos2(201.0, 678.0), vec2(880.0, 68.0));
 
+        // Settled rail keeps constant `Order::Foreground` when no overlay is open (eliminating
+        // LayerId churn on open/close) and drops behind overlays (`Order::Middle`) when open.
         assert_eq!(
-            resolve_sidebar_layer_and_pass(true, 1.0, false, full_rect, default_dock),
+            resolve_sidebar_layer_and_pass(true, 1.0, false, false, full_rect, default_dock),
+            (egui::Order::Foreground, GlassPass::Middle)
+        );
+        assert_eq!(
+            resolve_sidebar_layer_and_pass(true, 1.0, false, true, full_rect, default_dock),
             (egui::Order::Middle, GlassPass::Middle)
         );
         for &(collapsed, t) in &[
@@ -1252,7 +1348,7 @@ mod tests {
             (true, 0.99),
         ] {
             assert_eq!(
-                resolve_sidebar_layer_and_pass(collapsed, t, false, full_rect, default_dock),
+                resolve_sidebar_layer_and_pass(collapsed, t, false, false, full_rect, default_dock),
                 (egui::Order::Foreground, GlassPass::Foreground),
                 "layer/pass must not flip mid-flight (collapsed={collapsed}, t={t})"
             );
@@ -1262,13 +1358,30 @@ mod tests {
         // reuses Middle glass FBO for the entire flight unless a modal scrim is open.
         let wide_dock = Rect::from_min_size(pos2(411.0, 818.0), vec2(880.0, 68.0));
         assert_eq!(
-            resolve_sidebar_layer_and_pass(false, 0.5, false, full_rect, wide_dock),
+            resolve_sidebar_layer_and_pass(false, 0.5, false, false, full_rect, wide_dock),
             (egui::Order::Foreground, GlassPass::Middle)
         );
         assert_eq!(
-            resolve_sidebar_layer_and_pass(false, 0.5, true, full_rect, wide_dock),
+            resolve_sidebar_layer_and_pass(false, 0.5, true, true, full_rect, wide_dock),
             (egui::Order::Foreground, GlassPass::Foreground)
         );
+    }
+
+    #[test]
+    fn snap_px_aligns_to_physical_pixel_grid() {
+        assert_eq!(snap_px(74.3, 1.0), 74.0);
+        assert_eq!(snap_px(74.6, 1.0), 75.0);
+        assert_eq!(snap_px(74.4, 2.0), 74.5);
+        assert!((snap_px(74.1, 1.25) - 74.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn effective_prev_collapse_t_ignores_stale_spring_when_effects_disabled() {
+        assert_eq!(effective_prev_collapse_t(true, Some(0.6)), 0.6);
+        assert_eq!(effective_prev_collapse_t(true, None), 0.0);
+        // With backdrop effects off, `spring_f32` snaps directly to target without updating
+        // `ctx.data`; clicking inside the expanded sidebar must use `0.0`, never stale `1.0`.
+        assert_eq!(effective_prev_collapse_t(false, Some(1.0)), 0.0);
     }
 
     #[test]

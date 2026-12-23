@@ -147,6 +147,7 @@ impl MotlyApp {
                         self.config.web_discover_token = None;
                         self.config.unreadable_secrets = false;
                         self.config.invalidate_secrets_cache();
+                        self.fence_background_config_saves();
                         let _ = crate::platform::secrets::delete_secret_for(
                             self.paths.mode,
                             "oauth_token",
