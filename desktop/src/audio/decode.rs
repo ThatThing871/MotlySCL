@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::num::NonZero;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -769,14 +769,13 @@ pub fn open_analysis_source(
     path: &Path,
     seek_secs: f64,
 ) -> Option<Box<dyn Source<Item = f32> + Send>> {
-    let mut probe = File::open(path).ok()?;
-    let byte_len = probe.metadata().ok()?.len();
+    let mut file = File::open(path).ok()?;
+    let byte_len = file.metadata().ok()?.len();
     let mut head = [0u8; 64];
-    let n = probe.read(&mut head).unwrap_or(0);
-    drop(probe);
+    let n = file.read(&mut head).ok()?;
+    file.seek(SeekFrom::Start(0)).ok()?;
 
     let opus = is_ogg_opus(&head[..n]);
-    let file = File::open(path).ok()?;
     let buffered = BufReader::with_capacity(READ_BUF_CAPACITY, file);
     if opus {
         let (safe, _, _) = open_opus_source(buffered, true, seek_secs).ok()?;

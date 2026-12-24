@@ -148,14 +148,16 @@ impl MotlyApp {
                         self.config.unreadable_secrets = false;
                         self.config.invalidate_secrets_cache();
                         self.fence_background_config_saves();
-                        let _ = crate::platform::secrets::delete_secret_for(
-                            self.paths.mode,
-                            "oauth_token",
-                        );
-                        let _ = crate::platform::secrets::delete_secret_for(
-                            self.paths.mode,
-                            "web_discover_token",
-                        );
+                        if !self.is_config_read_only() {
+                            let _ = crate::platform::secrets::delete_secret_for(
+                                self.paths.mode,
+                                "oauth_token",
+                            );
+                            let _ = crate::platform::secrets::delete_secret_for(
+                                self.paths.mode,
+                                "web_discover_token",
+                            );
+                        }
                         self.config.oauth_session_id = Some(session_id.clone());
                         self.config.oauth_api_host = Some(api_host.clone());
                         self.save_config();

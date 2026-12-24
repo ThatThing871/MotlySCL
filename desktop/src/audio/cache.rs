@@ -746,6 +746,13 @@ impl AudioCache {
     /// Uses compact 24-byte `(track_id, size, last_used)` records so scanning a 5 GB
     /// cache (~1,000+ tracks) allocates zero `PathBuf`/`String` entries for retained files.
     pub fn enforce_limit(&self, limit_mb: u64, protected_track_id: Option<u64>) {
+        match protected_track_id {
+            Some(tid) => self.enforce_limit_preserving(limit_mb, &[tid]),
+            None => self.enforce_limit_preserving(limit_mb, &[]),
+        }
+    }
+
+    pub fn enforce_limit_preserving(&self, limit_mb: u64, protected_track_ids: &[u64]) {
         if limit_mb == 0 {
             return;
         }
@@ -776,7 +783,7 @@ impl AudioCache {
             let size = meta.len();
             total = total.saturating_add(size);
             if let Some(tid) = parse_audio_track_id(&fname) {
-                if protected_track_id == Some(tid) {
+                if protected_track_ids.contains(&tid) {
                     continue;
                 }
                 track_candidates.push((tid, size, last_used(&meta)));
@@ -996,6 +1003,31 @@ mod tests {
             !cache.quality_path(101).exists(),
             "evicted track quality sidecar must be removed"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_lru_limit_preserving_both_active_and_prefetched_tracks() {
+        let dir = temp_dir("lru_multi");
+        let cache = AudioCache::new(dir.clone());
+
+        let mut blob = vec![0u8; 450 * 1024];
+        blob[..4].copy_from_slice(b"ID3\x04");
+
+        let p_evict = cache.track_path(101);
+        let p_active = cache.track_path(202);
+        let p_prefetch = cache.track_path(303);
+        fs::write(&p_evict, &blob).unwrap();
+        fs::write(&p_active, &blob).unwrap();
+        fs::write(&p_prefetch, &blob).unwrap();
+
+        // Total ~1.35 MiB > 1 MiB limit: unprotected 101 must be evicted while both 202 and 303 stay.
+        cache.enforce_limit_preserving(1, &[303, 202]);
+
+        assert!(p_active.exists(), "active playing track must not be evicted");
+        assert!(p_prefetch.exists(), "prefetched track must not be evicted");
+        assert!(!p_evict.exists(), "unprotected older track must be evicted");
 
         let _ = fs::remove_dir_all(&dir);
     }

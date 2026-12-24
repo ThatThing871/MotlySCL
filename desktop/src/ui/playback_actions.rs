@@ -308,7 +308,7 @@ impl MotlyApp {
     }
 
     pub(super) fn persist_library_cache(&self) {
-        if self.migration_failed_read_only
+        if self.is_config_read_only()
             || (self.user.is_none()
                 && self.config.oauth_token.is_none()
                 && self.config.oauth_session_id.is_none())

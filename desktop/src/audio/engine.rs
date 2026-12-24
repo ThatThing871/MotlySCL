@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::num::{NonZeroU16, NonZeroU32};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -19,7 +19,7 @@ use crate::api::SoundCloudClient;
 use crate::audio::bass_boost::BassBoostConfig;
 use crate::audio::cache::{
     get_live, is_stream_waiting, register_live, AudioCache, DiskStreamSink, GrowingReader,
-    LiveDownload,
+    LiveDownload, LiveGuard,
 };
 use crate::audio::decode::{create_player_from_reader, is_ogg_opus, ManagedPlayer};
 use crate::audio::eq::{EqParams, Gains};
@@ -251,6 +251,13 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Clone, Copy)]
+struct PendingSeek {
+    sgen: u64,
+    started_at: Instant,
+    committed_clock: PositionClock,
+}
+
 /// Atomic song/wall playback position anchor shared between `audio-watcher` and live UI snapshots.
 #[derive(Clone, Copy, Default)]
 struct PositionClock {
@@ -384,7 +391,7 @@ pub struct AudioEngine {
     automix_badge: Arc<Mutex<Option<AutoMixBadge>>>,
     active: Arc<Mutex<Option<ActiveSource>>>,
     position_clock: Arc<Mutex<PositionClock>>,
-    pending_seek: Arc<Mutex<Option<(u64, Instant)>>>,
+    pending_seek: Arc<Mutex<Option<PendingSeek>>>,
     has_track: Arc<AtomicBool>,
     ended_notified: Arc<AtomicBool>,
     suppress_ended_until_ms: Arc<AtomicU64>,
@@ -396,12 +403,14 @@ pub struct AudioEngine {
     /// and UI restores firing between watcher evaluation and `wait_timeout` are never lost.
     watcher_wake: Arc<(Mutex<u64>, Condvar)>,
     load_gen: Arc<AtomicU64>,
+    active_load_gen: Arc<AtomicU64>,
     load_gen_notify: Arc<tokio::sync::Notify>,
     loading_gen: Arc<AtomicU64>,
     seek_gen: Arc<AtomicU64>,
     transition_mode: Arc<AtomicU8>,
     transition_secs_bits: Arc<AtomicU32>,
     transition_gen: Arc<AtomicU64>,
+    crossfade_wake: Arc<tokio::sync::Notify>,
     prefetch_part_seq: Arc<AtomicU64>,
     fade_in_gain_bits: Arc<AtomicU32>,
     fade_in_nudge: Arc<Mutex<Option<Arc<AtomicU32>>>>,
@@ -673,8 +682,14 @@ impl AudioEngine {
                 );
                 if end_on_sleep {
                     *lock_unpoisoned(&cast_sleep) = None;
-                    let _ = cast_ev.send(AppEvent::SleepTimerTriggered);
-                    (cast_rep)();
+                    if cast_hidden.load(Ordering::Acquire) {
+                        if let Some(ref tx) = *lock_unpoisoned(&cast_bg) {
+                            let _ = tx.send(BgAction::Pause);
+                        }
+                    } else {
+                        let _ = cast_ev.send(AppEvent::SleepTimerTriggered);
+                        (cast_rep)();
+                    }
                     return;
                 }
                 if cast_hidden.load(Ordering::Acquire) {
@@ -716,12 +731,14 @@ impl AudioEngine {
             device_reconnected,
             watcher_wake,
             load_gen,
+            active_load_gen: Arc::new(AtomicU64::new(0)),
             load_gen_notify: Arc::new(tokio::sync::Notify::new()),
             loading_gen: Arc::new(AtomicU64::new(0)),
             seek_gen: Arc::new(AtomicU64::new(0)),
             transition_mode: Arc::new(AtomicU8::new(TransitionMode::AutoMix.as_u8())),
             transition_secs_bits: Arc::new(AtomicU32::new(5.0f32.to_bits())),
             transition_gen: Arc::new(AtomicU64::new(0)),
+            crossfade_wake: Arc::new(tokio::sync::Notify::new()),
             prefetch_part_seq: Arc::new(AtomicU64::new(1)),
             fade_in_gain_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             fade_in_nudge: Arc::new(Mutex::new(None)),
@@ -920,7 +937,7 @@ impl AudioEngine {
 
                     let seek_in_flight = lock_unpoisoned(&engine.pending_seek)
                         .as_ref()
-                        .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(900));
+                        .is_some_and(|p| p.started_at.elapsed() < Duration::from_millis(900));
                     if seek_in_flight {
                         active_sleep_interval = Duration::from_millis(WATCHER_INTERVAL_MS);
                         idle_since = None;
@@ -1204,41 +1221,73 @@ impl AudioEngine {
     fn commit_player(
         &self,
         generation: u64,
+        expected_seek_gen: Option<u64>,
         new_player: ManagedPlayer,
         meta: ActiveSource,
         initial_pos_secs: f64,
         mixer_gen: u64,
-    ) {
-        self.suppress_ended();
-        self.abort_active_live();
-        {
-            let mut guard = lock_unpoisoned(&self.player);
-            if let Some(old) = guard.take() {
-                old.stop();
-            }
-            *guard = Some(new_player);
-        }
-        self.player_mixer_gen.store(mixer_gen, Ordering::Release);
-        let stale_part = {
+    ) -> bool {
+        let (old_player, old_active, stale_part) = {
+            // Strict global lock order: `active` -> `player`. Re-verify `load_gen`
+            // (and optional `seek_gen`) atomically under both locks so a stale load or
+            // seek can never resurrect an older track or abort a newer download.
             let mut active = lock_unpoisoned(&self.active);
-            let removed = active.take().and_then(|old| {
-                old.part_path.filter(|p| {
-                    meta.part_path
-                        .as_ref()
-                        .map(|m| m.as_path() != p.as_path())
-                        .unwrap_or(true)
-                })
+            let mut player = lock_unpoisoned(&self.player);
+            let gen_ok = self.load_gen.load(Ordering::Acquire) == generation;
+            let seek_ok = expected_seek_gen.is_none_or(|sg| {
+                self.seek_gen.load(Ordering::Acquire) == sg
+                    && self.active_load_gen.load(Ordering::Acquire) == generation
             });
-            *active = Some(meta);
-            removed
+            if !gen_ok || !seek_ok {
+                if expected_seek_gen.is_none() {
+                    self.clear_loading_if(generation);
+                }
+                drop(player);
+                drop(active);
+                new_player.stop();
+                drop(new_player);
+                self.discard_active_source(meta);
+                return false;
+            }
+            self.suppress_ended();
+            let old_player = player.replace(new_player);
+            self.player_mixer_gen.store(mixer_gen, Ordering::Release);
+            let old_active = active.replace(meta);
+            self.active_load_gen.store(generation, Ordering::Release);
+            let new_part_path = active.as_ref().and_then(|m| m.part_path.as_deref());
+            let stale_part = old_active
+                .as_ref()
+                .and_then(|old| old.part_path.as_ref())
+                .filter(|p| new_part_path != Some(p.as_path()))
+                .cloned();
+            lock_unpoisoned(&self.position_clock).reset(initial_pos_secs);
+            self.has_track.store(true, Ordering::Release);
+            self.ended_notified.store(false, Ordering::Relaxed);
+            self.clear_loading_if(generation);
+            (old_player, old_active, stale_part)
         };
+
+        // Run live-download aborts, audio teardown, and `.part` deletion strictly
+        // outside `active` and `player` locks.
+        if let Some(mut old) = old_active {
+            if let Some(cancel) = old.download_cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
+            if let Some(abort) = old.download_abort.take() {
+                abort.abort();
+            }
+            if let Some(live) = old.live.take() {
+                live.abort();
+            }
+        }
+        if let Some(old) = old_player {
+            old.stop();
+            drop(old);
+        }
         if let Some(part) = stale_part {
             self.remove_part_file_with_retry(part);
         }
-        lock_unpoisoned(&self.position_clock).reset(initial_pos_secs);
-        self.has_track.store(true, Ordering::Release);
-        self.ended_notified.store(false, Ordering::Relaxed);
-        self.clear_loading_if(generation);
+        true
     }
 
     fn reload_on_current_device(&self) {
@@ -1249,47 +1298,57 @@ impl AudioEngine {
             return;
         }
         self.cancel_transitions(false);
-        let (src_snapshot, resume_pos, was_paused) = {
-            let Some(src) = lock_unpoisoned(&self.active).clone() else {
-                return;
-            };
-            let paused = lock_unpoisoned(&self.player)
-                .as_ref()
-                .map(|pl| pl.is_paused())
-                .unwrap_or(false);
-            let pos = lock_unpoisoned(&self.position_clock).song_secs;
-            (src, pos, paused)
+        let Some((expected_load_gen, expected_seek_gen, src_snapshot, resume_pos, was_paused)) = ({
+            // Strict global lock order: `active` -> `player`.
+            let active_guard = lock_unpoisoned(&self.active);
+            let player_guard = lock_unpoisoned(&self.player);
+            let lgen = self.load_gen.load(Ordering::Acquire);
+            let active_lgen = self.active_load_gen.load(Ordering::Acquire);
+            if lgen == 0 || active_lgen != lgen || self.loading_gen.load(Ordering::Acquire) != 0 {
+                None
+            } else {
+                let sgen = self.seek_gen.load(Ordering::Acquire);
+                let paused = player_guard.as_ref().is_some_and(|pl| pl.is_paused());
+                let pos = lock_unpoisoned(&self.position_clock).song_secs;
+                active_guard.clone().map(|src| (lgen, sgen, src, pos, paused))
+            }
+        }) else {
+            return;
         };
 
         if let Some(ref path) = src_snapshot.cached_path {
             if let Ok((new_player, _, applied_seek, mgen)) =
                 self.build_player_from_file_at_offset(path, was_paused, resume_pos)
             {
-                self.suppress_ended();
-                if let Some(ref mut act) = *lock_unpoisoned(&self.active) {
-                    act.base_offset_secs = applied_seek;
-                }
-                lock_unpoisoned(&self.position_clock).reset(applied_seek);
-                let mut guard = lock_unpoisoned(&self.player);
-                if let Some(old) = guard.take() {
-                    old.stop();
-                }
-                *guard = Some(new_player);
-                self.player_mixer_gen.store(mgen, Ordering::Release);
+                let mut updated = src_snapshot.clone();
+                updated.base_offset_secs = applied_seek;
+                updated.part_path = None;
+                updated.live = None;
+                updated.download_cancel = None;
+                updated.download_abort = None;
+                // Route through `commit_player` so `load_gen` / `seek_gen` / `active_load_gen`
+                // are re-verified under `active -> player` and `old.stop()` runs outside locks.
+                let _ = self.commit_player(
+                    expected_load_gen,
+                    Some(expected_seek_gen),
+                    new_player,
+                    updated,
+                    applied_seek,
+                    mgen,
+                );
                 return;
             }
         }
 
-        // Uncached live-streaming track: spawn async recovery stream from `resume_pos`.
+        // Uncached live-streaming track: atomically advance `load_gen`, `active_load_gen`,
+        // and `loading_gen` under `active -> player` and stop the old player outside locks.
         let Some(client) = src_snapshot.client.clone() else {
             return;
         };
-        let generation = self.bump_load_gen();
-        self.loading_gen.store(generation, Ordering::Release);
-        self.abort_active_live();
-        if let Some(old) = lock_unpoisoned(&self.player).take() {
-            old.stop();
-        }
+        let Some(generation) = self.try_claim_seek_load_gen(expected_seek_gen, expected_load_gen)
+        else {
+            return;
+        };
         let eng = self.clone();
         self.rt.spawn(async move {
             eng.stream_from_offset_pipeline(
@@ -1313,17 +1372,18 @@ impl AudioEngine {
         initial_seek_secs: f64,
         volume: f32,
         rate_nudge_bits: Option<Arc<AtomicU32>>,
-    ) -> Result<(ManagedPlayer, Option<f64>, f64, u64), String> {
-        let mut file =
-            File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    ) -> Result<(ManagedPlayer, Option<f64>, f64, u64), CachedOpenError> {
+        let mut file = File::open(path).map_err(|e| map_cached_open_io_err(path, e))?;
         let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let mut head = [0u8; 64];
-        let n = file.read(&mut head).unwrap_or(0);
-        drop(file);
+        let n = file.read(&mut head).map_err(|e| {
+            CachedOpenError::Transient(format!("Failed to read header of {}: {e}", path.display()))
+        })?;
+        file.seek(SeekFrom::Start(0)).map_err(|e| {
+            CachedOpenError::Transient(format!("Failed to seek {}: {e}", path.display()))
+        })?;
 
         let opus = is_ogg_opus(&head[..n]);
-        let file =
-            File::open(path).map_err(|e| format!("Failed to reopen {}: {e}", path.display()))?;
         let (mixer, output_sr, mgen) = self.checkout_mixer();
         let (player, dur, applied) = create_player_from_reader(
             file,
@@ -1339,7 +1399,8 @@ impl AudioEngine {
             self.time_pitch.clone(),
             self.fx.clone(),
             start_paused,
-        )?;
+        )
+        .map_err(classify_cached_decode_error)?;
         Ok((player, dur, applied, mgen))
     }
 
@@ -1348,7 +1409,7 @@ impl AudioEngine {
         path: &PathBuf,
         start_paused: bool,
         initial_seek_secs: f64,
-    ) -> Result<(ManagedPlayer, Option<f64>, f64, u64), String> {
+    ) -> Result<(ManagedPlayer, Option<f64>, f64, u64), CachedOpenError> {
         let vol = perceptual_volume_gain(*lock_unpoisoned(&self.volume));
         self.build_player_from_file_with_params(path, start_paused, initial_seek_secs, vol, None)
     }
@@ -1500,7 +1561,12 @@ impl AudioEngine {
     /// Stops and drops the active player, flushes FX reverb queues/slots, and cleans up
     /// any active download/part-file state without holding mutex guards across I/O.
     fn teardown_active_player_and_fx(&self) {
-        let old_player = lock_unpoisoned(&self.player).take();
+        let (old_active, old_player) = {
+            let mut active = lock_unpoisoned(&self.active);
+            let mut player = lock_unpoisoned(&self.player);
+            self.active_load_gen.store(0, Ordering::Release);
+            (active.take(), player.take())
+        };
         if let Some(old) = old_player {
             old.stop();
             drop(old);
@@ -1512,10 +1578,15 @@ impl AudioEngine {
         self.fx.prune_dead_reverb_slots();
         self.fx.reverb_exchange.drain_reclaimed();
         self.fx.pitch_reclaimer.drain_reclaimed();
-        let old_active = lock_unpoisoned(&self.active).take();
         if let Some(old) = old_active {
             if let Some(cancel) = old.download_cancel {
                 cancel.store(true, Ordering::Release);
+            }
+            if let Some(abort) = old.download_abort {
+                abort.abort();
+            }
+            if let Some(live) = old.live {
+                live.abort();
             }
             if let Some(part) = old.part_path {
                 self.remove_part_file_with_retry(part);
@@ -1620,13 +1691,14 @@ impl AudioEngine {
                     engine_clone.build_player_from_file_at_offset(&path_clone, false, clean_start)
                 })
                 .await
-                .map_err(|e| format!("Audio decode join failed: {e}"))
+                .map_err(|e| CachedOpenError::Transient(format!("Audio decode join failed: {e}")))
                 .and_then(|r| r);
 
                 if engine.load_gen.load(Ordering::Acquire) != generation {
                     if let Ok((p, _, _, _)) = res {
                         p.stop();
                     }
+                    engine.clear_loading_if(generation);
                     return;
                 }
                 match res {
@@ -1642,8 +1714,9 @@ impl AudioEngine {
                                 .max(fallback_duration);
                             let quality = engine.cache.read_quality(req.track_id);
                             let report_client = client.clone();
-                            engine.commit_player(
+                            if engine.commit_player(
                                 generation,
+                                None,
                                 player,
                                 ActiveSource {
                                     track_id: req.track_id,
@@ -1660,24 +1733,27 @@ impl AudioEngine {
                                 },
                                 applied_seek,
                                 used_mgen,
-                            );
-                            engine.spawn_cached_play_report(
-                                report_client,
-                                req.track_id,
-                                dur,
-                                generation,
-                            );
-                            engine.emit_track_load_event(AppEvent::TrackLoadReady {
-                                generation,
-                                quality,
-                            });
+                            ) {
+                                engine.spawn_cached_play_report(
+                                    report_client,
+                                    req.track_id,
+                                    dur,
+                                    generation,
+                                );
+                                engine.emit_track_load_event(AppEvent::TrackLoadReady {
+                                    generation,
+                                    quality,
+                                });
+                            }
                             return;
                         }
                     }
-                    Err(_) => {
-                        let _ = tokio::fs::remove_file(&cached).await;
-                        let _ =
-                            tokio::fs::remove_file(engine.cache.quality_path(req.track_id)).await;
+                    Err(err) => {
+                        if should_evict_cached_file(&err) {
+                            let _ = tokio::fs::remove_file(&cached).await;
+                            let _ = tokio::fs::remove_file(engine.cache.quality_path(req.track_id))
+                                .await;
+                        }
                     }
                 }
             }
@@ -1686,6 +1762,7 @@ impl AudioEngine {
             // so an obsolete request never enters the streaming pipeline and clobbers a
             // newer request's live registry entry.
             if engine.load_gen.load(Ordering::Acquire) != generation {
+                engine.clear_loading_if(generation);
                 return;
             }
 
@@ -1707,6 +1784,18 @@ impl AudioEngine {
         generation
     }
 
+    #[inline]
+    fn seek_still_valid(&self, expected_seek_gen: u64, expected_load_gen: u64) -> bool {
+        is_seek_still_valid(
+            self.seek_gen.load(Ordering::Acquire),
+            expected_seek_gen,
+            self.load_gen.load(Ordering::Acquire),
+            self.active_load_gen.load(Ordering::Acquire),
+            expected_load_gen,
+            self.loading_gen.load(Ordering::Acquire),
+        )
+    }
+
     /// Zero-deadlock asynchronous seek from ANY thread:
     /// seeks on `spawn_blocking` pre-append (cached) or streams from HLS/Range offset (uncached).
     pub fn seek_async(&self, client: SoundCloudClient, target_secs: f64) {
@@ -1718,19 +1807,22 @@ impl AudioEngine {
             return;
         }
         self.cancel_transitions(true);
-        // A newer track load is in flight: seeking now would rebuild the OLD
-        // track's player and clear the new load's generation, resurrecting the
-        // previous track as the active source.
-        if self.loading_gen.load(Ordering::Acquire) != 0 {
-            return;
-        }
-        let Some((src, was_paused)) = ({
-            let active_clone = lock_unpoisoned(&self.active).clone();
-            let paused = lock_unpoisoned(&self.player)
-                .as_ref()
-                .map(|p| p.is_paused())
-                .unwrap_or(false);
-            active_clone.map(|a| (a, paused))
+        // Snapshot `expected_load_gen` atomically alongside `active` and `player`
+        // (strict global lock order `active` -> `player`) and verify `active_load_gen`
+        // matches `load_gen` with no track load in flight. This ensures an async seek
+        // can NEVER resurrect an older track when racing with `play_track()`, `stop()`,
+        // or rapid A-B loops / crossfades.
+        let Some((expected_load_gen, src, was_paused)) = ({
+            let active_guard = lock_unpoisoned(&self.active);
+            let player_guard = lock_unpoisoned(&self.player);
+            let lgen = self.load_gen.load(Ordering::Acquire);
+            let active_lgen = self.active_load_gen.load(Ordering::Acquire);
+            if lgen == 0 || active_lgen != lgen || self.loading_gen.load(Ordering::Acquire) != 0 {
+                None
+            } else {
+                let paused = player_guard.as_ref().is_some_and(|p| p.is_paused());
+                active_guard.clone().map(|a| (lgen, a, paused))
+            }
         }) else {
             return;
         };
@@ -1746,18 +1838,27 @@ impl AudioEngine {
         // at an out-of-range offset.
         if src.duration_secs > 0.0 && target_secs >= src.duration_secs - 0.75 {
             let sgen = self.seek_gen.fetch_add(1, Ordering::AcqRel) + 1;
-            self.suppress_ended();
-            if let Some(old) = lock_unpoisoned(&self.player).take() {
+            let stopped_player = {
+                let _active_guard = lock_unpoisoned(&self.active);
+                let mut player_guard = lock_unpoisoned(&self.player);
+                if !self.seek_still_valid(sgen, expected_load_gen) {
+                    return;
+                }
+                self.suppress_ended();
+                let old = player_guard.take();
+                lock_unpoisoned(&self.position_clock).reset(src.duration_secs);
+                self.ended_notified.store(false, Ordering::Relaxed);
+                old
+            };
+            if let Some(old) = stopped_player {
                 old.stop();
             }
-            lock_unpoisoned(&self.position_clock).reset(src.duration_secs);
-            self.ended_notified.store(false, Ordering::Relaxed);
             // Fire the normal ended routing (tray/headless vs UI) after the
             // suppress window so the queue advances exactly like natural end.
             let engine = self.clone();
             self.rt.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(ENDED_SUPPRESS_MS + 150)).await;
-                if engine.seek_gen.load(Ordering::Acquire) != sgen {
+                if !engine.seek_still_valid(sgen, expected_load_gen) {
                     return;
                 }
                 if !engine.ended_notified.swap(true, Ordering::Relaxed) {
@@ -1774,21 +1875,31 @@ impl AudioEngine {
             return;
         }
         let sgen = self.seek_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.suppress_ended();
-        *lock_unpoisoned(&self.pending_seek) = Some((sgen, Instant::now()));
-        lock_unpoisoned(&self.position_clock).reset(clamped);
-        self.ended_notified.store(false, Ordering::Relaxed);
+        let committed_clock = {
+            let _active_guard = lock_unpoisoned(&self.active);
+            if !self.seek_still_valid(sgen, expected_load_gen) {
+                return;
+            }
+            self.suppress_ended();
+            let mut pending = lock_unpoisoned(&self.pending_seek);
+            let mut clock = lock_unpoisoned(&self.position_clock);
+            let prev = arm_pending_seek(&mut pending, &mut clock, sgen, clamped, Instant::now());
+            self.ended_notified.store(false, Ordering::Relaxed);
+            prev
+        };
         self.wake_watcher();
 
         let engine = self.clone();
         self.rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(SEEK_COALESCE_MS)).await;
-            if engine.seek_gen.load(Ordering::Acquire) != sgen {
+            if !engine.seek_still_valid(sgen, expected_load_gen) {
+                engine.clear_pending_seek(sgen);
                 return;
             }
 
             engine.ensure_output_ready().await;
-            if engine.seek_gen.load(Ordering::Acquire) != sgen {
+            if !engine.seek_still_valid(sgen, expected_load_gen) {
+                engine.clear_pending_seek(sgen);
                 return;
             }
 
@@ -1804,50 +1915,88 @@ impl AudioEngine {
                     eng.build_player_from_file_at_offset(&path_c, was_paused, clamped)
                 })
                 .await
-                .map_err(|e| format!("Cached seek join error: {e}"))
+                .map_err(|e| CachedOpenError::Transient(format!("Cached seek join error: {e}")))
                 .and_then(|r| r);
 
-                if engine.seek_gen.load(Ordering::Acquire) != sgen {
+                if !engine.seek_still_valid(sgen, expected_load_gen) {
                     if let Ok((p, _, _, _)) = built {
                         p.stop();
                     }
-                    return;
-                }
-
-                if let Ok((new_player, _dur, applied_seek, used_mgen)) = built {
-                    let generation = engine.load_gen.load(Ordering::Acquire);
-                    engine.commit_player(
-                        generation,
-                        new_player,
-                        ActiveSource {
-                            track_id: src.track_id,
-                            cached_path: Some(path),
-                            part_path: None,
-                            duration_secs: src.duration_secs,
-                            base_offset_secs: applied_seek,
-                            prefer_hq: src.prefer_hq,
-                            cache_limit_mb: src.cache_limit_mb,
-                            client: Some(client),
-                            live: None,
-                            download_cancel: None,
-                            download_abort: None,
-                        },
-                        applied_seek,
-                        used_mgen,
-                    );
                     engine.clear_pending_seek(sgen);
-                    (engine.repaint_notify)();
                     return;
+                }
+
+                match built {
+                    Ok((new_player, _dur, applied_seek, used_mgen)) => {
+                        let committed = engine.commit_player(
+                            expected_load_gen,
+                            Some(sgen),
+                            new_player,
+                            ActiveSource {
+                                track_id: src.track_id,
+                                cached_path: Some(path),
+                                part_path: None,
+                                duration_secs: src.duration_secs,
+                                base_offset_secs: applied_seek,
+                                prefer_hq: src.prefer_hq,
+                                cache_limit_mb: src.cache_limit_mb,
+                                client: Some(client),
+                                live: None,
+                                download_cancel: None,
+                                download_abort: None,
+                            },
+                            applied_seek,
+                            used_mgen,
+                        );
+                        engine.clear_pending_seek(sgen);
+                        if committed && !engine.window_hidden.load(Ordering::Acquire) {
+                            (engine.repaint_notify)();
+                        }
+                        return;
+                    }
+                    Err(err) => match decide_cached_seek_failure(&err) {
+                        CachedSeekFailureAction::PreserveLocal => {
+                            // Transient OS/runtime error (e.g., AV lock or thread spawn failure):
+                            // keep the cached file and active local player intact and restore the
+                            // committed player's position clock instead of tearing down into Path B.
+                            {
+                                let _active_guard = lock_unpoisoned(&engine.active);
+                                if engine.seek_still_valid(sgen, expected_load_gen) {
+                                    *lock_unpoisoned(&engine.position_clock) = committed_clock;
+                                }
+                            }
+                            engine.clear_pending_seek(sgen);
+                            if !engine.window_hidden.load(Ordering::Acquire) {
+                                (engine.repaint_notify)();
+                            }
+                            return;
+                        }
+                        CachedSeekFailureAction::FallbackStream { evict_cache } => {
+                            // Cache miss (`NotFound`, e.g., LRU eviction) or corrupt file:
+                            // clear stale `cached_path` and fall through to streaming Path B.
+                            if let Some(ref mut act) = *lock_unpoisoned(&engine.active) {
+                                if act.track_id == src.track_id {
+                                    act.cached_path = None;
+                                }
+                            }
+                            if evict_cache {
+                                let _ = tokio::fs::remove_file(&path).await;
+                                let _ =
+                                    tokio::fs::remove_file(engine.cache.quality_path(src.track_id))
+                                        .await;
+                            }
+                        }
+                    },
                 }
             }
 
-            // Path B: Uncached live track -> abort previous stream cleanly and open at target offset.
-            let generation = engine.bump_load_gen();
-            engine.loading_gen.store(generation, Ordering::Release);
-            engine.abort_active_live();
-            if let Some(old) = lock_unpoisoned(&engine.player).take() {
-                old.stop();
-            }
+            // Path B: Uncached live track -> atomically claim the next `load_gen`
+            // strictly from `expected_load_gen` so a concurrent `play_track()` /
+            // `stop()` / crossfade can never be clobbered by a stale seek.
+            let Some(generation) = engine.try_claim_seek_load_gen(sgen, expected_load_gen) else {
+                engine.clear_pending_seek(sgen);
+                return;
+            };
 
             engine.emit_track_load_event(AppEvent::TrackBuffering {
                 generation,
@@ -1870,9 +2019,60 @@ impl AudioEngine {
         });
     }
 
+    /// Atomically claims the next `load_gen` for an uncached live seek while holding
+    /// `active` -> `player`, detaching the previous live download and player for
+    /// lock-free teardown outside the guards.
+    fn try_claim_seek_load_gen(
+        &self,
+        expected_seek_gen: u64,
+        expected_load_gen: u64,
+    ) -> Option<u64> {
+        let (next_gen, old_player, old_cancel, old_abort, old_live) = {
+            let mut active_guard = lock_unpoisoned(&self.active);
+            let mut player_guard = lock_unpoisoned(&self.player);
+            let next_gen = try_advance_seek_load_gen(
+                &self.seek_gen,
+                expected_seek_gen,
+                &self.load_gen,
+                &self.active_load_gen,
+                expected_load_gen,
+                &self.loading_gen,
+            )?;
+            // Preserve retained `ActiveSource` ownership on `next_gen` so if the replacement
+            // stream fails before committing a player, clearing `loading_gen` restores seek
+            // retry eligibility once connectivity recovers (while `play_track`/`stop` still
+            // reset `active_load_gen = 0` via `teardown_active_player_and_fx`).
+            self.active_load_gen.store(next_gen, Ordering::Release);
+            self.load_gen_notify.notify_waiters();
+            let old_player = player_guard.take();
+            let (old_cancel, old_abort, old_live) = match active_guard.as_mut() {
+                Some(act) => (
+                    act.download_cancel.take(),
+                    act.download_abort.take(),
+                    act.live.take(),
+                ),
+                None => (None, None, None),
+            };
+            (next_gen, old_player, old_cancel, old_abort, old_live)
+        };
+        if let Some(cancel) = old_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(abort) = old_abort {
+            abort.abort();
+        }
+        if let Some(live) = old_live {
+            live.abort();
+        }
+        if let Some(old) = old_player {
+            old.stop();
+        }
+        Some(next_gen)
+    }
+
     fn clear_pending_seek(&self, sgen: u64) {
         let mut g = lock_unpoisoned(&self.pending_seek);
-        if g.is_some_and(|(id, _)| id == sgen) {
+        if g.is_some_and(|p| p.sgen == sgen) {
             *g = None;
         }
     }
@@ -1890,6 +2090,7 @@ impl AudioEngine {
         generation: u64,
     ) {
         if self.load_gen.load(Ordering::Acquire) != generation {
+            self.clear_loading_if(generation);
             return;
         }
         let seeking_mid = start_offset_secs > 0.5;
@@ -1917,6 +2118,7 @@ impl AudioEngine {
         };
 
         let dl_client = client.clone();
+        let dl_cache = self.cache.clone();
         let dl_final = final_path.clone();
         let dl_part = part_path.clone();
         let dl_task = tokio::spawn(async move {
@@ -1932,23 +2134,33 @@ impl AudioEngine {
             match res {
                 Ok(outcome) => {
                     let complete = outcome.is_complete_from_zero;
+                    let quality = outcome.quality;
                     let final_for_fin = dl_final.clone();
-                    let fin_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-                        dl_sink.flush_remaining()?;
-                        live_guard.complete();
-                        if complete {
-                            dl_sink.finalize_to(&final_for_fin)?;
-                        }
-                        Ok(())
+                    let cache_for_fin = dl_cache.clone();
+                    let fin_res = tokio::task::spawn_blocking(move || {
+                        finalize_stream_download(
+                            dl_sink.as_ref(),
+                            live_guard,
+                            complete,
+                            &final_for_fin,
+                            None,
+                            Some((&cache_for_fin, track_id, quality)),
+                        )
                     })
                     .await
                     .map_err(|e| format!("Audio cache finalize join failed: {e}"))
                     .and_then(|r| r);
-                    if let Err(err) = fin_res {
-                        let _ = tokio::fs::remove_file(&dl_part).await;
-                        return Err(err);
+                    match fin_res {
+                        Ok(true) => Ok(outcome),
+                        Ok(false) => {
+                            let _ = tokio::fs::remove_file(&dl_part).await;
+                            Err("Stream aborted before finalize".to_string())
+                        }
+                        Err(err) => {
+                            let _ = tokio::fs::remove_file(&dl_part).await;
+                            Err(err)
+                        }
                     }
-                    Ok(outcome)
                 }
                 Err(e) => {
                     drop(dl_sink);
@@ -2075,8 +2287,9 @@ impl AudioEngine {
                                         .max(decoded_dur.unwrap_or(0.0))
                                         .max(live_dur)
                                 };
-                                self.commit_player(
+                                if !self.commit_player(
                                     generation,
+                                    None,
                                     player,
                                     ActiveSource {
                                         track_id,
@@ -2093,7 +2306,12 @@ impl AudioEngine {
                                     },
                                     committed_origin,
                                     used_mgen,
-                                );
+                                ) {
+                                    live_ref.abort();
+                                    dl_task.abort();
+                                    self.clear_loading_if(generation);
+                                    return;
+                                }
                                 self.spawn_play_report(
                                     client.clone(),
                                     track_id,
@@ -2132,13 +2350,11 @@ impl AudioEngine {
         match dl_task.await {
             Ok(Ok(outcome)) => {
                 if self.load_gen.load(Ordering::Acquire) != generation {
+                    self.clear_loading_if(generation);
                     self.remove_part_file_with_retry(part_path);
                     return;
                 }
                 active_quality = outcome.quality;
-                if outcome.is_complete_from_zero {
-                    self.cache.write_quality(track_id, outcome.quality);
-                }
 
                 if stream_started {
                     let resolved_dur = outcome
@@ -2187,11 +2403,9 @@ impl AudioEngine {
                     };
                     let engine_clone = self.clone();
                     let built = tokio::task::spawn_blocking(move || {
-                        engine_clone.build_player_from_file_at_offset(
-                            &decode_path,
-                            start_paused,
-                            seek_to,
-                        )
+                        engine_clone
+                            .build_player_from_file_at_offset(&decode_path, start_paused, seek_to)
+                            .map_err(CachedOpenError::into_message)
                     })
                     .await
                     .map_err(|e| format!("Audio decode join failed: {e}"))
@@ -2202,6 +2416,7 @@ impl AudioEngine {
                             p.stop();
                             drop(p);
                         }
+                        self.clear_loading_if(generation);
                         if !outcome.is_complete_from_zero {
                             self.remove_part_file_with_retry(part_path);
                         }
@@ -2227,8 +2442,9 @@ impl AudioEngine {
                                     .max(outcome.resolved_duration_secs.unwrap_or(0.0))
                                     .max(live_ref.resolved_duration_secs().unwrap_or(0.0))
                             };
-                            self.commit_player(
+                            if self.commit_player(
                                 generation,
+                                None,
                                 player,
                                 ActiveSource {
                                     track_id,
@@ -2248,12 +2464,13 @@ impl AudioEngine {
                                 },
                                 origin,
                                 used_mgen,
-                            );
-                            self.spawn_play_report(client, track_id, dur, generation, true);
-                            self.emit_track_load_event(AppEvent::TrackLoadReady {
-                                generation,
-                                quality: active_quality,
-                            });
+                            ) {
+                                self.spawn_play_report(client, track_id, dur, generation, true);
+                                self.emit_track_load_event(AppEvent::TrackLoadReady {
+                                    generation,
+                                    quality: active_quality,
+                                });
+                            }
                         }
                         Err(e) => {
                             if !outcome.is_complete_from_zero {
@@ -2325,6 +2542,7 @@ impl AudioEngine {
                 f.player.play();
             }
         }
+        self.crossfade_wake.notify_waiters();
         self.wake_watcher();
     }
 
@@ -2374,6 +2592,9 @@ impl AudioEngine {
             } else {
                 f.player.pause();
             }
+        }
+        if now_playing {
+            self.crossfade_wake.notify_waiters();
         }
         self.wake_watcher();
         now_playing
@@ -2676,6 +2897,7 @@ impl AudioEngine {
         match prev {
             PrefetchState::Loading { cancel, .. } | PrefetchState::Promoting { cancel, .. } => {
                 cancel.store(true, Ordering::Release);
+                self.load_gen_notify.notify_waiters();
             }
             PrefetchState::Ready(prep) => {
                 if let Some(cancel) = prep.source.download_cancel {
@@ -2697,6 +2919,7 @@ impl AudioEngine {
 
     fn cancel_transitions(&self, restore_active_player: bool) {
         self.transition_gen.fetch_add(1, Ordering::AcqRel);
+        self.crossfade_wake.notify_waiters();
         self.fade_in_gain_bits
             .store(1.0f32.to_bits(), Ordering::Release);
         if let Some(nudge) = lock_unpoisoned(&self.fade_in_nudge).take() {
@@ -2921,7 +3144,7 @@ impl AudioEngine {
                 let dl_prefer_hq = hint.prefer_hq;
                 let dl_cache_limit = hint.cache_limit_mb;
 
-                let dl_task = tokio::spawn(async move {
+                let mut dl_task = tokio::spawn(async move {
                     let res = dl_client
                         .stream_track_from_offset(
                             dl_track_id,
@@ -2944,25 +3167,19 @@ impl AudioEngine {
                             let final_for_fin = dl_final.clone();
                             let cache_for_fin = dl_cache.clone();
                             let cancel_for_fin = dl_cancel.clone();
-                            let fin_res =
-                                tokio::task::spawn_blocking(move || -> Result<bool, String> {
-                                    if cancel_for_fin.load(Ordering::Acquire) {
-                                        return Ok(false);
-                                    }
-                                    dl_sink.flush_remaining()?;
-                                    live_guard.complete();
-                                    if complete {
-                                        if cancel_for_fin.load(Ordering::Acquire) {
-                                            return Ok(false);
-                                        }
-                                        dl_sink.finalize_to(&final_for_fin)?;
-                                        cache_for_fin.write_quality(dl_track_id, quality);
-                                    }
-                                    Ok(true)
-                                })
-                                .await
-                                .map_err(|e| format!("Prefetch finalize join failed: {e}"))
-                                .and_then(|r| r);
+                            let fin_res = tokio::task::spawn_blocking(move || {
+                                finalize_stream_download(
+                                    dl_sink.as_ref(),
+                                    live_guard,
+                                    complete,
+                                    &final_for_fin,
+                                    Some(cancel_for_fin.as_ref()),
+                                    Some((&cache_for_fin, dl_track_id, quality)),
+                                )
+                            })
+                            .await
+                            .map_err(|e| format!("Prefetch finalize join failed: {e}"))
+                            .and_then(|r| r);
                             match fin_res {
                                 Ok(false) => {
                                     let _ = tokio::fs::remove_file(&dl_part).await;
@@ -2975,21 +3192,29 @@ impl AudioEngine {
                                 Ok(true) => {}
                             }
                             if complete {
-                                // Keep ActiveSource / PreparedNext metadata up to date once committed.
-                                if let Some(ref mut act) = *lock_unpoisoned(&dl_active) {
-                                    if act.track_id == dl_track_id
-                                        && act
-                                            .live
-                                            .as_ref()
-                                            .is_some_and(|l| Arc::ptr_eq(l, &dl_live_check))
-                                    {
-                                        act.cached_path = Some(dl_final.clone());
-                                        act.part_path = None;
-                                        act.live = None;
-                                        act.download_cancel = None;
-                                        act.download_abort = None;
+                                // Keep ActiveSource / PreparedNext metadata up to date once committed,
+                                // and preserve BOTH the prefetched track and any currently active track
+                                // when enforcing the disk cache budget.
+                                let active_tid = {
+                                    let mut active_guard = lock_unpoisoned(&dl_active);
+                                    if let Some(ref mut act) = *active_guard {
+                                        if act.track_id == dl_track_id
+                                            && act
+                                                .live
+                                                .as_ref()
+                                                .is_some_and(|l| Arc::ptr_eq(l, &dl_live_check))
+                                        {
+                                            act.cached_path = Some(dl_final.clone());
+                                            act.part_path = None;
+                                            act.live = None;
+                                            act.download_cancel = None;
+                                            act.download_abort = None;
+                                        }
+                                        Some(act.track_id)
+                                    } else {
+                                        None
                                     }
-                                }
+                                };
                                 if let PrefetchState::Ready(ref mut prep) =
                                     *lock_unpoisoned(&dl_prefetch)
                                 {
@@ -3007,7 +3232,19 @@ impl AudioEngine {
                                     }
                                 }
                                 tokio::task::spawn_blocking(move || {
-                                    dl_cache.enforce_limit(dl_cache_limit, Some(dl_track_id));
+                                    let mut protected = [dl_track_id, dl_track_id];
+                                    let count = if let Some(active_id) =
+                                        active_tid.filter(|&id| id != dl_track_id)
+                                    {
+                                        protected[1] = active_id;
+                                        2
+                                    } else {
+                                        1
+                                    };
+                                    dl_cache.enforce_limit_preserving(
+                                        dl_cache_limit,
+                                        &protected[..count],
+                                    );
                                 });
                             }
                             Ok(outcome)
@@ -3024,10 +3261,19 @@ impl AudioEngine {
 
                 // Wait up to ~6s for complete download (fast networks get full file + AutoMix),
                 // or promote live streaming `.part` once >= STREAM_START_BYTES is buffered.
-                let deadline = Instant::now() + Duration::from_secs(6);
+                // Event-driven via `select!` on `&mut dl_task` + `Notify` + single deadline timer
+                // (zero 40ms timer polling; 0ms wakeup on download finish or cancellation).
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
                 let mut dl_finished_ok = None;
                 let mut dl_failed = false;
                 loop {
+                    let cancel_notified = engine.load_gen_notify.notified();
+                    tokio::pin!(cancel_notified);
+                    cancel_notified.as_mut().enable();
+                    let live_notified = live_ref.notified();
+                    tokio::pin!(live_notified);
+                    live_notified.as_mut().enable();
+
                     if cancel.load(Ordering::Acquire)
                         || engine.load_gen.load(Ordering::Acquire) != expected_load_gen
                         || live_ref.is_aborted()
@@ -3038,21 +3284,27 @@ impl AudioEngine {
                         let _ = engine.clear_prefetch_if_cancelled(&cancel);
                         return;
                     }
-                    if dl_task.is_finished() {
-                        match dl_task.await {
-                            Ok(Ok(outcome)) => {
-                                dl_finished_ok = Some(outcome);
+                    let past_deadline = tokio::time::Instant::now() >= deadline;
+                    if past_deadline && live_ref.written() >= STREAM_START_BYTES {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut cancel_notified => {}
+                        res = &mut dl_task => {
+                            match res {
+                                Ok(Ok(outcome)) => {
+                                    dl_finished_ok = Some(outcome);
+                                }
+                                _ => {
+                                    dl_failed = true;
+                                }
                             }
-                            _ => {
-                                dl_failed = true;
-                            }
+                            break;
                         }
-                        break;
+                        () = &mut live_notified, if past_deadline => {}
+                        () = tokio::time::sleep_until(deadline), if !past_deadline => {}
                     }
-                    if Instant::now() >= deadline && live_ref.written() >= STREAM_START_BYTES {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(40)).await;
                 }
 
                 if dl_failed {
@@ -3270,9 +3522,9 @@ impl AudioEngine {
                 .or_else(|| engine.cache.resolve_valid_cached(prep.hint.track_id));
             let live_opt = prep.source.live.clone();
             let from_cache = cached.is_some();
-            let used_growing_reader = cached.is_none() && live_opt.is_some();
+            let prep_in_start_secs = prep.plan.in_start_secs;
             let in_start_secs = if cached.is_some() {
-                prep.plan.in_start_secs
+                prep_in_start_secs
             } else {
                 0.0
             };
@@ -3284,42 +3536,68 @@ impl AudioEngine {
             };
             let nudge_for_build = crossfade_nudge.clone();
             let eng_build = engine.clone();
+            let pref_track_id = prep.hint.track_id;
 
             let built = tokio::task::spawn_blocking(move || {
                 if let Some(ref path) = cached {
-                    eng_build.build_player_from_file_with_params(
-                        path,
-                        false,
-                        in_start_secs,
-                        0.0,
-                        nudge_for_build,
-                    )
+                    let (p, d, a, used_mgen) = eng_build
+                        .build_player_from_file_with_params(
+                            path,
+                            false,
+                            in_start_secs,
+                            0.0,
+                            nudge_for_build,
+                        )
+                        .map_err(CachedOpenError::into_message)?;
+                    Ok((p, d, a, used_mgen, false))
                 } else if let Some(live) = live_opt {
-                    let mut head = [0u8; 64];
-                    let n = File::open(&live.part_path)
-                        .and_then(|mut f| f.read(&mut head))
-                        .map_err(|e| format!("Open prefetch stream failed: {e}"))?;
-                    let opus = is_ogg_opus(&head[..n]);
                     let total = live.total();
-                    let reader = GrowingReader::open(live)
-                        .map_err(|e| format!("Prefetch GrowingReader failed: {e}"))?;
-                    let (mixer, output_sr, used_mgen) = eng_build.checkout_mixer();
-                    let (p, d, a) = create_player_from_reader(
-                        reader,
-                        total,
-                        false,
-                        opus,
-                        &mixer,
-                        output_sr,
-                        0.0,
-                        nudge_for_build,
-                        0.0,
-                        eng_build.eq_params.clone(),
-                        eng_build.time_pitch.clone(),
-                        eng_build.fx.clone(),
-                        false,
-                    )?;
-                    Ok((p, d, a, used_mgen))
+                    let open_live = (|| -> std::io::Result<(bool, GrowingReader)> {
+                        let mut head = [0u8; 64];
+                        let n = File::open(&live.part_path).and_then(|mut f| f.read(&mut head))?;
+                        let reader = GrowingReader::open(live)?;
+                        Ok((is_ogg_opus(&head[..n]), reader))
+                    })();
+                    match open_live {
+                        Ok((opus, reader)) => {
+                            let (mixer, output_sr, used_mgen) = eng_build.checkout_mixer();
+                            let (p, d, a) = create_player_from_reader(
+                                reader,
+                                total,
+                                false,
+                                opus,
+                                &mixer,
+                                output_sr,
+                                0.0,
+                                nudge_for_build,
+                                0.0,
+                                eng_build.eq_params.clone(),
+                                eng_build.time_pitch.clone(),
+                                eng_build.fx.clone(),
+                                false,
+                            )?;
+                            Ok((p, d, a, used_mgen, true))
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            // `finalize_stream_download` may have just renamed `part_path`
+                            // into `final_path` before `live_guard.complete()` ran.
+                            let final_path = eng_build
+                                .cache
+                                .resolve_valid_cached(pref_track_id)
+                                .ok_or_else(|| format!("Open prefetch stream failed: {e}"))?;
+                            let (p, d, a, used_mgen) = eng_build
+                                .build_player_from_file_with_params(
+                                    &final_path,
+                                    false,
+                                    prep_in_start_secs,
+                                    0.0,
+                                    nudge_for_build,
+                                )
+                                .map_err(CachedOpenError::into_message)?;
+                            Ok((p, d, a, used_mgen, false))
+                        }
+                        Err(e) => Err(format!("Open prefetch stream failed: {e}")),
+                    }
                 } else {
                     Err("No cached or streaming prefetch source".to_string())
                 }
@@ -3328,7 +3606,8 @@ impl AudioEngine {
             .map_err(|e| format!("Crossfade player join failed: {e}"))
             .and_then(|r| r);
 
-            let Ok((new_player, decoded_dur, applied_seek, used_mgen)) = built else {
+            let Ok((new_player, decoded_dur, applied_seek, used_mgen, used_growing_reader)) = built
+            else {
                 engine.clear_promoting_if_matches(&promote_cancel);
                 engine.discard_active_source(prep.source);
                 return;
@@ -3415,6 +3694,7 @@ impl AudioEngine {
                 let old_player = guard.replace(new_player);
                 engine.player_mixer_gen.store(used_mgen, Ordering::Release);
                 let mut old_active = active_guard.replace(prep.source);
+                engine.active_load_gen.store(next_gen, Ordering::Release);
                 if let Some(old_pl) = old_player {
                     let (part_path, live, download_cancel, download_abort) = match old_active.take()
                     {
@@ -3501,7 +3781,6 @@ impl AudioEngine {
             let mut last_tick = Instant::now();
 
             loop {
-                tokio::time::sleep(Duration::from_millis(30)).await;
                 if engine.transition_gen.load(Ordering::Acquire) != my_tgen {
                     engine.cleanup_fading_out();
                     return;
@@ -3510,8 +3789,33 @@ impl AudioEngine {
                 let paused = lock_unpoisoned(&engine.player)
                     .as_ref()
                     .is_some_and(|p| p.is_paused());
-                let now = Instant::now();
                 if paused {
+                    // Arm `Notified` BEFORE re-checking pause/cancel state so a concurrent
+                    // `play()`, `toggle_pause()`, or `cancel_transitions()` never loses a wakeup.
+                    let wake = engine.crossfade_wake.notified();
+                    tokio::pin!(wake);
+                    wake.as_mut().enable();
+                    let still_paused = lock_unpoisoned(&engine.player)
+                        .as_ref()
+                        .is_some_and(|p| p.is_paused());
+                    if still_paused && engine.transition_gen.load(Ordering::Acquire) == my_tgen {
+                        wake.await;
+                    }
+                    last_tick = Instant::now();
+                    continue;
+                }
+
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if engine.transition_gen.load(Ordering::Acquire) != my_tgen {
+                    engine.cleanup_fading_out();
+                    return;
+                }
+
+                let paused_after_sleep = lock_unpoisoned(&engine.player)
+                    .as_ref()
+                    .is_some_and(|p| p.is_paused());
+                let now = Instant::now();
+                if paused_after_sleep {
                     last_tick = now;
                     continue;
                 }
@@ -3623,7 +3927,9 @@ impl AudioEngine {
             ev
         };
         let _ = self.event_tx.send(ev);
-        (self.repaint_notify)();
+        if !self.window_hidden.load(Ordering::Acquire) {
+            (self.repaint_notify)();
+        }
     }
 
     /// Returns `true` while audio playback, stream loading, crossfade, or Cast streaming is active.
@@ -3675,7 +3981,7 @@ impl AudioEngine {
         let seek_or_load = self.loading_gen.load(Ordering::Acquire) != 0
             || lock_unpoisoned(&self.pending_seek)
                 .as_ref()
-                .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(900));
+                .is_some_and(|p| p.started_at.elapsed() < Duration::from_millis(900));
         let position_secs = if is_playing && !seek_or_load {
             if let Some((wall_secs, underflow_secs)) = live_pos {
                 let speed = *lock_unpoisoned(&self.speed);
@@ -3714,6 +4020,224 @@ impl AudioEngine {
             automix_badge,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CachedOpenError {
+    /// Cached file was evicted or removed before open — treat as a cache miss and
+    /// fall back to streaming without deleting anything.
+    NotFound(String),
+    /// Transient OS/runtime failure (e.g., antivirus file lock, seek I/O failure,
+    /// prefetch thread spawn failure, or blocking-pool join error) — MUST NOT
+    /// delete valid `.audio`/`.q` cache files.
+    Transient(String),
+    /// Corrupt or unreadable audio container/codec payload — safe to evict from cache.
+    Corrupt(String),
+}
+
+impl CachedOpenError {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotFound(msg) | Self::Transient(msg) | Self::Corrupt(msg) => msg,
+        }
+    }
+}
+
+fn map_cached_open_io_err(path: &Path, err: std::io::Error) -> CachedOpenError {
+    let msg = format!("Failed to open {}: {err}", path.display());
+    if err.kind() == std::io::ErrorKind::NotFound {
+        CachedOpenError::NotFound(msg)
+    } else {
+        CachedOpenError::Transient(msg)
+    }
+}
+
+fn classify_cached_decode_error(msg: String) -> CachedOpenError {
+    if msg.starts_with("Failed to spawn audio-prefetch thread")
+        || msg.starts_with("Audio decode join failed")
+        || msg.starts_with("Cached seek join error")
+        || msg.starts_with("Failed to open ")
+        || msg.starts_with("Failed to read header of ")
+        || msg.starts_with("Failed to seek ")
+    {
+        CachedOpenError::Transient(msg)
+    } else {
+        CachedOpenError::Corrupt(msg)
+    }
+}
+
+#[inline]
+fn should_evict_cached_file(err: &CachedOpenError) -> bool {
+    matches!(err, CachedOpenError::Corrupt(_))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedSeekFailureAction {
+    PreserveLocal,
+    FallbackStream { evict_cache: bool },
+}
+
+#[inline]
+fn decide_cached_seek_failure(err: &CachedOpenError) -> CachedSeekFailureAction {
+    match err {
+        CachedOpenError::Transient(_) => CachedSeekFailureAction::PreserveLocal,
+        CachedOpenError::NotFound(_) => {
+            CachedSeekFailureAction::FallbackStream { evict_cache: false }
+        }
+        CachedOpenError::Corrupt(_) => {
+            CachedSeekFailureAction::FallbackStream { evict_cache: true }
+        }
+    }
+}
+
+/// Arms `pending_seek` while preserving the original committed player's `PositionClock`
+/// across rapid coalesced seeks so a transient rollback never restores an earlier seek's
+/// optimistic target.
+fn arm_pending_seek(
+    slot: &mut Option<PendingSeek>,
+    clock: &mut PositionClock,
+    sgen: u64,
+    target_secs: f64,
+    now: Instant,
+) -> PositionClock {
+    let committed_clock = slot.map_or(*clock, |prev| prev.committed_clock);
+    *slot = Some(PendingSeek {
+        sgen,
+        started_at: now,
+        committed_clock,
+    });
+    clock.reset(target_secs);
+    committed_clock
+}
+
+/// Pure guard verifying an asynchronous seek still targets the active track generation
+/// with no superseding seek, teardown, or concurrent track load in flight.
+#[inline]
+fn is_seek_still_valid(
+    cur_seek_gen: u64,
+    expected_seek_gen: u64,
+    cur_load_gen: u64,
+    cur_active_load_gen: u64,
+    expected_load_gen: u64,
+    cur_loading_gen: u64,
+) -> bool {
+    expected_load_gen != 0
+        && cur_seek_gen == expected_seek_gen
+        && cur_load_gen == expected_load_gen
+        && cur_active_load_gen == expected_load_gen
+        && cur_loading_gen == 0
+}
+
+/// Atomically advances `load_gen` from `expected_load_gen` -> `expected_load_gen + 1`
+/// for an uncached live seek only when no newer seek, teardown, or track load has intervened.
+fn try_advance_seek_load_gen(
+    seek_gen: &AtomicU64,
+    expected_seek_gen: u64,
+    load_gen: &AtomicU64,
+    active_load_gen: &AtomicU64,
+    expected_load_gen: u64,
+    loading_gen: &AtomicU64,
+) -> Option<u64> {
+    try_advance_seek_load_gen_with(
+        seek_gen,
+        expected_seek_gen,
+        load_gen,
+        active_load_gen,
+        expected_load_gen,
+        loading_gen,
+        || {},
+    )
+}
+
+fn try_advance_seek_load_gen_with<F>(
+    seek_gen: &AtomicU64,
+    expected_seek_gen: u64,
+    load_gen: &AtomicU64,
+    active_load_gen: &AtomicU64,
+    expected_load_gen: u64,
+    loading_gen: &AtomicU64,
+    after_load_gen_cas: F,
+) -> Option<u64>
+where
+    F: FnOnce(),
+{
+    if !is_seek_still_valid(
+        seek_gen.load(Ordering::Acquire),
+        expected_seek_gen,
+        load_gen.load(Ordering::Acquire),
+        active_load_gen.load(Ordering::Acquire),
+        expected_load_gen,
+        loading_gen.load(Ordering::Acquire),
+    ) {
+        return None;
+    }
+    let next_gen = expected_load_gen.wrapping_add(1);
+    load_gen
+        .compare_exchange(
+            expected_load_gen,
+            next_gen,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .ok()?;
+    after_load_gen_cas();
+    // Claim `loading_gen` via CAS (`0 -> next_gen`) so a concurrent `play_track()` that
+    // already bumped `load_gen` and stored its own newer `loading_gen` is never overwritten
+    // with the stale `next_gen`.
+    if loading_gen
+        .compare_exchange(0, next_gen, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    // Re-verify `load_gen` still belongs to `next_gen`: if a concurrent load/stop bumped
+    // `load_gen` and already returned `loading_gen` to `0` before our CAS above, roll back
+    // our stale `next_gen` mark so `loading_gen` can never remain permanently non-zero.
+    if load_gen.load(Ordering::Acquire) != next_gen {
+        let _ = loading_gen.compare_exchange(next_gen, 0, Ordering::AcqRel, Ordering::Relaxed);
+        return None;
+    }
+    Some(next_gen)
+}
+
+/// Flushes a finished stream download, commits `part_path -> final_path` (and optional
+/// `.q` sidecar) BEFORE marking `LiveGuard` complete, and aborts cleanly if cancelled
+/// at any point so waiters never observe a false `STATE_DONE` on error or cancellation.
+fn finalize_stream_download(
+    dl_sink: &DiskStreamSink,
+    live_guard: LiveGuard,
+    complete: bool,
+    final_path: &Path,
+    cancel: Option<&AtomicBool>,
+    quality_commit: Option<(&AudioCache, u64, StreamQuality)>,
+) -> Result<bool, String> {
+    let is_cancelled = |live: &LiveDownload| {
+        cancel.is_some_and(|c| c.load(Ordering::Acquire)) || live.is_aborted()
+    };
+    if is_cancelled(&live_guard.live) {
+        live_guard.live.abort();
+        drop(live_guard);
+        return Ok(false);
+    }
+    dl_sink.flush_remaining()?;
+    if complete {
+        if is_cancelled(&live_guard.live) {
+            live_guard.live.abort();
+            drop(live_guard);
+            return Ok(false);
+        }
+        dl_sink.finalize_to(final_path)?;
+        if let Some((cache, track_id, quality)) = quality_commit {
+            cache.write_quality(track_id, quality);
+        }
+    }
+    if is_cancelled(&live_guard.live) {
+        live_guard.live.abort();
+        drop(live_guard);
+        return Ok(false);
+    }
+    live_guard.complete();
+    Ok(true)
 }
 
 /// Pure engine guard for Stage B (promoting a ready prefetched track into crossfade).
@@ -3991,5 +4515,425 @@ mod tests {
             current, seen,
             "pending wake sequence must advance so watcher skips sleeping on stale interval"
         );
+    }
+
+    #[test]
+    fn seek_guard_rejects_stale_load_gen_and_in_flight_track_load() {
+        // Exact match with active track and idle loader passes.
+        assert!(is_seek_still_valid(4, 4, 10, 10, 10, 0));
+        // Stale seek_gen, superseded load_gen, torn-down active_load_gen, zero expected_load_gen,
+        // or in-flight track load MUST be rejected.
+        assert!(!is_seek_still_valid(5, 4, 10, 10, 10, 0));
+        assert!(!is_seek_still_valid(4, 4, 11, 10, 10, 0));
+        assert!(!is_seek_still_valid(4, 4, 10, 0, 10, 0));
+        assert!(!is_seek_still_valid(4, 4, 0, 0, 0, 0));
+        assert!(!is_seek_still_valid(4, 4, 10, 10, 10, 10));
+
+        // Atomic Path-B load_gen claim succeeds only for the exact matching track generation.
+        let seek_gen = AtomicU64::new(3);
+        let load_gen = AtomicU64::new(7);
+        let active_load_gen = AtomicU64::new(7);
+        let loading_gen = AtomicU64::new(0);
+
+        // Concurrent play_track() bumped load_gen to 8 (even after finishing with loading_gen=0):
+        // a stale seek captured at load_gen=7 MUST fail CAS and leave load_gen untouched.
+        load_gen.store(8, Ordering::Release);
+        active_load_gen.store(8, Ordering::Release);
+        assert_eq!(
+            try_advance_seek_load_gen(&seek_gen, 3, &load_gen, &active_load_gen, 7, &loading_gen),
+            None
+        );
+        assert_eq!(load_gen.load(Ordering::Acquire), 8);
+        assert_eq!(loading_gen.load(Ordering::Acquire), 0);
+
+        // Torn-down active source (active_load_gen == 0) MUST reject even if load_gen matches.
+        active_load_gen.store(0, Ordering::Release);
+        assert_eq!(
+            try_advance_seek_load_gen(&seek_gen, 3, &load_gen, &active_load_gen, 8, &loading_gen),
+            None
+        );
+        assert_eq!(load_gen.load(Ordering::Acquire), 8);
+        assert_eq!(loading_gen.load(Ordering::Acquire), 0);
+
+        // A valid seek against the current active load_gen=8 advances atomically to 9.
+        active_load_gen.store(8, Ordering::Release);
+        assert_eq!(
+            try_advance_seek_load_gen(&seek_gen, 3, &load_gen, &active_load_gen, 8, &loading_gen),
+            Some(9)
+        );
+        assert_eq!(load_gen.load(Ordering::Acquire), 9);
+        assert_eq!(loading_gen.load(Ordering::Acquire), 9);
+
+        // While loading_gen is non-zero, a second seek cannot claim another generation.
+        active_load_gen.store(9, Ordering::Release);
+        assert_eq!(
+            try_advance_seek_load_gen(&seek_gen, 3, &load_gen, &active_load_gen, 9, &loading_gen),
+            None
+        );
+    }
+
+    #[test]
+    fn seek_loading_gen_cas_never_clobbers_or_leaks_on_concurrent_track_load() {
+        // Race A: concurrent `play_track()` bumps `load_gen` (9 -> 10) and stores
+        // `loading_gen = 10` strictly AFTER our `load_gen` CAS (8 -> 9) and BEFORE our
+        // `loading_gen` CAS (`0 -> 9`). Our CAS MUST fail without clobbering `loading_gen = 10`.
+        {
+            let seek_gen = AtomicU64::new(1);
+            let load_gen = AtomicU64::new(8);
+            let active_load_gen = AtomicU64::new(8);
+            let loading_gen = AtomicU64::new(0);
+
+            let claimed = try_advance_seek_load_gen_with(
+                &seek_gen,
+                1,
+                &load_gen,
+                &active_load_gen,
+                8,
+                &loading_gen,
+                || {
+                    let newer = load_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    loading_gen.store(newer, Ordering::Release);
+                },
+            );
+            assert_eq!(claimed, None);
+            assert_eq!(load_gen.load(Ordering::Acquire), 10);
+            assert_eq!(
+                loading_gen.load(Ordering::Acquire),
+                10,
+                "stale seek must never overwrite a newer load's loading_gen"
+            );
+        }
+
+        // Race B: concurrent `play_track()` bumps `load_gen` (9 -> 10), finishes fast, and
+        // clears `loading_gen` back to `0` BEFORE our `loading_gen` CAS (`0 -> 9`). Our CAS
+        // must detect `load_gen != 9` and roll `loading_gen` cleanly back to `0`.
+        {
+            let seek_gen = AtomicU64::new(2);
+            let load_gen = AtomicU64::new(8);
+            let active_load_gen = AtomicU64::new(8);
+            let loading_gen = AtomicU64::new(0);
+
+            let claimed = try_advance_seek_load_gen_with(
+                &seek_gen,
+                2,
+                &load_gen,
+                &active_load_gen,
+                8,
+                &loading_gen,
+                || {
+                    let newer = load_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    loading_gen.store(newer, Ordering::Release);
+                    // Simulate fast cached commit clearing loading_gen back to 0.
+                    loading_gen.store(0, Ordering::Release);
+                },
+            );
+            assert_eq!(claimed, None);
+            assert_eq!(load_gen.load(Ordering::Acquire), 10);
+            assert_eq!(
+                loading_gen.load(Ordering::Acquire),
+                0,
+                "stale seek must roll back loading_gen to 0 instead of leaving it stuck non-zero"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_open_error_classifier_preserves_cache_on_transient_os_and_thread_errors() {
+        let transient_cases = [
+            "Failed to spawn audio-prefetch thread: Resource temporarily unavailable",
+            "Audio decode join failed: runtime task panicked",
+            "Cached seek join error: worker cancelled",
+            "Failed to open /tmp/track_1.audio: sharing violation (os error 32)",
+            "Failed to read header of /tmp/track_1.audio: interrupted",
+            "Failed to seek /tmp/track_1.audio: io error",
+        ];
+        for msg in transient_cases {
+            let err = classify_cached_decode_error(msg.to_string());
+            assert!(
+                matches!(err, CachedOpenError::Transient(_)),
+                "expected Transient for `{msg}`, got {err:?}"
+            );
+            assert!(
+                !should_evict_cached_file(&err),
+                "transient error `{msg}` must NEVER delete cached .audio/.q files"
+            );
+        }
+
+        let corrupt_cases = [
+            "Invalid OpusHead header",
+            "Failed to decode stream: unsupported format",
+            "OGG read error: unexpected end of file",
+            "OpusDecoder init error: InvalidPacket",
+        ];
+        for msg in corrupt_cases {
+            let err = classify_cached_decode_error(msg.to_string());
+            assert!(
+                matches!(err, CachedOpenError::Corrupt(_)),
+                "expected Corrupt for `{msg}`, got {err:?}"
+            );
+            assert!(
+                should_evict_cached_file(&err),
+                "corrupt decode error `{msg}` should evict damaged cache file"
+            );
+            assert_eq!(
+                decide_cached_seek_failure(&err),
+                CachedSeekFailureAction::FallbackStream { evict_cache: true }
+            );
+        }
+
+        // Missing cached file (e.g., evicted by prefetch LRU) MUST be treated as a cache miss
+        // that falls back to streaming Path B without deleting anything.
+        let missing = map_cached_open_io_err(
+            Path::new("/tmp/track_missing.audio"),
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"),
+        );
+        assert!(matches!(missing, CachedOpenError::NotFound(_)));
+        assert!(!should_evict_cached_file(&missing));
+        assert_eq!(
+            decide_cached_seek_failure(&missing),
+            CachedSeekFailureAction::FallbackStream { evict_cache: false }
+        );
+
+        // Non-NotFound OS open errors (e.g., sharing violation / permission denied) MUST stay
+        // Transient and preserve the local player & cache file.
+        let locked = map_cached_open_io_err(
+            Path::new("/tmp/track_locked.audio"),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "sharing violation"),
+        );
+        assert!(matches!(locked, CachedOpenError::Transient(_)));
+        assert!(!should_evict_cached_file(&locked));
+        assert_eq!(
+            decide_cached_seek_failure(&locked),
+            CachedSeekFailureAction::PreserveLocal
+        );
+    }
+
+    #[test]
+    fn coalesced_seek_rollback_preserves_original_committed_clock() {
+        let mut pending: Option<PendingSeek> = None;
+        let mut clock = PositionClock::default();
+        clock.reset(10.0);
+        let t0 = Instant::now();
+
+        // First rapid seek optimistically sets clock to 100s while preserving committed 10s.
+        let c1 = arm_pending_seek(&mut pending, &mut clock, 1, 100.0, t0);
+        assert!((c1.song_secs - 10.0).abs() < 1e-6);
+        assert!((clock.song_secs - 100.0).abs() < 1e-6);
+
+        // Second rapid seek within coalesce window MUST still preserve 10s (not 100s!).
+        let c2 = arm_pending_seek(&mut pending, &mut clock, 2, 120.0, t0);
+        assert!((c2.song_secs - 10.0).abs() < 1e-6);
+        assert!((clock.song_secs - 120.0).abs() < 1e-6);
+
+        // Simulated transient failure rolls back to the committed 10s position.
+        clock = c2;
+        pending = None;
+        assert!((clock.song_secs - 10.0).abs() < 1e-6);
+
+        // After a real seek commits at 65s, the next pending seek captures 65s.
+        clock.reset(65.0);
+        let c3 = arm_pending_seek(&mut pending, &mut clock, 3, 90.0, t0);
+        assert!((c3.song_secs - 65.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn finalize_stream_download_commits_final_file_before_marking_live_done_and_aborts_on_cancel() {
+        use crate::api::stream::StreamSink;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("motly_fin_order_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = AudioCache::new(dir.clone());
+
+        // Helper valid OggS payload (>= MIN_AUDIO_SIZE = 8192 bytes).
+        let mut valid_payload = vec![0u8; 12 * 1024];
+        valid_payload[..4].copy_from_slice(b"OggS");
+
+        // Case 1: Success — `final_path` and `.q` MUST exist the instant `live` transitions
+        // out of `STATE_RUNNING` into `STATE_DONE`.
+        rt.block_on(async {
+            let track_id = 88_001_001;
+            let part_path = cache.part_path(track_id, 1);
+            let final_path = cache.track_path(track_id);
+            let guard = register_live(track_id, part_path.clone());
+            let live = guard.live.clone();
+            let sink = DiskStreamSink::create(part_path, live.clone()).unwrap();
+            sink.on_chunk(&valid_payload).unwrap();
+
+            let live_wait = live.clone();
+            let final_check = final_path.clone();
+            let cache_wait = cache.clone();
+            let waiter = tokio::spawn(async move {
+                while live_wait.is_running() {
+                    let notified = live_wait.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !live_wait.is_running() {
+                        break;
+                    }
+                    notified.await;
+                }
+                assert!(live_wait.is_done());
+                assert!(
+                    final_check.exists(),
+                    "final cached file must already be committed before live_guard.complete()"
+                );
+                assert_eq!(
+                    cache_wait.read_quality(track_id),
+                    StreamQuality::Hq256,
+                    ".q quality sidecar must already be committed before live_guard.complete()"
+                );
+            });
+
+            let cache_c = cache.clone();
+            let final_c = final_path.clone();
+            let ok = tokio::task::spawn_blocking(move || {
+                finalize_stream_download(
+                    &sink,
+                    guard,
+                    true,
+                    &final_c,
+                    None,
+                    Some((&cache_c, track_id, StreamQuality::Hq256)),
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(ok);
+            waiter.await.unwrap();
+            assert_eq!(cache.read_quality(track_id), StreamQuality::Hq256);
+            assert!(get_live(track_id).is_none());
+        });
+
+        // Case 2: `finalize_to` failure (invalid audio payload) MUST leave `live.is_done() == false`
+        // so waiters never observe a false completion.
+        {
+            let track_id = 88_001_002;
+            let part_path = cache.part_path(track_id, 2);
+            let final_path = cache.track_path(track_id);
+            let guard = register_live(track_id, part_path.clone());
+            let live = guard.live.clone();
+            let sink = DiskStreamSink::create(part_path, live.clone()).unwrap();
+            sink.on_chunk(b"<html>not audio</html>").unwrap();
+
+            let res = finalize_stream_download(
+                &sink,
+                guard,
+                true,
+                &final_path,
+                None,
+                Some((&cache, track_id, StreamQuality::Standard)),
+            );
+            assert!(res.is_err());
+            assert!(!final_path.exists());
+            assert!(
+                !live.is_done(),
+                "failed finalize_to must never mark LiveDownload as STATE_DONE"
+            );
+            assert!(get_live(track_id).is_none());
+        }
+
+        // Case 3: Cancellation before finalize MUST abort cleanly without committing `final_path`.
+        {
+            let track_id = 88_001_003;
+            let part_path = cache.part_path(track_id, 3);
+            let final_path = cache.track_path(track_id);
+            let guard = register_live(track_id, part_path.clone());
+            let live = guard.live.clone();
+            let sink = DiskStreamSink::create(part_path, live.clone()).unwrap();
+            sink.on_chunk(&valid_payload).unwrap();
+            let cancel = AtomicBool::new(true);
+
+            let res = finalize_stream_download(
+                &sink,
+                guard,
+                true,
+                &final_path,
+                Some(&cancel),
+                Some((&cache, track_id, StreamQuality::Hq256)),
+            )
+            .unwrap();
+            assert!(!res);
+            assert!(!final_path.exists());
+            assert!(live.is_aborted());
+            assert!(!live.is_done());
+            assert!(get_live(track_id).is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seek_path_b_failure_restores_retry_eligibility_when_active_load_gen_tracks_next_gen() {
+        let seek_gen = AtomicU64::new(5);
+        let load_gen = AtomicU64::new(7);
+        let active_load_gen = AtomicU64::new(7);
+        let loading_gen = AtomicU64::new(0);
+
+        // 1. Path B claims generation 8 and transfers retained `ActiveSource` ownership to 8.
+        let claimed =
+            try_advance_seek_load_gen(&seek_gen, 5, &load_gen, &active_load_gen, 7, &loading_gen);
+        assert_eq!(claimed, Some(8));
+        active_load_gen.store(8, Ordering::Release);
+
+        // 2. While the replacement stream is in flight (`loading_gen == 8`), new seeks are blocked.
+        assert!(!is_seek_still_valid(
+            5,
+            5,
+            load_gen.load(Ordering::Acquire),
+            active_load_gen.load(Ordering::Acquire),
+            8,
+            loading_gen.load(Ordering::Acquire),
+        ));
+
+        // 3. Replacement stream fails before `commit_player` and clears `loading_gen` back to 0:
+        //    because `active_load_gen == 8 == load_gen`, the retained track can retry seeking.
+        let _ = loading_gen.compare_exchange(8, 0, Ordering::Release, Ordering::Relaxed);
+        assert!(is_seek_still_valid(
+            5,
+            5,
+            load_gen.load(Ordering::Acquire),
+            active_load_gen.load(Ordering::Acquire),
+            8,
+            loading_gen.load(Ordering::Acquire),
+        ));
+        let retry =
+            try_advance_seek_load_gen(&seek_gen, 5, &load_gen, &active_load_gen, 8, &loading_gen);
+        assert_eq!(retry, Some(9));
+
+        // 4. Conversely, if `stop()`/`play_track()` tears down the track (`active_load_gen = 0`),
+        //    seek eligibility MUST remain blocked.
+        active_load_gen.store(0, Ordering::Release);
+        loading_gen.store(0, Ordering::Release);
+        assert_eq!(
+            try_advance_seek_load_gen(&seek_gen, 5, &load_gen, &active_load_gen, 9, &loading_gen),
+            None
+        );
+    }
+
+    #[test]
+    fn crossfade_wake_notified_resolves_immediately_without_lost_wakeup() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let wake = tokio::sync::Notify::new();
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            wake.notify_waiters();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), notified)
+                    .await
+                    .is_ok(),
+                "armed crossfade_wake Notified must wake immediately without polling"
+            );
+        });
     }
 }

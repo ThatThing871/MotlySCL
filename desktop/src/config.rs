@@ -448,6 +448,15 @@ impl PersistedSecretsCache {
         }
     }
 
+    fn slot(&self, slot: &str) -> Option<&([u8; 32], String)> {
+        match slot {
+            "oauth_token" => self.oauth_token.as_ref(),
+            "oauth_session_id" => self.oauth_session_id.as_ref(),
+            "web_discover_token" => self.web_discover_token.as_ref(),
+            _ => None,
+        }
+    }
+
     fn slot_mut(&mut self, slot: &str) -> Option<&mut Option<([u8; 32], String)>> {
         match slot {
             "oauth_token" => Some(&mut self.oauth_token),
@@ -1117,19 +1126,36 @@ fn protect_optional_secret(
     cache: &Mutex<PersistedSecretsCache>,
     wrote_secret: &mut bool,
 ) -> Result<Option<String>, String> {
+    protect_optional_secret_with(
+        mode,
+        slot,
+        val,
+        cfg_dir,
+        cache,
+        wrote_secret,
+        crate::platform::secrets::protect_secret_for,
+    )
+}
+
+fn protect_optional_secret_with<F>(
+    mode: StorageMode,
+    slot: &str,
+    val: &mut Option<String>,
+    cfg_dir: Option<&Path>,
+    cache: &Mutex<PersistedSecretsCache>,
+    wrote_secret: &mut bool,
+    protect_fn: F,
+) -> Result<Option<String>, String>
+where
+    F: FnOnce(StorageMode, &str, &str, Option<&Path>) -> Result<String, String>,
+{
     if let Some(plain) = val.as_deref() {
         if !plain.is_empty() {
             let digest = secret_sha256(plain);
             {
                 let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.cfg_dir.as_deref() == cfg_dir {
-                    let cached = match slot {
-                        "oauth_token" => guard.oauth_token.as_ref(),
-                        "oauth_session_id" => guard.oauth_session_id.as_ref(),
-                        "web_discover_token" => guard.web_discover_token.as_ref(),
-                        _ => None,
-                    };
-                    if let Some((cached_digest, cached_env)) = cached {
+                    if let Some((cached_digest, cached_env)) = guard.slot(slot) {
                         if *cached_digest == digest
                             && crate::platform::secrets::is_protected_secret(cached_env)
                         {
@@ -1140,7 +1166,7 @@ fn protect_optional_secret(
                 }
             }
             *wrote_secret = true;
-            match crate::platform::secrets::protect_secret_for(mode, slot, plain, cfg_dir) {
+            match protect_fn(mode, slot, plain, cfg_dir) {
                 Ok(envelope) => {
                     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
                     guard.reset_for_dir(cfg_dir);
@@ -1158,13 +1184,23 @@ fn protect_optional_secret(
                     return Ok(None);
                 }
                 Err(err) => {
-                    // Never persist plaintext credentials, but do not let a missing
-                    // Secret Service abort the whole config write.
-                    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = guard.slot_mut(slot) {
-                        *entry = None;
-                    }
-                    *val = None;
+                    // NEVER leave raw plaintext in `*val` (would leak credentials into
+                    // `config.json`). Instead, if an existing encrypted envelope for this
+                    // directory/slot is already cached or preserved, keep it intact in the
+                    // cache and re-emit that encrypted envelope so a temporarily locked
+                    // Linux Secret Service / Keychain never wipes stored credentials.
+                    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let existing_envelope = if guard.cfg_dir.as_deref() == cfg_dir {
+                        guard
+                            .slot(slot)
+                            .map(|(_, env)| env.as_str())
+                            .or_else(|| guard.preserved_slot(slot))
+                            .filter(|&env| crate::platform::secrets::is_protected_secret(env))
+                            .map(str::to_string)
+                    } else {
+                        None
+                    };
+                    *val = existing_envelope;
                     return Ok(Some(format!("{slot}: {err}")));
                 }
             }
@@ -1228,6 +1264,16 @@ impl AppConfig {
         Self::load_from_with_mode(path, StorageMode::Installed)
     }
 
+    fn load_rejected_fallback(path: &Path, mode: StorageMode, backup_bad: bool) -> Self {
+        if backup_bad {
+            let bad = path.with_extension("json.bad");
+            let _ = copy_rejected_backup_once(path, &bad);
+        }
+        let mut fallback = Self::hydrate(Self::default(), path, mode);
+        fallback.read_only_rejected_path = Some(path.to_path_buf());
+        fallback
+    }
+
     pub fn load_from_with_mode(path: &Path, mode: StorageMode) -> Self {
         let raw = match read_file_to_string_bounded(path, MAX_SMALL_JSON_BYTES) {
             Ok(raw) => raw,
@@ -1235,15 +1281,13 @@ impl AppConfig {
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 // Keep a recovery copy of an oversized or non-UTF-8 existing config and
                 // refuse to overwrite `path` with defaults on later saves.
-                let bad = path.with_extension("json.bad");
-                if !bad.exists() {
-                    let _ = copy_private_file_opts(path, &bad, false);
-                }
-                let mut fallback = Self::hydrate(Self::default(), path, mode);
-                fallback.read_only_rejected_path = Some(path.to_path_buf());
-                return fallback;
+                return Self::load_rejected_fallback(path, mode, true);
             }
-            Err(_) => return Self::default(),
+            Err(_) => {
+                // Transient I/O / file-lock / permission failure: lock `path` read-only
+                // so later autosaves never overwrite the unreadable config with defaults.
+                return Self::load_rejected_fallback(path, mode, false);
+            }
         };
         // Strip a UTF-8 BOM: Notepad/manual edits add one and it made the
         // whole config parse-fail back to defaults.
@@ -1251,10 +1295,9 @@ impl AppConfig {
         match Self::parse_from_str(raw) {
             Ok(cfg) => Self::hydrate(cfg, path, mode),
             Err(_) => {
-                // Keep the damaged file for manual recovery; parsing it to
-                // defaults and saving would destroy the user's settings.
-                let _ = copy_private_file_opts(path, &path.with_extension("json.bad"), false);
-                Self::hydrate(Self::default(), path, mode)
+                // Keep the damaged file (without overwriting an existing `.json.bad`)
+                // and lock `path` read-only so later saves never destroy the original.
+                Self::load_rejected_fallback(path, mode, true)
             }
         }
     }
@@ -1263,6 +1306,12 @@ impl AppConfig {
     /// defaults/window-geometry saves never overwrite the destination and block future retries).
     pub fn lock_read_only(&mut self, path: PathBuf) {
         self.read_only_rejected_path = Some(path);
+    }
+
+    /// Returns `true` when `path` is locked read-only for this session (load rejection or
+    /// failed startup migration) so callers avoid deleting backups or OS keyring entries.
+    pub fn is_read_only_for(&self, path: &Path) -> bool {
+        self.read_only_rejected_path.as_deref() == Some(path)
     }
 
     /// Returns `true` if any cached persisted credential envelope uses Linux Secret Service
@@ -1459,7 +1508,7 @@ impl AppConfig {
     ) -> Result<Option<String>, String> {
         if self.read_only_rejected_path.as_deref() == Some(path) {
             return Err(format!(
-                "Existing {} was rejected on load (exceeds {MAX_SMALL_JSON_BYTES}-byte safety cap or invalid UTF-8); preserving file without overwriting",
+                "Existing {} was rejected on load (corrupt JSON, unreadable I/O error, invalid UTF-8, or exceeds {MAX_SMALL_JSON_BYTES}-byte safety cap); preserving file without overwriting",
                 path.display()
             ));
         }
@@ -1594,6 +1643,43 @@ pub(crate) fn write_atomic_private_opts(
             return Err("Failed to commit file".to_string());
         }
         let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+const MAX_REJECTED_BACKUP_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Atomically creates a one-time `.json.bad` recovery backup (`create_new(true)` so an
+/// existing backup is never clobbered and dangling symlinks are never followed), enforcing
+/// `0o600` permissions on Unix and skipping unbounded copies above `MAX_REJECTED_BACKUP_BYTES`.
+fn copy_rejected_backup_once(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = fs::metadata(src)?;
+    if meta.len() > MAX_REJECTED_BACKUP_BYTES {
+        return Ok(());
+    }
+    let reader = fs::File::open(src)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut writer = match opts.open(dst) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = writer.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    let mut limited = reader.take(MAX_REJECTED_BACKUP_BYTES);
+    if let Err(err) = std::io::copy(&mut limited, &mut writer) {
+        drop(writer);
+        let _ = fs::remove_file(dst);
+        return Err(err);
     }
     Ok(())
 }
@@ -2451,6 +2537,9 @@ mod tests {
 
     #[test]
     fn web_discover_token_persists_separately_and_never_plaintext_on_disk() {
+        let _secret_guard = SECRET_CONFIG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "motly_web_boost_{}_{}",
@@ -2732,5 +2821,224 @@ mod tests {
         assert!(locked_ss.any_persisted_secret_uses_secret_service());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_json_locks_read_only_and_preserves_existing_bad_backup() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("motly_corrupt_ro_{}_{}", std::process::id(), seq));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let bad_path = cfg_path.with_extension("json.bad");
+
+        fs::write(&cfg_path, "{broken json v1").unwrap();
+        let mut loaded = AppConfig::load_from(&cfg_path);
+        assert!(loaded.is_read_only_for(&cfg_path));
+        assert!(!loaded.is_read_only_for(&dir.join("other.json")));
+        assert_eq!(fs::read_to_string(&bad_path).unwrap(), "{broken json v1");
+
+        // Later autosave MUST refuse to overwrite the corrupt original with defaults.
+        loaded.volume = 0.22;
+        assert!(loaded.save_to(&cfg_path).is_err());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "{broken json v1");
+
+        // A second failed load MUST NOT clobber the first preserved `.json.bad` backup.
+        fs::write(&cfg_path, "{broken json v2").unwrap();
+        let mut loaded2 = AppConfig::load_from(&cfg_path);
+        assert!(loaded2.is_read_only_for(&cfg_path));
+        assert_eq!(fs::read_to_string(&bad_path).unwrap(), "{broken json v1");
+        loaded2.volume = 0.33;
+        assert!(loaded2.save_to(&cfg_path).is_err());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "{broken json v2");
+
+        #[cfg(unix)]
+        {
+            // A dangling symlink at `config.json.bad` MUST NOT be followed by `create_new(true)`.
+            let symlink_dir = std::env::temp_dir().join(format!(
+                "motly_corrupt_symlink_{}_{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&symlink_dir).unwrap();
+            let sym_cfg = symlink_dir.join("config.json");
+            let sym_bad = sym_cfg.with_extension("json.bad");
+            let dangling_target = symlink_dir.join("outside_target.txt");
+            fs::write(&sym_cfg, "{broken symlink test").unwrap();
+            std::os::unix::fs::symlink(&dangling_target, &sym_bad).unwrap();
+
+            let loaded_sym = AppConfig::load_from(&sym_cfg);
+            assert!(loaded_sym.is_read_only_for(&sym_cfg));
+            assert!(
+                !dangling_target.exists(),
+                "atomic create_new(true) must never follow a dangling .json.bad symlink"
+            );
+            let _ = fs::remove_dir_all(&symlink_dir);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejected_backup_skips_files_exceeding_4mib_cap_and_locks_read_only() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "motly_huge_cfg_cap_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let bad_path = cfg_path.with_extension("json.bad");
+
+        let huge_bytes = vec![b'x'; (MAX_REJECTED_BACKUP_BYTES as usize) + 1024];
+        fs::write(&cfg_path, &huge_bytes).unwrap();
+
+        let mut loaded = AppConfig::load_from(&cfg_path);
+        assert!(loaded.is_read_only_for(&cfg_path));
+        assert!(
+            !bad_path.exists(),
+            "files larger than the 4 MiB safety cap must skip synchronous .json.bad copy"
+        );
+        loaded.volume = 0.1;
+        assert!(loaded.save_to(&cfg_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_io_error_locks_config_read_only() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("motly_io_err_ro_{}_{}", std::process::id(), seq));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let bad_path = cfg_path.with_extension("json.bad");
+
+        // Creating a directory at `cfg_path` deterministically yields a non-NotFound,
+        // non-InvalidData I/O error across Linux, macOS, and Windows (even as root).
+        fs::create_dir_all(&cfg_path).unwrap();
+        let mut loaded = AppConfig::load_from(&cfg_path);
+        assert!(!bad_path.exists());
+
+        // Simulate the transient lock/unavailability clearing: a real config file is
+        // present again, and the rejected session MUST NOT overwrite it with defaults.
+        fs::remove_dir(&cfg_path).unwrap();
+        fs::write(&cfg_path, r#"{"volume":0.88}"#).unwrap();
+
+        loaded.volume = 0.15;
+        assert!(loaded.save_to(&cfg_path).is_err());
+        assert!(
+            fs::read_to_string(&cfg_path).unwrap().contains("0.88"),
+            "rejected session after I/O error must preserve the real config.json"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn protect_optional_secret_preserves_existing_envelope_on_keyring_failure_without_leaking_plaintext(
+    ) {
+        let dir_a = std::env::temp_dir().join("motly_secret_preserve_a");
+        let dir_b = std::env::temp_dir().join("motly_secret_preserve_b");
+        let tok_v1 = ["2-295100-", "111222333-", "TokV1Synthetic"].concat();
+        let tok_v2 = ["2-295100-", "111222333-", "TokV2Refreshed"].concat();
+
+        // 1. Seed cache with an existing protected envelope for `dir_a`.
+        let cache = Mutex::new(PersistedSecretsCache::default());
+        let mut val = Some(tok_v1);
+        let mut wrote = false;
+        let warn = protect_optional_secret_with(
+            StorageMode::Installed,
+            "oauth_token",
+            &mut val,
+            Some(dir_a.as_path()),
+            &cache,
+            &mut wrote,
+            |_, _, _, _| Ok("secret-service:v1:oauth_token".to_string()),
+        )
+        .unwrap();
+        assert!(warn.is_none());
+        assert_eq!(val.as_deref(), Some("secret-service:v1:oauth_token"));
+
+        // 2. Mid-session keyring lock while saving a refreshed token: MUST return a warning,
+        //    re-emit the existing encrypted envelope (never wiping it AND never leaking `tok_v2`
+        //    in plaintext), and remain intact across repeated failed saves.
+        for _ in 0..2 {
+            let mut refreshed = Some(tok_v2.clone());
+            let mut wrote_fail = false;
+            let warn = protect_optional_secret_with(
+                StorageMode::Installed,
+                "oauth_token",
+                &mut refreshed,
+                Some(dir_a.as_path()),
+                &cache,
+                &mut wrote_fail,
+                |_, _, _, _| Err("Secret Service collection is locked".to_string()),
+            )
+            .unwrap();
+            assert!(warn.as_deref().is_some_and(|w| w.contains("oauth_token")));
+            assert_eq!(refreshed.as_deref(), Some("secret-service:v1:oauth_token"));
+            assert_ne!(refreshed.as_deref(), Some(tok_v2.as_str()));
+        }
+
+        // 3. Different config directory with keyring failure MUST NOT reuse `dir_a`'s envelope
+        //    and MUST clear to `None` instead of leaking plaintext.
+        let mut other_dir_val = Some(tok_v2.clone());
+        let mut wrote_other = false;
+        let warn = protect_optional_secret_with(
+            StorageMode::Installed,
+            "oauth_token",
+            &mut other_dir_val,
+            Some(dir_b.as_path()),
+            &cache,
+            &mut wrote_other,
+            |_, _, _, _| Err("Keyring unavailable".to_string()),
+        )
+        .unwrap();
+        assert!(warn.is_some());
+        assert_eq!(other_dir_val, None);
+
+        // 4. Fresh cache with NO prior envelope MUST clear to `None` (never plaintext).
+        let fresh_cache = Mutex::new(PersistedSecretsCache::default());
+        let mut brand_new = Some(tok_v2.clone());
+        let mut wrote_new = false;
+        let warn = protect_optional_secret_with(
+            StorageMode::Installed,
+            "oauth_token",
+            &mut brand_new,
+            Some(dir_a.as_path()),
+            &fresh_cache,
+            &mut wrote_new,
+            |_, _, _, _| Err("Keyring locked".to_string()),
+        )
+        .unwrap();
+        assert!(warn.is_some());
+        assert_eq!(brand_new, None);
+
+        // 5. Existing unreadable preserved envelope (e.g., DPAPI from another machine) is also
+        //    kept instead of wiped or replaced with plaintext if keyring write fails.
+        {
+            let mut g = fresh_cache.lock().unwrap_or_else(|e| e.into_inner());
+            g.reset_for_dir(Some(dir_a.as_path()));
+            g.preserved_oauth_token = Some("dpapi:v1:existing-envelope".to_string());
+        }
+        let mut with_preserved = Some(tok_v2);
+        let mut wrote_pres = false;
+        let warn = protect_optional_secret_with(
+            StorageMode::Portable,
+            "oauth_token",
+            &mut with_preserved,
+            Some(dir_a.as_path()),
+            &fresh_cache,
+            &mut wrote_pres,
+            |_, _, _, _| Err("DPAPI unavailable".to_string()),
+        )
+        .unwrap();
+        assert!(warn.is_some());
+        assert_eq!(
+            with_preserved.as_deref(),
+            Some("dpapi:v1:existing-envelope")
+        );
     }
 }

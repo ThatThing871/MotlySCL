@@ -108,7 +108,10 @@ impl MotlyApp {
         self.web_boost_busy = false;
         self.web_boost_error = None;
         self.fence_background_config_saves();
-        let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
+        if !self.is_config_read_only() {
+            let _ =
+                crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
+        }
         // Do NOT persist yet: an unverified token on disk would dead-loop
         // auto-login on next start. AuthVerified persists, AuthFailed
         // reverts.
@@ -199,7 +202,10 @@ impl MotlyApp {
         self.config.web_discover_token = None;
         self.config.invalidate_secrets_cache();
         self.fence_background_config_saves();
-        let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
+        if !self.is_config_read_only() {
+            let _ =
+                crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
+        }
         self.save_config();
         let client = self.client.clone();
         self.rt.block_on(async {
@@ -248,14 +254,16 @@ impl MotlyApp {
         // Fence any in-flight/queued off-thread sidebar config save BEFORE deleting OS keyring
         // credentials so an older snapshot cannot recreate deleted Secret Service entries.
         self.fence_background_config_saves();
-        let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_token");
-        let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_session_id");
-        let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
-        if !self.migration_failed_read_only {
+        if !self.is_config_read_only() {
+            let _ = crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_token");
+            let _ =
+                crate::platform::secrets::delete_secret_for(self.paths.mode, "oauth_session_id");
+            let _ =
+                crate::platform::secrets::delete_secret_for(self.paths.mode, "web_discover_token");
             clear_library_cache_at(&self.paths.library_cache_path, &self.paths.config_path);
         }
         self.save_config();
-        if !self.migration_failed_read_only {
+        if !self.is_config_read_only() {
             let _ = std::fs::remove_file(self.cfg_path.with_extension("json.bak"));
         }
         self.likes_tracks.clear();

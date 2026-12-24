@@ -1550,6 +1550,10 @@ impl MotlyApp {
         });
     }
 
+    pub(super) fn is_config_read_only(&self) -> bool {
+        self.migration_failed_read_only || self.config.is_read_only_for(&self.cfg_path)
+    }
+
     fn save_config(&mut self) {
         if self.migration_failed_read_only {
             let ctx = self.egui_ctx.clone();
@@ -2210,7 +2214,7 @@ impl NativeApp for MotlyApp {
             self.explicit_quit = true;
         }
         if !self.data_purged_clean
-            && !self.migration_failed_read_only
+            && !self.is_config_read_only()
             && !self.token_pending_persist
             && self.pending_sidebar_save.take_pending_for_flush()
         {
@@ -2238,7 +2242,7 @@ impl NativeApp for MotlyApp {
 
     fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context) {
         if !self.data_purged_clean
-            && !self.migration_failed_read_only
+            && !self.is_config_read_only()
             && !self.token_pending_persist
             && self.pending_sidebar_save.take_pending_for_flush()
         {
@@ -2299,19 +2303,21 @@ impl NativeApp for MotlyApp {
 
     fn on_exit(&mut self, window: &Window) {
         if !self.data_purged_clean && !self.migration_failed_read_only {
-            self.persist_window_geometry_on_exit(window);
-            let has_unfinished_bg_save = self
-                .pending_bg_config_save
-                .take()
-                .is_some_and(|handle| !handle.is_finished());
-            let needs_flush =
-                self.pending_sidebar_save.take_pending_for_flush() || has_unfinished_bg_save;
-            if !self.token_pending_persist && needs_flush {
-                // Synchronous `save_config()` acquires `config_save_lock`, invalidates any
-                // not-yet-started queued background save, and durably persists the latest state.
-                self.save_config();
-            } else {
-                self.fence_background_config_saves();
+            if !self.is_config_read_only() {
+                self.persist_window_geometry_on_exit(window);
+                let has_unfinished_bg_save = self
+                    .pending_bg_config_save
+                    .take()
+                    .is_some_and(|handle| !handle.is_finished());
+                let needs_flush =
+                    self.pending_sidebar_save.take_pending_for_flush() || has_unfinished_bg_save;
+                if !self.token_pending_persist && needs_flush {
+                    // Synchronous `save_config()` acquires `config_save_lock`, invalidates any
+                    // not-yet-started queued background save, and durably persists the latest state.
+                    self.save_config();
+                } else {
+                    self.fence_background_config_saves();
+                }
             }
             self.flush_progress_sync_on_exit();
         }
@@ -4401,7 +4407,7 @@ impl NativeApp for MotlyApp {
 
 impl MotlyApp {
     fn mark_sidebar_state_dirty(&mut self) {
-        if self.migration_failed_read_only {
+        if self.is_config_read_only() {
             return;
         }
         self.data_purged_clean = false;
@@ -4432,7 +4438,7 @@ impl MotlyApp {
     }
 
     fn poll_deferred_sidebar_save(&mut self, ctx: &egui::Context) {
-        if self.data_purged_clean || self.migration_failed_read_only {
+        if self.data_purged_clean || self.is_config_read_only() {
             self.pending_sidebar_save.clear();
             return;
         }
