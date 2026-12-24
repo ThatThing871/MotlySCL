@@ -377,7 +377,6 @@ struct ChannelState {
     sub_peak: BiquadState,
     kick_bp: BiquadState,
     warmth_lp: BiquadState,
-    clip_lp: BiquadState,
     warmth_dc_x: f64,
     warmth_dc_y: f64,
 }
@@ -396,7 +395,6 @@ impl ChannelState {
         self.sub_peak.flush_denormals();
         self.kick_bp.flush_denormals();
         self.warmth_lp.flush_denormals();
-        self.clip_lp.flush_denormals();
         if self.warmth_dc_x.abs() < DENORMAL_GUARD {
             self.warmth_dc_x = 0.0;
         }
@@ -566,7 +564,9 @@ pub struct PunchyBassProcessor {
     sub_peak_coef: BiquadCoefs,
     kick_bp_coef: BiquadCoefs,
     warmth_lp_coef: BiquadCoefs,
-    clip_lp_coef: BiquadCoefs,
+    low_lim_env: f64,
+    low_lim_atk_a: f64,
+    low_lim_rel_a: f64,
     dc_r: f64,
     ch: [ChannelState; 2],
     tracker: TransientTracker,
@@ -598,7 +598,9 @@ impl PunchyBassProcessor {
             sub_peak_coef: IDENTITY,
             kick_bp_coef: IDENTITY,
             warmth_lp_coef: design_lowpass(300.0, bw_q, rate),
-            clip_lp_coef: design_lowpass(260.0, bw_q, rate),
+            low_lim_env: 0.0,
+            low_lim_atk_a: one_pole_coeff(0.0003, rate),
+            low_lim_rel_a: one_pole_coeff(0.035, rate),
             dc_r,
             ch: [ChannelState::default(); 2],
             tracker: TransientTracker::new(rate),
@@ -618,6 +620,7 @@ impl PunchyBassProcessor {
         self.ch[0].reset();
         self.ch[1].reset();
         self.tracker.reset();
+        self.low_lim_env = 0.0;
         self.frame = 0;
     }
 
@@ -652,6 +655,7 @@ impl PunchyBassProcessor {
                 self.ch[0].reset();
                 self.ch[1].reset();
                 self.tracker.reset();
+                self.low_lim_env = 0.0;
                 self.active = true;
             }
         }
@@ -690,11 +694,15 @@ impl PunchyBassProcessor {
         self.ch[0].flush_denormals();
         self.ch[1].flush_denormals();
         self.tracker.flush_denormals();
+        if self.low_lim_env < DENORMAL_GUARD {
+            self.low_lim_env = 0.0;
+        }
         if !moved && self.target_mix <= 0.0 && self.wet_mix <= 0.0 {
             self.active = false;
             self.ch[0].reset();
             self.ch[1].reset();
             self.tracker.reset();
+            self.low_lim_env = 0.0;
         }
     }
 
@@ -813,13 +821,24 @@ impl PunchyBassProcessor {
             low_r = mid - side;
         }
 
-        // 7. Vocal-priority piecewise soft-knee low clipper with phase-zero harmonic delta LP:
-        //    leaves sub-knee low band phase-untouched (0° LR4 shift) while keeping clipping
-        //    overtones out of the vocal band and preventing master-limiter vocal pumping.
-        let delta_l = Self::soft_knee_clip(low_l, low_ceil) - low_l;
-        let delta_r = Self::soft_knee_clip(low_r, low_ceil) - low_r;
-        low_l += self.ch[0].clip_lp.process(delta_l, &self.clip_lp_coef);
-        low_r += self.ch[1].clip_lp.process(delta_r, &self.clip_lp_coef);
+        // 7. Zero-phase stereo-linked low-band peak limiter + direct vocal-priority soft-knee
+        //    cap: prevents boosted sub/kick peaks from overshooting `low_ceil` (zero phase-delay
+        //    overshoot, zero stereo image drift, and prevents master-limiter vocal pumping).
+        let low_peak = low_l.abs().max(low_r.abs());
+        let lim_a = if low_peak > self.low_lim_env {
+            self.low_lim_atk_a
+        } else {
+            self.low_lim_rel_a
+        };
+        self.low_lim_env += lim_a * (low_peak - self.low_lim_env);
+        let low_lim_knee = low_ceil * 0.85;
+        if self.low_lim_env > low_lim_knee {
+            let lim_gain = (low_lim_knee / self.low_lim_env).clamp(0.25, 1.0);
+            low_l *= lim_gain;
+            low_r *= lim_gain;
+        }
+        low_l = Self::soft_knee_clip(low_l, low_ceil);
+        low_r = Self::soft_knee_clip(low_r, low_ceil);
 
         let wet_l = (high_l + low_l) as f32;
         let wet_r = (high_r + low_r) as f32;
@@ -1110,5 +1129,62 @@ mod tests {
         let (l, r) = proc.process_stereo(0.271_828, -0.314_159);
         assert_eq!(l.to_bits(), 0.271_828_f32.to_bits());
         assert_eq!(r.to_bits(), (-0.314_159_f32).to_bits());
+    }
+
+    #[test]
+    fn all_presets_enforce_low_ceiling_on_hot_mastered_kick_without_overshoot() {
+        let rate = 48_000.0_f64;
+        let n = rate as usize;
+        // Case A: pure hot 60 Hz kick transient (high band silent -> low_ceil == 0.92).
+        let mut kick_only = Vec::with_capacity(n);
+        // Case B: mastered 0.98-peak SoundCloud-like track (hot kick + sub + 1 kHz vocal).
+        let mut hot_mix = Vec::with_capacity(n);
+        for k in 0..n {
+            let t = k as f64 / rate;
+            let bt = t % 0.5;
+            let kick_env = (-bt / 0.042).exp() * (1.0 - (-bt / 0.0015).exp());
+            let kick = 0.85
+                * kick_env
+                * (2.0 * PI * (55.0 * bt + 75.0 * 0.018 * (1.0 - (-bt / 0.018).exp()))).sin();
+            kick_only.push(kick as f32);
+
+            let sub = 0.28 * (2.0 * PI * 55.0 * t).sin();
+            let vocal = 0.42 * (2.0 * PI * 1_000.0 * t).sin();
+            let raw = (0.55 * kick_env * (2.0 * PI * 60.0 * bt).sin() + sub + vocal)
+                .clamp(-0.98, 0.98);
+            hot_mix.push(raw as f32);
+        }
+
+        for preset in [
+            BassBoostPreset::Subtle,
+            BassBoostPreset::Punchy,
+            BassBoostPreset::Club,
+            BassBoostPreset::Basshead,
+        ] {
+            let params = Arc::new(BassBoostParams::default());
+            params.set(&preset.default_config());
+            let mut proc = PunchyBassProcessor::new(params, 48_000);
+
+            let kick_peak = kick_only.iter().fold(0.0_f32, |acc, &x| {
+                let (l, r) = proc.process_stereo(x, x);
+                assert!(l.is_finite() && r.is_finite());
+                acc.max(l.abs()).max(r.abs())
+            });
+            assert!(
+                kick_peak <= 0.93,
+                "{preset:?} low-band ceiling overshot on hot kick: peak={kick_peak:.4}"
+            );
+
+            proc.reset();
+            let mix_peak = hot_mix.iter().fold(0.0_f32, |acc, &x| {
+                let (l, r) = proc.process_stereo(x, x);
+                assert!(l.is_finite() && r.is_finite());
+                acc.max(l.abs()).max(r.abs())
+            });
+            assert!(
+                mix_peak <= 1.12,
+                "{preset:?} mastered mix peak overshot due to low-band blowout: peak={mix_peak:.4}"
+            );
+        }
     }
 }

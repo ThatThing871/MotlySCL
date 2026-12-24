@@ -7,7 +7,7 @@ use std::io::{BufReader, Read, Seek};
 use std::num::NonZero;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ use rodio::{Decoder, Player, Source};
 use crate::audio::eq::{EqParams, EqSource};
 use crate::audio::fx_chain::{MasterFxHandles, MasterFxSource, PlayerGainControl};
 use crate::audio::pitch::{TimePitchParams, TimePitchSource};
+use crate::audio::prefetch::PcmPrefetchSource;
 use crate::audio::resampler::SincResamplerSource;
 
 /// Bundles a `rodio::Player` with its dedicated lock-free post-limiter `PlayerGainControl`
@@ -27,6 +28,7 @@ use crate::audio::resampler::SincResamplerSource;
 pub struct ManagedPlayer {
     pub player: Player,
     pub gain: Arc<PlayerGainControl>,
+    underflow_tracker: Option<(Arc<AtomicU64>, u32)>,
 }
 
 impl std::ops::Deref for ManagedPlayer {
@@ -47,6 +49,18 @@ impl ManagedPlayer {
     pub fn resume_with_fade(&self) {
         self.gain.trigger_resume_fade();
         self.player.play();
+    }
+
+    /// Cumulative input-stream seconds of synthetic silence emitted during upstream
+    /// prefetch stalls (zero for cached direct-read streams).
+    #[inline]
+    pub fn underflow_song_secs(&self) -> f64 {
+        match self.underflow_tracker {
+            Some((ref frames, sr)) if sr > 0 => {
+                frames.load(Ordering::Relaxed) as f64 / f64::from(sr)
+            }
+            _ => 0.0,
+        }
     }
 }
 
@@ -409,11 +423,31 @@ impl<S: Source> Source for PanicSafeSource<S> {
     }
 }
 
+/// Parses RFC 7845 §5.1 `OpusHead` output gain (bytes `16..18`, signed Q7.8 dB)
+/// into a linear amplitude multiplier (`1.0` when `0` or header is too short).
+fn opus_head_output_gain_linear(head: &[u8]) -> f32 {
+    if head.len() < 18 {
+        return 1.0;
+    }
+    let raw_q78 = i16::from_le_bytes([head[16], head[17]]);
+    if raw_q78 == 0 {
+        return 1.0;
+    }
+    let gain_db = f64::from(raw_q78) / 256.0;
+    let linear = 10.0_f64.powf(gain_db / 20.0) as f32;
+    if linear.is_finite() && linear >= 0.0 {
+        linear
+    } else {
+        1.0
+    }
+}
+
 /// Pure-Rust streaming Ogg Opus source backed by `ogg` + `opus-decoder`.
 pub struct OpusSource<R: Read + Seek> {
     reader: ogg::reading::PacketReader<R>,
     decoder: OpusDecoder,
     channels: NonZero<u16>,
+    output_gain: f32,
     /// Reusable PCM scratch buffer sized once (`5760 * channels`) to avoid per-packet allocations.
     scratch: Vec<f32>,
     buf_len: usize,
@@ -442,6 +476,7 @@ impl<R: Read + Seek> OpusSource<R> {
         let serial = head_pkt.stream_serial();
         let ch_count = if head[9] == 1 { 1usize } else { 2usize };
         let pre_skip = u16::from_le_bytes([head[10], head[11]]) as usize;
+        let output_gain = opus_head_output_gain_linear(head);
 
         // Skip OpusTags packet.
         reader
@@ -455,6 +490,7 @@ impl<R: Read + Seek> OpusSource<R> {
             reader,
             decoder,
             channels: NonZero::new(ch_count as u16).unwrap(),
+            output_gain,
             scratch: vec![0.0f32; OPUS_MAX_FRAME_SAMPLES * ch_count],
             buf_len: 0,
             buf_pos: 0,
@@ -496,6 +532,12 @@ impl<R: Read + Seek> OpusSource<R> {
                 self.buf_pos = skip;
             } else {
                 self.buf_pos = 0;
+            }
+            if (self.output_gain - 1.0).abs() > f32::EPSILON {
+                let gain = self.output_gain;
+                for s in &mut self.scratch[self.buf_pos..total] {
+                    *s *= gain;
+                }
             }
             self.buf_len = total;
             return true;
@@ -582,16 +624,29 @@ impl<R: Read + Seek> Source for OpusSource<R> {
 
 type PreparedSource<S> = (PanicSafeSource<S>, Option<f64>, f64);
 
+/// Computes a frame-aligned sample count for skipping `secs` seconds on an unseekable stream
+/// so multi-channel streams never land mid-frame and swap L/R channels.
+fn aligned_skip_sample_count(secs: f64, sample_rate: u32, channels: u16) -> usize {
+    if !secs.is_finite() || secs <= 0.05 || sample_rate == 0 || channels == 0 {
+        return 0;
+    }
+    let frames = (secs * f64::from(sample_rate)).round();
+    if !frames.is_finite() || frames <= 0.0 {
+        return 0;
+    }
+    (frames as usize).saturating_mul(usize::from(channels))
+}
+
 /// Discards `secs` of decoded PCM samples on an unseekable stream (e.g. HLS `GrowingReader`)
 /// right before `player.append(...)` on the blocking pool so mid-segment resume lands on the
-/// exact timestamp with zero extra RAM and zero real-time callback work.
+/// exact frame-aligned timestamp with zero extra RAM and zero real-time callback work.
 fn skip_decoded_samples<S: Source<Item = f32>>(safe: &mut PanicSafeSource<S>, secs: f64) -> f64 {
-    if !secs.is_finite() || secs <= 0.05 {
+    let sr = safe.sample_rate().get();
+    let ch = safe.channels().get();
+    let target_samples = aligned_skip_sample_count(secs, sr, ch);
+    if target_samples == 0 {
         return 0.0;
     }
-    let sr = safe.sample_rate().get() as f64;
-    let ch = safe.channels().get() as f64;
-    let target_samples = (secs * sr * ch).round() as usize;
     let mut skipped = 0usize;
     while skipped < target_samples {
         if safe.next().is_none() {
@@ -599,7 +654,7 @@ fn skip_decoded_samples<S: Source<Item = f32>>(safe: &mut PanicSafeSource<S>, se
         }
         skipped += 1;
     }
-    (skipped as f64) / (sr * ch)
+    (skipped as f64) / (f64::from(sr) * f64::from(ch))
 }
 
 fn open_opus_source<R: Read + Seek>(
@@ -660,7 +715,7 @@ fn open_symphonia_source<R: Read + Seek + Send + Sync + 'static>(
 
 #[allow(clippy::too_many_arguments)]
 fn attach_source_to_player<S>(
-    safe: PanicSafeSource<S>,
+    source: S,
     mixer: &Mixer,
     output_sample_rate: u32,
     volume: f32,
@@ -669,11 +724,16 @@ fn attach_source_to_player<S>(
     time_pitch: Arc<TimePitchParams>,
     fx_handles: MasterFxHandles,
     start_paused: bool,
+    underflow_tracker: Option<(Arc<AtomicU64>, u32)>,
 ) -> ManagedPlayer
 where
     S: Source<Item = f32> + Send + 'static,
 {
-    let player = Player::connect_new(mixer);
+    // Build `Player` and append the real audio source BEFORE registering `queue_rx` on
+    // `mixer`: `rodio::Mixer::add` constructs `UniformSourceIterator` immediately, so
+    // registering an empty queue would lock channel count to `Empty`'s mono (1 ch) and
+    // duplicate the first 512 stereo samples (~10.7 ms at 48 kHz).
+    let (player, queue_rx) = Player::new();
     // Keep rodio's stepped `Amplify` fixed at unity 1.0 and drive all gain transitions
     // smoothly per-sample post-limiter inside `MasterFxSource`.
     player.set_volume(1.0);
@@ -681,7 +741,7 @@ where
         player.pause();
     }
     let gain = Arc::new(PlayerGainControl::new(volume));
-    let eq_src = EqSource::new(safe, eq_params);
+    let eq_src = EqSource::new(source, eq_params);
     let pitch_reclaim_tx = Some(fx_handles.pitch_reclaimer.sender());
     let pitch_src = TimePitchSource::with_nudge_and_reclaimer(
         eq_src,
@@ -695,7 +755,12 @@ where
     player.append(crate::audio::priority::AudioCallbackPrioritySource::new(
         resampled,
     ));
-    ManagedPlayer { player, gain }
+    mixer.add(queue_rx);
+    ManagedPlayer {
+        player,
+        gain,
+        underflow_tracker,
+    }
 }
 
 /// Opens a lightweight standalone decoded `Source` (without EQ/pitch/Mixer) for bounded
@@ -755,8 +820,12 @@ where
 
     if opus {
         let (safe, dur, applied_seek) = open_opus_source(buffered, seekable, initial_seek_secs)?;
+        // Always isolate Ogg Opus decoding off the real-time audio callback thread via the
+        // 64 KiB SPSC prefetch ring (keeps packet decoding and upstream I/O strictly off RT).
+        let prefetched = PcmPrefetchSource::try_new(safe)?;
+        let underflow = Some((prefetched.underflow_counter(), prefetched.sample_rate().get()));
         let player = attach_source_to_player(
-            safe,
+            prefetched,
             mixer,
             output_sample_rate,
             volume,
@@ -765,23 +834,44 @@ where
             time_pitch,
             fx_handles,
             start_paused,
+            underflow,
         );
         Ok((player, dur, applied_seek))
     } else {
         let enable_seek = seekable && byte_len > 0;
         let (safe, dur, applied_seek) =
             open_symphonia_source(buffered, byte_len, enable_seek, initial_seek_secs)?;
-        let player = attach_source_to_player(
-            safe,
-            mixer,
-            output_sample_rate,
-            volume,
-            rate_nudge_bits,
-            eq_params,
-            time_pitch,
-            fx_handles,
-            start_paused,
-        );
+        let player = if !enable_seek {
+            // Every effectively-unseekable live stream (`GrowingReader` or unknown-length
+            // stream) decouples decoder/network waits off the real-time audio callback thread.
+            let prefetched = PcmPrefetchSource::try_new(safe)?;
+            let underflow = Some((prefetched.underflow_counter(), prefetched.sample_rate().get()));
+            attach_source_to_player(
+                prefetched,
+                mixer,
+                output_sample_rate,
+                volume,
+                rate_nudge_bits,
+                eq_params,
+                time_pitch,
+                fx_handles,
+                start_paused,
+                underflow,
+            )
+        } else {
+            attach_source_to_player(
+                safe,
+                mixer,
+                output_sample_rate,
+                volume,
+                rate_nudge_bits,
+                eq_params,
+                time_pitch,
+                fx_handles,
+                start_paused,
+                None,
+            )
+        };
         Ok((player, dur, applied_seek))
     }
 }
@@ -1225,8 +1315,18 @@ mod tests {
         let eq = Arc::new(EqParams::default());
         let tp = Arc::new(TimePitchParams::default());
         let fx = MasterFxHandles::default();
-        let player =
-            attach_source_to_player(safe, &mixer, 48_000, 1.0, None, eq, tp.clone(), fx, false);
+        let player = attach_source_to_player(
+            safe,
+            &mixer,
+            48_000,
+            1.0,
+            None,
+            eq,
+            tp.clone(),
+            fx,
+            false,
+            None,
+        );
 
         // Pull 0.25s at 0 st -> ~440 Hz
         let mut base_left = Vec::with_capacity(12_000);
@@ -1255,5 +1355,103 @@ mod tests {
             shifted_crossings >= (base_crossings * 7) / 4,
             "+12 st pitch shift via Mixer must roughly double frequency: base={base_crossings} shifted={shifted_crossings}"
         );
+    }
+
+    #[test]
+    fn skip_decoded_samples_always_aligns_to_whole_frames_preserving_lr_channels() {
+        // Odd sample product (0.1000104167s * 48000 * 2 = 9601.0) previously swapped L/R.
+        let secs_odd = 9_601.0 / (48_000.0 * 2.0);
+        assert!(aligned_skip_sample_count(secs_odd, 48_000, 2).is_multiple_of(2));
+        assert!(aligned_skip_sample_count(0.123_456, 44_100, 6).is_multiple_of(6));
+        assert_eq!(aligned_skip_sample_count(0.02, 48_000, 2), 0);
+        assert_eq!(aligned_skip_sample_count(f64::NAN, 48_000, 2), 0);
+
+        let mut stereo = Vec::with_capacity(20_000 * 2);
+        for _ in 0..20_000 {
+            stereo.push(0.45_f32);
+            stereo.push(-0.65_f32);
+        }
+        let mut safe = PanicSafeSource::try_new(rodio::buffer::SamplesBuffer::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU32::new(48_000).unwrap(),
+            stereo,
+        ))
+        .unwrap();
+
+        let applied = skip_decoded_samples(&mut safe, secs_odd);
+        assert!((applied - secs_odd).abs() < 0.001);
+        let l = safe.next().unwrap();
+        let r = safe.next().unwrap();
+        assert!(
+            (l - 0.45).abs() < 1e-6 && (r + 0.65).abs() < 1e-6,
+            "skip_decoded_samples swapped L/R channels: got ({l}, {r})"
+        );
+    }
+
+    #[test]
+    fn opus_head_output_gain_parses_rfc7845_q78_db_accurately() {
+        let make_head = |q78: i16| {
+            let mut h = [0u8; 19];
+            h[..8].copy_from_slice(b"OpusHead");
+            h[8] = 1;
+            h[9] = 2;
+            h[16..18].copy_from_slice(&q78.to_le_bytes());
+            h
+        };
+
+        // 0 dB -> exact unity 1.0
+        assert_eq!(opus_head_output_gain_linear(&make_head(0)).to_bits(), 1.0_f32.to_bits());
+        // -6.0 dB = -1536 in Q7.8 -> ~0.501187
+        let minus6 = opus_head_output_gain_linear(&make_head(-6 * 256));
+        assert!(
+            (minus6 - 10.0_f32.powf(-6.0 / 20.0)).abs() < 1e-5,
+            "expected -6 dB gain, got {minus6}"
+        );
+        // +6.0 dB = +1536 in Q7.8 -> ~1.99526
+        let plus6 = opus_head_output_gain_linear(&make_head(6 * 256));
+        assert!(
+            (plus6 - 10.0_f32.powf(6.0 / 20.0)).abs() < 1e-4,
+            "expected +6 dB gain, got {plus6}"
+        );
+        // Truncated header falls back cleanly to unity 1.0
+        assert_eq!(opus_head_output_gain_linear(&[0u8; 10]), 1.0);
+    }
+
+    #[test]
+    fn attach_source_to_player_preserves_distinct_stereo_from_frame_zero_at_48khz() {
+        // Distinct asymmetric stereo payload: with the old `Player::connect_new` ordering,
+        // `UniformSourceIterator` saw `Empty` (1 ch, 48 kHz) and duplicated L onto R for the
+        // first 512 samples (`+0.35, +0.35, -0.70, -0.70...`).
+        let mut stereo = Vec::with_capacity(1_024 * 2);
+        for _ in 0..1_024 {
+            stereo.push(0.35_f32);
+            stereo.push(-0.70_f32);
+        }
+        let (mixer, mut out_mixer) = rodio::mixer::mixer(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU32::new(48_000).unwrap(),
+        );
+        let safe = PanicSafeSource::try_new(rodio::buffer::SamplesBuffer::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU32::new(48_000).unwrap(),
+            stereo,
+        ))
+        .unwrap();
+        let eq = Arc::new(EqParams::default());
+        let tp = Arc::new(TimePitchParams::default());
+        let fx = MasterFxHandles::default();
+        let player = attach_source_to_player(
+            safe, &mixer, 48_000, 1.0, None, eq, tp, fx, false, None,
+        );
+
+        for frame in 0..600 {
+            let l = out_mixer.next().expect("missing left sample");
+            let r = out_mixer.next().expect("missing right sample");
+            assert!(
+                (l - 0.35).abs() < 1e-5 && (r + 0.70).abs() < 1e-5,
+                "frame {frame} stereo corrupted (mono duplication regression): got ({l}, {r})"
+            );
+        }
+        player.stop();
     }
 }

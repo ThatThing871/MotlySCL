@@ -11,8 +11,8 @@
 //!   natural continuation tail via energy-normalized cross-correlation so periodic
 //!   waveforms never cancel out or buzz at grain boundaries.
 //! - Stage 2 (`PitchResampler`): 4-point Catmull-Rom cubic Hermite interpolation
-//!   with linear-phase anti-aliasing prefilter for upward pitch shifts, consuming
-//!   `pitch_ratio * player_nudge` Stage-1 frames per output frame at constant sample rate.
+//!   with a 4th-order Butterworth IIR anti-aliasing prefilter for upward pitch shifts,
+//!   consuming `pitch_ratio * player_nudge` Stage-1 frames per output frame at constant rate.
 //! - Keeping `rodio::Player` speed fixed at `1.0` ensures pitch shifts work live on
 //!   all codecs (including `Ogg/Opus` where `current_span_len()` is `None`) with exact
 //!   `Player::get_pos()` timing and zero `rodio::SampleRateConverter` aliasing/overflow.
@@ -31,6 +31,86 @@ use rodio::source::SeekError;
 use rodio::Source;
 
 const PITCH_RECLAIM_CHANNEL_CAP: usize = 16;
+const AA_BUTTERWORTH_Q1: f64 = 0.541_196_100_146_197;
+const AA_BUTTERWORTH_Q2: f64 = 1.306_562_964_876_376_6;
+const AA_DENORMAL_GUARD: f64 = 1e-20;
+
+#[derive(Clone, Copy)]
+struct AaBiquadCoefs {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+impl Default for AaBiquadCoefs {
+    fn default() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+        }
+    }
+}
+
+/// Direct Form I biquad state: stores pure input/output samples (`x1, x2, y1, y2`)
+/// independent of filter coefficients, so both live pitch-slider cutoff updates and
+/// primed activation on non-zero signals remain click-free without DF-II state transients.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AaBiquadState {
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl AaBiquadState {
+    #[inline]
+    fn prime(&mut self, x: f64) {
+        self.x1 = x;
+        self.x2 = x;
+        self.y1 = x;
+        self.y2 = x;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64, c: &AaBiquadCoefs) -> f64 {
+        let y = c.b0 * x + c.b1 * self.x1 + c.b2 * self.x2 - c.a1 * self.y1 - c.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+
+    #[inline]
+    fn flush_denormals(&mut self) {
+        for v in [&mut self.x1, &mut self.x2, &mut self.y1, &mut self.y2] {
+            if v.abs() < AA_DENORMAL_GUARD {
+                *v = 0.0;
+            }
+        }
+    }
+}
+
+fn design_aa_lowpass(fc_hz: f64, q: f64, sample_rate: f64) -> AaBiquadCoefs {
+    let fc = fc_hz.clamp(200.0, sample_rate * 0.45);
+    let w0 = std::f64::consts::TAU * fc / sample_rate;
+    let (sin, cos) = w0.sin_cos();
+    let alpha = sin / (2.0 * q);
+    let a0 = 1.0 + alpha;
+    let one_minus_cos = 1.0 - cos;
+    AaBiquadCoefs {
+        b0: (one_minus_cos * 0.5) / a0,
+        b1: one_minus_cos / a0,
+        b2: (one_minus_cos * 0.5) / a0,
+        a1: (-2.0 * cos) / a0,
+        a2: (1.0 - alpha) / a0,
+    }
+}
 
 /// Retired WSOLA or resampler scratch buffers moved off the real-time audio thread
 /// via a bounded `std::sync::mpsc::sync_channel(16)` so `free()` never runs inside
@@ -46,8 +126,8 @@ pub(crate) enum PitchReclaimPacket {
         out_buf: VecDeque<f32>,
     },
     Resamp {
-        raw_hist: Vec<f32>,
         frame_scratch: Vec<f32>,
+        aa_extra: Vec<[AaBiquadState; 2]>,
         resamp_ring: VecDeque<f32>,
         resamp_out: VecDeque<f32>,
     },
@@ -268,9 +348,13 @@ pub struct TimePitchSource<S: Source> {
     in_eof: bool,
     next_nominal_in: f64,
     // Stage 2 (Cubic Hermite Pitch / AutoMix Resampler) buffers (lazy-allocated)
-    raw_hist: Vec<f32>,
     frame_scratch: Vec<f32>,
-    raw_hist_len: usize,
+    aa_coefs: [AaBiquadCoefs; 2],
+    aa_state: [[AaBiquadState; 2]; 2],
+    aa_extra: Vec<[AaBiquadState; 2]>,
+    aa_active: bool,
+    aa_primed: bool,
+    aa_last_ratio: f32,
     resamp_ring: VecDeque<f32>,
     resamp_out: VecDeque<f32>,
     resamp_pos: f64,
@@ -331,9 +415,13 @@ impl<S: Source> TimePitchSource<S> {
             out_buf: VecDeque::new(),
             in_eof: false,
             next_nominal_in: 0.0,
-            raw_hist: Vec::new(),
             frame_scratch: Vec::new(),
-            raw_hist_len: 0,
+            aa_coefs: [AaBiquadCoefs::default(); 2],
+            aa_state: [[AaBiquadState::default(); 2]; 2],
+            aa_extra: Vec::new(),
+            aa_active: false,
+            aa_primed: false,
+            aa_last_ratio: 0.0,
             resamp_ring: VecDeque::new(),
             resamp_out: VecDeque::new(),
             resamp_pos: 0.0,
@@ -483,37 +571,86 @@ impl<S: Source> TimePitchSource<S> {
         }
     }
 
+    fn reset_aa_filter(&mut self) {
+        self.aa_state = [[AaBiquadState::default(); 2]; 2];
+        for ch_st in &mut self.aa_extra {
+            *ch_st = [AaBiquadState::default(); 2];
+        }
+        self.aa_active = false;
+        self.aa_primed = false;
+        self.aa_last_ratio = 0.0;
+    }
+
+    fn flush_aa_denormals(&mut self) {
+        for ch_st in &mut self.aa_state {
+            ch_st[0].flush_denormals();
+            ch_st[1].flush_denormals();
+        }
+        for ch_st in &mut self.aa_extra {
+            ch_st[0].flush_denormals();
+            ch_st[1].flush_denormals();
+        }
+    }
+
+    /// Configures the 4th-order Butterworth anti-aliasing lowpass whenever pitching upward
+    /// (`resample_ratio > 1.02`), returning whether the prefilter is active.
+    #[inline]
+    fn update_aa_filter(&mut self, resample_ratio: f32) -> bool {
+        if resample_ratio <= 1.02 {
+            if self.aa_active {
+                self.reset_aa_filter();
+            }
+            return false;
+        }
+        if !self.aa_active || (resample_ratio - self.aa_last_ratio).abs() > 0.005 {
+            if !self.aa_active {
+                self.aa_primed = false;
+            }
+            let sr = f64::from(self.sample_rate.max(8_000));
+            let fc = (0.40 * sr / f64::from(resample_ratio)).clamp(0.08 * sr, 0.44 * sr);
+            self.aa_coefs = [
+                design_aa_lowpass(fc, AA_BUTTERWORTH_Q1, sr),
+                design_aa_lowpass(fc, AA_BUTTERWORTH_Q2, sr),
+            ];
+            self.aa_active = true;
+            self.aa_last_ratio = resample_ratio;
+        }
+        true
+    }
+
     fn ensure_resamp_buffers(&mut self) {
         self.resamp_reclaim_deferred = false;
         let ch = self.channels;
-        if self.raw_hist.capacity() == 0 {
-            self.raw_hist.reserve(3 * ch);
+        if self.resamp_ring.capacity() == 0 {
             self.resamp_ring.reserve(4 * ch);
             self.resamp_out.reserve(ch * 4);
         }
         if self.frame_scratch.len() != ch {
             self.frame_scratch.resize(ch, 0.0);
         }
+        if ch > 2 && self.aa_extra.len() != ch - 2 {
+            self.aa_extra.resize(ch - 2, [AaBiquadState::default(); 2]);
+        }
     }
 
     #[inline]
     fn has_resamp_capacity(&self) -> bool {
-        self.raw_hist.capacity() > 0
-            || self.frame_scratch.capacity() > 0
+        self.frame_scratch.capacity() > 0
+            || self.aa_extra.capacity() > 0
             || self.resamp_ring.capacity() > 0
             || self.resamp_out.capacity() > 0
     }
 
     fn restore_resamp_packet(&mut self, packet: PitchReclaimPacket) {
         if let PitchReclaimPacket::Resamp {
-            raw_hist,
             frame_scratch,
+            aa_extra,
             resamp_ring,
             resamp_out,
         } = packet
         {
-            self.raw_hist = raw_hist;
             self.frame_scratch = frame_scratch;
+            self.aa_extra = aa_extra;
             self.resamp_ring = resamp_ring;
             self.resamp_out = resamp_out;
         }
@@ -526,16 +663,16 @@ impl<S: Source> TimePitchSource<S> {
         {
             return;
         }
-        self.raw_hist_len = 0;
+        self.reset_aa_filter();
         self.resamp_pos = 0.0;
         self.resamp_initialized = false;
         self.resamp_eof = false;
         self.resamp_tail_frames = 0;
 
         let Some(ref tx) = self.reclaim_tx else {
-            if !self.raw_hist.is_empty() || !self.frame_scratch.is_empty() {
-                self.raw_hist.clear();
+            if !self.frame_scratch.is_empty() || !self.aa_extra.is_empty() {
                 self.frame_scratch.clear();
+                self.aa_extra.clear();
             }
             return;
         };
@@ -544,8 +681,8 @@ impl<S: Source> TimePitchSource<S> {
         }
 
         let packet = PitchReclaimPacket::Resamp {
-            raw_hist: std::mem::take(&mut self.raw_hist),
             frame_scratch: std::mem::take(&mut self.frame_scratch),
+            aa_extra: std::mem::take(&mut self.aa_extra),
             resamp_ring: std::mem::take(&mut self.resamp_ring),
             resamp_out: std::mem::take(&mut self.resamp_out),
         };
@@ -559,8 +696,8 @@ impl<S: Source> TimePitchSource<S> {
             }
             Err(TrySendError::Disconnected(pkt)) => {
                 self.restore_resamp_packet(pkt);
-                self.raw_hist.clear();
                 self.frame_scratch.clear();
+                self.aa_extra.clear();
                 self.reclaim_tx = None;
                 self.resamp_reclaim_deferred = false;
             }
@@ -891,48 +1028,39 @@ impl<S: Source> TimePitchSource<S> {
         true
     }
 
-    /// Reads 1 raw Stage-1 frame into `raw_hist` and appends a linear-phase 3-tap FIR filtered
-    /// frame directly onto `resamp_ring` with zero heap allocation (`k = 0.0` for `ratio <= 1.0`).
-    fn push_filtered_frame_to_ring(&mut self, k: f32) -> bool {
-        let ch = self.channels;
-        if self.raw_hist_len == 0 {
-            self.raw_hist.resize(3 * ch, 0.0);
-            if !self.pull_stage1_into_scratch() {
-                return false;
-            }
-            self.raw_hist[0..ch].copy_from_slice(&self.frame_scratch);
-            self.raw_hist[ch..2 * ch].copy_from_slice(&self.frame_scratch);
-            if self.pull_stage1_into_scratch() {
-                self.raw_hist[2 * ch..3 * ch].copy_from_slice(&self.frame_scratch);
-                self.raw_hist_len = 3;
-            } else {
-                self.raw_hist.copy_within(ch..2 * ch, 2 * ch);
-                self.raw_hist_len = 2;
-            }
-        } else if self.raw_hist_len >= 2 {
-            // Advance sliding 3-frame raw window: [r1, r2, new]
-            self.raw_hist.copy_within(ch..3 * ch, 0);
-            if self.raw_hist_len == 3 && self.pull_stage1_into_scratch() {
-                self.raw_hist[2 * ch..3 * ch].copy_from_slice(&self.frame_scratch);
-            } else {
-                self.raw_hist_len = self.raw_hist_len.saturating_sub(1);
-                if self.raw_hist_len < 2 {
-                    self.raw_hist_len = 0;
-                    return false;
-                }
-                self.raw_hist.copy_within(ch..2 * ch, 2 * ch);
-            }
-        } else {
+    /// Reads 1 raw Stage-1 frame and appends either the raw frame (`ratio <= 1.02`) or the
+    /// 4th-order Butterworth anti-aliasing filtered frame (`ratio > 1.02`) onto `resamp_ring`
+    /// with zero heap allocation for mono/stereo streams.
+    fn push_filtered_frame_to_ring(&mut self, resample_ratio: f32) -> bool {
+        if !self.pull_stage1_into_scratch() {
             return false;
         }
-
-        let center_w = 1.0 - 2.0 * k;
-        for c in 0..ch {
-            let filtered = k * self.raw_hist[c]
-                + center_w * self.raw_hist[ch + c]
-                + k * self.raw_hist[2 * ch + c];
+        let use_aa = self.update_aa_filter(resample_ratio);
+        let ch = self.channels;
+        if !use_aa {
+            self.resamp_ring.extend(&self.frame_scratch[..ch]);
+            return true;
+        }
+        let c0 = self.aa_coefs[0];
+        let c1 = self.aa_coefs[1];
+        let need_prime = !self.aa_primed;
+        for (c, &raw) in self.frame_scratch[..ch].iter().enumerate() {
+            let x = f64::from(raw);
+            let st = if c < 2 {
+                &mut self.aa_state[c]
+            } else {
+                &mut self.aa_extra[c - 2]
+            };
+            if need_prime {
+                st[0].prime(x);
+                st[1].prime(x);
+            }
+            let y1 = st[0].process(x, &c0);
+            let y = st[1].process(y1, &c1);
+            let filtered = if y.is_finite() { y as f32 } else { 0.0 };
             self.resamp_ring.push_back(filtered);
         }
+        self.aa_primed = true;
         true
     }
 
@@ -949,14 +1077,14 @@ impl<S: Source> TimePitchSource<S> {
         }
     }
 
-    fn init_resampler(&mut self, k: f32) -> bool {
+    fn init_resampler(&mut self, resample_ratio: f32) -> bool {
         self.ensure_resamp_buffers();
-        self.raw_hist_len = 0;
+        self.reset_aa_filter();
         self.resamp_ring.clear();
         self.resamp_eof = false;
         self.resamp_pos = 0.0;
 
-        if !self.push_filtered_frame_to_ring(k) {
+        if !self.push_filtered_frame_to_ring(resample_ratio) {
             self.resamp_eof = true;
             return false;
         }
@@ -965,7 +1093,7 @@ impl<S: Source> TimePitchSource<S> {
         self.resamp_tail_frames = 1;
 
         for _ in 0..2 {
-            if self.push_filtered_frame_to_ring(k) {
+            if self.push_filtered_frame_to_ring(resample_ratio) {
                 self.resamp_tail_frames += 1;
             } else {
                 self.resamp_eof = true;
@@ -978,13 +1106,7 @@ impl<S: Source> TimePitchSource<S> {
 
     fn step_resampler_frame(&mut self, resample_ratio: f32) -> bool {
         let ch = self.channels;
-        let k = if resample_ratio > 1.02 {
-            0.20 * (resample_ratio - 1.0).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-
-        if !self.resamp_initialized && !self.init_resampler(k) {
+        if !self.resamp_initialized && !self.init_resampler(resample_ratio) {
             return false;
         }
         if self.resamp_tail_frames == 0 {
@@ -1006,7 +1128,7 @@ impl<S: Source> TimePitchSource<S> {
             self.resamp_ring.drain(..ch);
             self.resamp_tail_frames = self.resamp_tail_frames.saturating_sub(1);
             if !self.resamp_eof {
-                if self.push_filtered_frame_to_ring(k) {
+                if self.push_filtered_frame_to_ring(resample_ratio) {
                     self.resamp_tail_frames += 1;
                 } else {
                     self.resamp_eof = true;
@@ -1031,11 +1153,8 @@ impl<S: Source> TimePitchSource<S> {
             let start = (1 + f) * ch;
             self.resamp_out.extend(&ring[start..start + ch]);
         }
-        if self.raw_hist_len == 3 {
-            self.resamp_out.extend(&self.raw_hist[2 * ch..3 * ch]);
-        }
         self.resamp_ring.clear();
-        self.raw_hist_len = 0;
+        self.reset_aa_filter();
         self.resamp_pos = 0.0;
         self.resamp_initialized = false;
         self.resamp_eof = false;
@@ -1058,6 +1177,9 @@ impl<S: Source> Iterator for TimePitchSource<S> {
             || (self.check_counter == 0 && (self.nudge_bits.is_some() || !self.cached_wsola_bypass))
         {
             self.refresh_params();
+        }
+        if self.check_counter == 0 && self.aa_active {
+            self.flush_aa_denormals();
         }
         self.check_counter = self.check_counter.wrapping_add(1) & 63;
 
@@ -1122,7 +1244,7 @@ impl<S: Source> Source for TimePitchSource<S> {
         self.resamp_ring.clear();
         self.overlap.fill(0.0);
         self.ref_tail_mono.fill(0.0);
-        self.raw_hist_len = 0;
+        self.reset_aa_filter();
         self.has_overlap_tail = false;
         self.in_eof = false;
         self.next_nominal_in = 0.0;
@@ -1387,7 +1509,7 @@ mod tests {
             max_step <= ideal_step * 2.5,
             "AutoMix nudge -> 1.0 transition produced step click: max_step={max_step:.4}"
         );
-        assert_eq!(src.raw_hist.capacity(), 0);
+        assert_eq!(src.aa_extra.capacity(), 0);
         assert_eq!(src.frame_scratch.capacity(), 0);
         assert!(
             reclaimer.drain_reclaimed() >= 1,
@@ -1510,8 +1632,8 @@ mod tests {
         for _ in 0..PITCH_RECLAIM_CHANNEL_CAP {
             filler
                 .try_send(PitchReclaimPacket::Resamp {
-                    raw_hist: Vec::new(),
                     frame_scratch: Vec::new(),
+                    aa_extra: Vec::new(),
                     resamp_ring: VecDeque::new(),
                     resamp_out: VecDeque::new(),
                 })
@@ -1536,5 +1658,81 @@ mod tests {
         assert!(!src.has_ola_capacity());
         assert!(!src.has_resamp_capacity());
         assert_eq!(reclaimer.drain_reclaimed(), 2);
+    }
+
+    #[test]
+    fn upward_pitch_prefilter_rejects_foldover_aliasing_while_keeping_passband() {
+        let sr = 48_000u32;
+        let amp = 0.5_f32;
+        let in_rms = amp / std::f32::consts::SQRT_2;
+
+        // +12 st at 2.0x speed (pure Stage-2 ratio = 2.0, WSOLA bypassed): Nyquist foldover
+        // starts at 12 kHz, so 18 kHz would alias to 12 kHz without a steep AA prefilter.
+        let params = Arc::new(TimePitchParams::default());
+        params.set_speed(2.0);
+        params.set_pitch_semitones(12.0);
+
+        let stop_samples = stereo_sine(18_000.0, amp, sr, 0.5);
+        let stop_left: Vec<f32> =
+            TimePitchSource::new(SamplesBuffer::new(nz!(2), nz!(48000), stop_samples), params.clone())
+                .step_by(2)
+                .collect();
+        let trim = 1_024.min(stop_left.len() / 4);
+        let stop_slice = &stop_left[trim..stop_left.len() - trim];
+        let stop_rms = (stop_slice.iter().map(|s| s * s).sum::<f32>() / stop_slice.len() as f32).sqrt();
+        let stop_db = 20.0 * (stop_rms / in_rms).max(1e-6).log10();
+        assert!(
+            stop_db <= -30.0,
+            "18 kHz foldover alias at +12 st was insufficiently rejected: {stop_db:+.1} dB"
+        );
+
+        // Passband 4 kHz tone shifts cleanly to 8 kHz with virtually zero attenuation.
+        let pass_samples = stereo_sine(4_000.0, amp, sr, 0.5);
+        let pass_left: Vec<f32> =
+            TimePitchSource::new(SamplesBuffer::new(nz!(2), nz!(48000), pass_samples), params)
+                .step_by(2)
+                .collect();
+        let pass_slice = &pass_left[trim..pass_left.len() - trim];
+        let pass_rms = (pass_slice.iter().map(|s| s * s).sum::<f32>() / pass_slice.len() as f32).sqrt();
+        let pass_db = 20.0 * (pass_rms / in_rms).max(1e-6).log10();
+        assert!(
+            pass_db.abs() <= 0.5,
+            "4 kHz passband tone at +12 st drifted unexpectedly: {pass_db:+.2} dB"
+        );
+    }
+
+    #[test]
+    fn live_pitch_activation_and_step_change_stay_continuous_on_constant_pcm() {
+        let params = Arc::new(TimePitchParams::default());
+        let data = vec![0.5_f32; 4_096 * 2];
+        let mut src = TimePitchSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48000), data),
+            params.clone(),
+        );
+
+        // Start in passthrough (0 st), then jump live to +12 st (2.0x) and then +1 st.
+        // Primed Direct Form I state must preserve constant 0.5 with zero cold-start or
+        // coefficient-change transient.
+        for _ in 0..128 {
+            assert!((src.next().unwrap() - 0.5).abs() < 1e-6);
+        }
+        params.set_speed(2.0);
+        params.set_pitch_semitones(12.0);
+        for k in 0..256 {
+            let s = src.next().unwrap();
+            assert!(
+                (s - 0.5).abs() < 1e-4,
+                "live 0 -> +12 st activation transient at sample {k}: got {s}"
+            );
+        }
+        params.set_speed(1.059_463);
+        params.set_pitch_semitones(1.0);
+        for k in 0..256 {
+            let s = src.next().unwrap();
+            assert!(
+                (s - 0.5).abs() < 1e-4,
+                "live +12 -> +1 st coefficient-change transient at sample {k}: got {s}"
+            );
+        }
     }
 }

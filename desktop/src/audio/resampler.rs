@@ -7,7 +7,9 @@
 //! whenever a decoded track's sample rate (typically `44.1 kHz` MP3/AAC on SoundCloud)
 //! differs from the OS output sink's sample rate (typically `48 kHz` / `96 kHz` on
 //! Windows WASAPI, PipeWire, and macOS CoreAudio):
-//! - **Bit-exact zero-cost bypass (`0 B` heap, `0%` CPU)** when `src_rate == dst_rate`.
+//! - **Bit-exact zero-cost bypass (`0 B` heap)** for all normal audio (`<= 0.97` / `-0.26 dBFS`)
+//!   when `src_rate == dst_rate`, while still applying `soft_isp_cap` so hot decoded peaks
+//!   (`> 1.0`) and non-finite samples never wrap integer converters (`I24`) or clip OS mixers.
 //! - **Bounded shared LUT (`16.1 KiB` per band via `OnceLock`, never owned per source)**:
 //!   zero `malloc`/`free`/locks on the real-time CPAL audio callback thread, even on drop.
 //! - **Exact rational frame stepping** (`pos = out_frame * src_rate / dst_rate`) with zero
@@ -394,7 +396,7 @@ impl<S: Source> Iterator for SincResamplerSource<S> {
     #[inline]
     fn next(&mut self) -> Option<f32> {
         if self.bypass {
-            let s = self.inner.next()?;
+            let s = soft_isp_cap(self.inner.next()?);
             if self.bypass_ch_idx == 0 {
                 self.bypass_frame_ramp = self.poll_resume_ramp().unwrap_or(1.0);
             } else if self.check_resume_trigger() {
@@ -499,7 +501,7 @@ mod tests {
 
     #[test]
     fn same_rate_bypasses_bit_exact() {
-        let data = vec![0.125_f32, -0.999_5, 0.333_333_34, -0.75, 0.0, 0.998];
+        let data = vec![0.125_f32, -0.965, 0.333_333_34, -0.75, 0.0, 0.968];
         let src = SincResamplerSource::new(
             SamplesBuffer::new(nz!(2), nz!(48_000), data.clone()),
             48_000,
@@ -511,6 +513,40 @@ mod tests {
         for (a, b) in out.iter().zip(data.iter()) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn same_rate_bypass_soft_caps_overshoot_and_sanitizes_non_finite() {
+        let data = vec![
+            0.5_f32,
+            -0.97,
+            1.0,
+            1.35,
+            -1.25,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let src = SincResamplerSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48_000), data),
+            48_000,
+        );
+        assert!(src.bypass);
+        let out: Vec<f32> = src.collect();
+        assert_eq!(out.len(), 8);
+        // Samples within [-ISP_KNEE, ISP_KNEE] stay bit-exact.
+        assert_eq!(out[0].to_bits(), 0.5_f32.to_bits());
+        assert_eq!(out[1].to_bits(), (-0.97_f32).to_bits());
+        // Hot decoded peaks >= 1.0 stay finite and strictly below unity (<= ISP_HARD_CAP).
+        for &s in &out[2..5] {
+            assert!(s.is_finite() && s.abs() < 1.0 && s.abs() <= ISP_HARD_CAP + 1e-6);
+        }
+        assert!(out[2] > ISP_KNEE && out[3] > out[2]);
+        assert!(out[4] < -ISP_KNEE);
+        // Non-finite samples sanitize to 0.0.
+        assert_eq!(out[5].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(out[6].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(out[7].to_bits(), 0.0_f32.to_bits());
     }
 
     #[test]

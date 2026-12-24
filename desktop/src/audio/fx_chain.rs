@@ -20,7 +20,7 @@ use rodio::Source;
 use crate::audio::bass_boost::{BassBoostParams, PunchyBassProcessor};
 use crate::audio::eq::EqParams;
 use crate::audio::loudness::{LoudnessAgc, LoudnessParams};
-use crate::audio::pitch::PitchBufferReclaimer;
+use crate::audio::pitch::{PitchBufferReclaimer, TimePitchParams};
 use crate::audio::space_reverb::{
     ReverbBufferExchange, SpaceReverbConfig, SpaceReverbParams, SpaceReverbState,
 };
@@ -31,7 +31,9 @@ const GAIN_SMOOTH_SECS: f64 = 0.004;
 const CEILING_GLIDE_SECS: f64 = 0.012;
 const LIMITER_EXIT_FADE_SECS: f32 = 0.015;
 const NORMAL_CEILING: f32 = 0.96;
-const CROSSFADE_CEILING: f32 = 0.84;
+/// Worst-case equal-power crossfade ceiling (`0.68 * sqrt(2) = 0.962 < 1.0`, and with the
+/// adaptive soft-clamp cap `0.705 * sqrt(2) = 0.997 < 1.0` even on sample-0 simultaneous spikes).
+const CROSSFADE_CEILING: f32 = 0.68;
 const HARD_CAP: f32 = 0.995;
 
 /// Per-player lock-free post-limiter gain & resume fade-in control.
@@ -100,6 +102,7 @@ type ReverbSlot = Arc<Mutex<Option<Box<SpaceReverbState>>>>;
 #[derive(Clone)]
 pub struct MasterFxHandles {
     pub eq_params: Arc<EqParams>,
+    pub time_pitch: Arc<TimePitchParams>,
     pub loudness: Arc<LoudnessParams>,
     pub bass_boost: Arc<BassBoostParams>,
     pub space_reverb: Arc<SpaceReverbParams>,
@@ -107,6 +110,7 @@ pub struct MasterFxHandles {
     pub pitch_reclaimer: Arc<PitchBufferReclaimer>,
     pub reverb_needs_supply: Arc<AtomicBool>,
     pub crossfade_active: Arc<AtomicBool>,
+    crossfade_ceiling_bits: Arc<AtomicU32>,
     /// Co-owned `(sample_rate, ReverbSlot)` entries for currently alive `<= 2ch` sources.
     /// Touched strictly off the audio thread so `Drop` never calls `free()` on RT threads,
     /// paused players can release reverb buffers immediately, and buffer pre-allocation always
@@ -118,6 +122,7 @@ impl Default for MasterFxHandles {
     fn default() -> Self {
         Self {
             eq_params: Arc::new(EqParams::default()),
+            time_pitch: Arc::new(TimePitchParams::default()),
             loudness: Arc::new(LoudnessParams::default()),
             bass_boost: Arc::new(BassBoostParams::default()),
             space_reverb: Arc::new(SpaceReverbParams::default()),
@@ -125,16 +130,48 @@ impl Default for MasterFxHandles {
             pitch_reclaimer: Arc::new(PitchBufferReclaimer::new()),
             reverb_needs_supply: Arc::new(AtomicBool::new(false)),
             crossfade_active: Arc::new(AtomicBool::new(false)),
+            crossfade_ceiling_bits: Arc::new(AtomicU32::new(CROSSFADE_CEILING.to_bits())),
             live_reverb_slots: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
 
 impl MasterFxHandles {
-    pub fn with_eq_params(eq_params: Arc<EqParams>) -> Self {
+    pub fn with_params(eq_params: Arc<EqParams>, time_pitch: Arc<TimePitchParams>) -> Self {
         Self {
             eq_params,
+            time_pitch,
             ..Self::default()
+        }
+    }
+
+    /// Dynamically scales crossfade headroom to `NORMAL_CEILING / (out_gain + in_gain)`
+    /// clamped to `[CROSSFADE_CEILING, NORMAL_CEILING]`, preventing both mixer sum clipping
+    /// around `t = 0.5` and an audible level dip at `t = 0.0` / `t = 1.0`.
+    pub fn set_crossfade_ceiling_for_gains(&self, out_gain: f32, in_gain: f32) {
+        let sum = (out_gain.max(0.0) + in_gain.max(0.0)).max(1.0);
+        let ceiling = if sum.is_finite() {
+            (NORMAL_CEILING / sum).clamp(CROSSFADE_CEILING, NORMAL_CEILING)
+        } else {
+            CROSSFADE_CEILING
+        };
+        self.crossfade_ceiling_bits
+            .store(ceiling.to_bits(), Ordering::Release);
+    }
+
+    /// Restores the conservative default `CROSSFADE_CEILING` when a crossfade ends or aborts.
+    pub fn reset_crossfade_ceiling(&self) {
+        self.crossfade_ceiling_bits
+            .store(CROSSFADE_CEILING.to_bits(), Ordering::Release);
+    }
+
+    #[inline]
+    fn crossfade_ceiling(&self) -> f32 {
+        let val = f32::from_bits(self.crossfade_ceiling_bits.load(Ordering::Acquire));
+        if val.is_finite() {
+            val.clamp(CROSSFADE_CEILING, NORMAL_CEILING)
+        } else {
+            CROSSFADE_CEILING
         }
     }
 
@@ -237,9 +274,9 @@ impl StereoSoftLimiter {
         self.ceiling = self.target_ceiling;
     }
 
-    fn set_crossfade_headroom(&mut self, active: bool) {
+    fn set_crossfade_headroom(&mut self, active: bool, cf_ceiling: f32) {
         self.target_ceiling = if active {
-            CROSSFADE_CEILING
+            cf_ceiling.clamp(CROSSFADE_CEILING, NORMAL_CEILING)
         } else {
             NORMAL_CEILING
         };
@@ -269,10 +306,16 @@ impl StereoSoftLimiter {
         if ax <= knee {
             x
         } else {
-            let head = (HARD_CAP - knee).max(0.005);
+            // Scale transient hard cap continuously with `knee` (`0.705` at `CROSSFADE_CEILING`
+            // -> `0.995` at `NORMAL_CEILING`) so simultaneous sample-0 spikes at crossfade
+            // midpoint (`t = 0.5`) never sum above `1.0` in `rodio::Mixer`.
+            let frac = ((knee - CROSSFADE_CEILING) / (NORMAL_CEILING - CROSSFADE_CEILING))
+                .clamp(0.0, 1.0);
+            let cap = (knee + 0.025 + 0.010 * frac).min(HARD_CAP);
+            let head = (cap - knee).max(0.005);
             let over = ax - knee;
             let comp = knee + head * (over / (over + head));
-            comp.min(HARD_CAP).copysign(x)
+            comp.min(cap).copysign(x)
         }
     }
 
@@ -287,7 +330,7 @@ impl StereoSoftLimiter {
         self.dc_x[1] = r;
         self.dc_y[1] = dr;
 
-        // Smooth sample-rate-independent ceiling glide between normal (0.96) and crossfade (0.84).
+        // Smooth sample-rate-independent ceiling glide between normal (0.96) and crossfade (<=0.68).
         self.ceiling += (self.target_ceiling - self.ceiling) * self.ceiling_a;
         if (self.target_ceiling - self.ceiling).abs() < 1e-4 {
             self.ceiling = self.target_ceiling;
@@ -330,6 +373,7 @@ pub struct MasterFxSource<S: Source> {
     bass_enabled_hint: bool,
     crossfade_active_cached: bool,
     eq_unclamped_cached: bool,
+    time_pitch_active_cached: bool,
     limiter_active: bool,
     limiter_mix: f32,
     limiter_mix_step: f32,
@@ -374,6 +418,7 @@ impl<S: Source> MasterFxSource<S> {
         let bass_enabled_hint = handles.bass_boost.is_active();
         let crossfade_active_cached = handles.crossfade_active.load(Ordering::Acquire);
         let eq_unclamped_cached = handles.eq_params.has_unclamped_boost();
+        let time_pitch_active_cached = !handles.time_pitch.is_passthrough();
         let bass = PunchyBassProcessor::new(handles.bass_boost.clone(), sample_rate);
         let (reverb_seen_ver, reverb_target) = handles.space_reverb.read_snapshot();
         let initial_reverb = if supports_stereo_fx && reverb_target.is_effectively_active() {
@@ -393,13 +438,14 @@ impl<S: Source> MasterFxSource<S> {
         }
 
         let mut limiter = StereoSoftLimiter::new(sample_rate);
-        limiter.set_crossfade_headroom(crossfade_active_cached);
+        limiter.set_crossfade_headroom(crossfade_active_cached, handles.crossfade_ceiling());
         limiter.reset();
         let limiter_active = loudness_enabled
             || bass_enabled_hint
             || reverb_attached
             || crossfade_active_cached
-            || eq_unclamped_cached;
+            || eq_unclamped_cached
+            || time_pitch_active_cached;
         let limiter_mix = if limiter_active { 1.0 } else { 0.0 };
         let limiter_mix_step =
             (1.0 / (LIMITER_EXIT_FADE_SECS * sample_rate as f32)).clamp(1e-5, 0.05);
@@ -422,6 +468,7 @@ impl<S: Source> MasterFxSource<S> {
             bass_enabled_hint,
             crossfade_active_cached,
             eq_unclamped_cached,
+            time_pitch_active_cached,
             limiter_active,
             limiter_mix,
             limiter_mix_step,
@@ -470,8 +517,11 @@ impl<S: Source> MasterFxSource<S> {
         self.bass_enabled_hint = self.handles.bass_boost.is_active();
         self.crossfade_active_cached = self.handles.crossfade_active.load(Ordering::Acquire);
         self.eq_unclamped_cached = self.handles.eq_params.has_unclamped_boost();
-        self.limiter
-            .set_crossfade_headroom(self.crossfade_active_cached);
+        self.time_pitch_active_cached = !self.handles.time_pitch.is_passthrough();
+        self.limiter.set_crossfade_headroom(
+            self.crossfade_active_cached,
+            self.handles.crossfade_ceiling(),
+        );
         self.limiter.flush_denormals();
         self.target_gain = self.gain_ctrl.gain();
 
@@ -542,7 +592,10 @@ impl<S: Source> MasterFxSource<S> {
         let loudness_running = self.loudness_agc.is_active();
         let bass_might_run = self.bass.is_active() || self.bass_enabled_hint;
         let any_stage_fx = loudness_running || bass_might_run || self.reverb_attached;
-        let want_limiter = any_stage_fx || self.crossfade_active_cached || self.eq_unclamped_cached;
+        let want_limiter = any_stage_fx
+            || self.crossfade_active_cached
+            || self.eq_unclamped_cached
+            || self.time_pitch_active_cached;
         if want_limiter {
             if !self.limiter_active {
                 self.limiter.reset_filters();
@@ -605,7 +658,8 @@ impl<S: Source> MasterFxSource<S> {
                     let still_want_limiter = loudness_running
                         || bass_might_run
                         || self.crossfade_active_cached
-                        || self.eq_unclamped_cached;
+                        || self.eq_unclamped_cached
+                        || self.time_pitch_active_cached;
                     if !still_want_limiter
                         && !self.limiter.is_settling()
                         && !gain_active
@@ -1038,7 +1092,7 @@ mod tests {
             handles.clone(),
         );
 
-        // During crossfade, peak must be reduced toward CROSSFADE_CEILING (0.84), not left at 0.98.
+        // During crossfade, peak must be reduced toward CROSSFADE_CEILING (0.68), not left at 0.98.
         let mut mid_peak = 0.0_f32;
         for k in 0..12_000 {
             let l = src.next().unwrap();
@@ -1049,7 +1103,7 @@ mod tests {
         }
         assert!(
             mid_peak <= CROSSFADE_CEILING + 0.03,
-            "crossfade_active with FX off must engage limiter ceiling (~0.84): got {mid_peak}"
+            "crossfade_active with FX off must engage limiter ceiling (~0.68): got {mid_peak}"
         );
 
         // Turn crossfade off mid-stream: ceiling must glide smoothly back to normal without a click.
@@ -1070,7 +1124,7 @@ mod tests {
         );
 
         // Activating crossfade on an all-FX-off player must glide ceiling from NORMAL_CEILING
-        // instead of snapping straight to CROSSFADE_CEILING (0.84) on frame 0.
+        // instead of snapping straight to CROSSFADE_CEILING (0.68) on frame 0.
         let handles2 = MasterFxHandles::default();
         let mut src2 = MasterFxSource::new(
             SamplesBuffer::new(nz!(2), nz!(48_000), vec![0.95_f32; 2_048 * 2]),
@@ -1092,7 +1146,7 @@ mod tests {
         // bounded by HARD_CAP.
         let handles3 = MasterFxHandles::default();
         handles3.crossfade_active.store(true, Ordering::Release);
-        let mut hot = vec![0.5_f32; 3_264 * 2];
+        let mut hot = vec![0.5_f32; 3_734 * 2];
         hot.extend(std::iter::repeat_n(1.3_f32, 1_536 * 2));
         let mut src3 = MasterFxSource::new(
             SamplesBuffer::new(nz!(2), nz!(48_000), hot),
@@ -1103,8 +1157,8 @@ mod tests {
             let _ = src3.next().unwrap();
         }
         handles3.crossfade_active.store(false, Ordering::Release);
-        // Settle ceiling back to NORMAL_CEILING (~2759 frames) and reach ~50% of the 15 ms blend.
-        for _ in 0..3_136 {
+        // Settle ceiling back to NORMAL_CEILING (~3246 frames) and reach ~50% of the 15 ms blend.
+        for _ in 0..3_606 {
             let _ = src3.next().unwrap();
             let _ = src3.next().unwrap();
         }
@@ -1285,5 +1339,88 @@ mod tests {
         let frame_idx = 28_000;
         let steady = src.next().unwrap();
         assert_eq!(steady.to_bits(), data[frame_idx * 2].to_bits());
+    }
+
+    #[test]
+    fn crossfade_equal_power_sum_stays_under_unity_even_on_hot_transients() {
+        let handles = MasterFxHandles::default();
+        let half_gain = std::f32::consts::FRAC_1_SQRT_2; // equal-power midpoint t = 0.5
+        handles.set_crossfade_ceiling_for_gains(half_gain, half_gain);
+        handles.crossfade_active.store(true, Ordering::Release);
+
+        // Two hot brickwalled signals starting with simultaneous full-scale transients
+        // followed by in-phase 0.98 sine waves at equal-power midpoint.
+        let mut sig = vec![0.0_f32; 256 * 2];
+        sig.extend(std::iter::repeat_n(1.0_f32, 64 * 2));
+        sig.extend(stereo_sine(220.0, 0.98, 4_800));
+
+        let g_out = Arc::new(PlayerGainControl::new(half_gain));
+        let g_in = Arc::new(PlayerGainControl::new(half_gain));
+        let src_out = MasterFxSource::with_gain_control(
+            SamplesBuffer::new(nz!(2), nz!(48_000), sig.clone()),
+            handles.clone(),
+            g_out,
+        );
+        let src_in = MasterFxSource::with_gain_control(
+            SamplesBuffer::new(nz!(2), nz!(48_000), sig),
+            handles,
+            g_in,
+        );
+
+        let (mixer, out_mixer) = rodio::mixer::mixer(nz!(2), nz!(48_000));
+        mixer.add(src_out);
+        mixer.add(src_in);
+
+        let mut peak = 0.0_f32;
+        for sample in out_mixer {
+            assert!(sample.is_finite());
+            peak = peak.max(sample.abs());
+        }
+        assert!(
+            peak <= 1.0,
+            "equal-power crossfade midpoint sum exceeded unity: peak={peak:.4}"
+        );
+        assert!(
+            peak > 0.85,
+            "crossfade sum was over-attenuated: peak={peak:.4}"
+        );
+    }
+
+    #[test]
+    fn time_pitch_active_engages_master_limiter_and_releases_on_passthrough() {
+        let handles = MasterFxHandles::default();
+        handles.time_pitch.set_pitch_semitones(5.0);
+
+        // 8,000 frames of over-scale 1.35 sine (e.g. WSOLA/cubic overshoot) followed by
+        // 8,000 frames of normal 0.5 sine once TimePitch returns to passthrough.
+        let mut data = stereo_sine(440.0, 1.35, 8_000);
+        data.extend(stereo_sine(440.0, 0.5, 8_000));
+        let mut src = MasterFxSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48_000), data.clone()),
+            handles.clone(),
+        );
+        let mut peak = 0.0_f32;
+        for _ in 0..8_000 {
+            peak = peak.max(src.next().unwrap().abs());
+            peak = peak.max(src.next().unwrap().abs());
+        }
+        assert!(
+            peak <= HARD_CAP + 1e-5,
+            "active TimePitch must engage MasterFxSource limiter: peak={peak:.4}"
+        );
+
+        // Returning TimePitch to passthrough mid-stream must release the limiter cleanly
+        // once normal-level audio allows envelope release + 15 ms exit blend to settle.
+        handles.time_pitch.set_pitch_semitones(0.0);
+        for _ in 0..6_000 {
+            let _ = src.next().unwrap();
+            let _ = src.next().unwrap();
+        }
+        assert!(
+            !src.limiter_active,
+            "limiter must deactivate once TimePitch returns to passthrough"
+        );
+        let steady = src.next().unwrap();
+        assert_eq!(steady.to_bits(), data[14_000 * 2].to_bits());
     }
 }

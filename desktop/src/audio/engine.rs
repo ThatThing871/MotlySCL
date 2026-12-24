@@ -256,16 +256,31 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct PositionClock {
     song_secs: f64,
     last_wall_secs: f64,
+    last_underflow_secs: f64,
 }
 
 impl PositionClock {
     fn reset(&mut self, song_secs: f64) {
         self.song_secs = song_secs.max(0.0);
         self.last_wall_secs = 0.0;
+        self.last_underflow_secs = 0.0;
     }
 
+    #[cfg(test)]
     fn peek(&self, wall_secs: f64, dur: f64, speed: f32) -> f64 {
-        let next = advance_song_position(self.song_secs, self.last_wall_secs, wall_secs, speed);
+        self.peek_with_underflow(wall_secs, 0.0, dur, speed)
+    }
+
+    fn peek_with_underflow(
+        &self,
+        wall_secs: f64,
+        underflow_song_secs: f64,
+        dur: f64,
+        speed: f32,
+    ) -> f64 {
+        let base = advance_song_position(self.song_secs, self.last_wall_secs, wall_secs, speed);
+        let delta_underflow = (underflow_song_secs - self.last_underflow_secs).max(0.0);
+        let next = (base - delta_underflow).max(self.song_secs);
         if dur > 0.0 {
             next.min(dur)
         } else {
@@ -273,10 +288,27 @@ impl PositionClock {
         }
     }
 
+    #[cfg(test)]
     fn advance(&mut self, wall_secs: f64, dur: f64, speed: f32) -> f64 {
-        let clamped = self.peek(wall_secs, dur, speed);
+        self.advance_with_underflow(wall_secs, 0.0, dur, speed)
+    }
+
+    fn advance_with_underflow(
+        &mut self,
+        wall_secs: f64,
+        underflow_song_secs: f64,
+        dur: f64,
+        speed: f32,
+    ) -> f64 {
+        let delta_wall = (wall_secs - self.last_wall_secs).max(0.0);
+        let scaled_wall = delta_wall * f64::from(speed.max(0.01));
+        let delta_underflow = (underflow_song_secs - self.last_underflow_secs).max(0.0);
+        let consumed_underflow = delta_underflow.min(scaled_wall);
+        let next = (self.song_secs + (scaled_wall - consumed_underflow)).max(0.0);
+        let clamped = if dur > 0.0 { next.min(dur) } else { next };
         self.song_secs = clamped;
         self.last_wall_secs = wall_secs;
+        self.last_underflow_secs += consumed_underflow;
         clamped
     }
 }
@@ -656,7 +688,7 @@ impl AudioEngine {
             }),
         ));
 
-        let fx = MasterFxHandles::with_eq_params(eq_params.clone());
+        let fx = MasterFxHandles::with_params(eq_params.clone(), time_pitch.clone());
         let engine = Self {
             rt,
             player: Arc::new(Mutex::new(None)),
@@ -933,12 +965,17 @@ impl AudioEngine {
                         let guard = lock_unpoisoned(&engine.player);
                         match guard.as_ref() {
                             None => None,
-                            Some(p) if p.empty() => Some((true, 0.0, !p.is_paused())),
-                            Some(p) => Some((false, p.get_pos().as_secs_f64(), !p.is_paused())),
+                            Some(p) if p.empty() => Some((true, 0.0, 0.0, !p.is_paused())),
+                            Some(p) => Some((
+                                false,
+                                p.get_pos().as_secs_f64(),
+                                p.underflow_song_secs(),
+                                !p.is_paused(),
+                            )),
                         }
                     };
 
-                    let Some((is_empty, wall_secs, playing)) = snapshot else {
+                    let Some((is_empty, wall_secs, underflow_secs, playing)) = snapshot else {
                         active_playing = false;
                         if !engine.cast.is_active() && lock_unpoisoned(&engine.fading_out).is_none() {
                             let started = idle_since.get_or_insert_with(Instant::now);
@@ -1036,7 +1073,7 @@ impl AudioEngine {
                         .map(|a| a.duration_secs)
                         .unwrap_or(0.0);
                     let updated_song_secs = lock_unpoisoned(&engine.position_clock)
-                        .advance(wall_secs, dur, speed);
+                        .advance_with_underflow(wall_secs, underflow_secs, dur, speed);
 
                     let pos_ms = (updated_song_secs * 1000.0) as u64;
                     if playing {
@@ -1337,18 +1374,23 @@ impl AudioEngine {
         let wall_opt = lock_unpoisoned(&self.player)
             .as_ref()
             .filter(|p| !p.empty())
-            .map(|p| p.get_pos().as_secs_f64());
+            .map(|p| (p.get_pos().as_secs_f64(), p.underflow_song_secs()));
         let old_speed = {
             let mut s = lock_unpoisoned(&self.speed);
             let prev = *s;
             *s = clamped;
             prev
         };
-        if let Some(wall_secs) = wall_opt {
+        if let Some((wall_secs, underflow_secs)) = wall_opt {
             let seek_or_load = self.loading_gen.load(Ordering::Acquire) != 0
                 || lock_unpoisoned(&self.pending_seek).is_some();
             if !seek_or_load {
-                lock_unpoisoned(&self.position_clock).advance(wall_secs, dur, old_speed);
+                lock_unpoisoned(&self.position_clock).advance_with_underflow(
+                    wall_secs,
+                    underflow_secs,
+                    dur,
+                    old_speed,
+                );
             }
         }
         self.time_pitch.set_speed(clamped);
@@ -1464,6 +1506,7 @@ impl AudioEngine {
             drop(old);
         }
         self.fx.crossfade_active.store(false, Ordering::Release);
+        self.fx.reset_crossfade_ceiling();
         self.fx.reverb_needs_supply.store(false, Ordering::Release);
         self.fx.reverb_exchange.drain_unused_supply();
         self.fx.prune_dead_reverb_slots();
@@ -2605,6 +2648,7 @@ impl AudioEngine {
 
     fn cleanup_fading_out(&self) {
         self.fx.crossfade_active.store(false, Ordering::Release);
+        self.fx.reset_crossfade_ceiling();
         if let Some(fading) = lock_unpoisoned(&self.fading_out).take() {
             fading.player.set_smooth_gain(0.0);
             fading.player.set_volume(0.0);
@@ -3385,6 +3429,7 @@ impl AudioEngine {
                         download_cancel,
                         download_abort,
                     });
+                    engine.fx.set_crossfade_ceiling_for_gains(1.0, 0.0);
                     engine.fx.crossfade_active.store(true, Ordering::Release);
                 } else if let Some(a) = old_active {
                     if let Some(c) = a.download_cancel {
@@ -3451,6 +3496,7 @@ impl AudioEngine {
 
             let fade_secs = prep.plan.fade_secs.max(1.0);
             let beat_matched = prep.plan.beat_matched;
+            let mut fading_old_alive = true;
             let mut elapsed = 0.0f32;
             let mut last_tick = Instant::now();
 
@@ -3474,6 +3520,9 @@ impl AudioEngine {
                 elapsed += dt;
                 let t = (elapsed / fade_secs).clamp(0.0, 1.0);
                 let (out_gain, in_gain) = equal_power_gains(t);
+                if fading_old_alive {
+                    engine.fx.set_crossfade_ceiling_for_gains(out_gain, in_gain);
+                }
                 let nudge = if beat_matched {
                     glide_speed_ratio(initial_nudge, t)
                 } else {
@@ -3510,6 +3559,7 @@ impl AudioEngine {
                     }
                 };
                 if drop_old_early {
+                    fading_old_alive = false;
                     engine.cleanup_fading_out();
                 }
 
@@ -3615,8 +3665,11 @@ impl AudioEngine {
             .as_ref()
             .map(|a| a.duration_secs)
             .unwrap_or(0.0);
-        let (is_playing, live_wall_secs) = match lock_unpoisoned(&self.player).as_ref() {
-            Some(p) if !p.empty() => (!p.is_paused(), Some(p.get_pos().as_secs_f64())),
+        let (is_playing, live_pos) = match lock_unpoisoned(&self.player).as_ref() {
+            Some(p) if !p.empty() => (
+                !p.is_paused(),
+                Some((p.get_pos().as_secs_f64(), p.underflow_song_secs())),
+            ),
             _ => (false, None),
         };
         let seek_or_load = self.loading_gen.load(Ordering::Acquire) != 0
@@ -3624,9 +3677,14 @@ impl AudioEngine {
                 .as_ref()
                 .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(900));
         let position_secs = if is_playing && !seek_or_load {
-            if let Some(wall_secs) = live_wall_secs {
+            if let Some((wall_secs, underflow_secs)) = live_pos {
                 let speed = *lock_unpoisoned(&self.speed);
-                lock_unpoisoned(&self.position_clock).peek(wall_secs, duration_secs, speed)
+                lock_unpoisoned(&self.position_clock).peek_with_underflow(
+                    wall_secs,
+                    underflow_secs,
+                    duration_secs,
+                    speed,
+                )
             } else {
                 lock_unpoisoned(&self.position_clock).song_secs
             }
@@ -3745,6 +3803,26 @@ mod tests {
         assert!((after_speed - 30.600).abs() < 1e-6);
         // Never steps backward if a stale wall sample arrives
         assert!((clock.peek(0.400, 180.0, 1.0) - anchored).abs() < 1e-6);
+    }
+
+    #[test]
+    fn position_clock_excludes_prefetch_underflow_silence_at_any_speed() {
+        let mut clock = PositionClock::default();
+        clock.reset(10.0);
+
+        // Normal playback for 1.0s at 1.0x -> 11.0s.
+        assert!((clock.advance_with_underflow(1.0, 0.0, 180.0, 1.0) - 11.0).abs() < 1e-6);
+
+        // 2.0s stall at 1.0x (upstream counter 0.02s ahead due to pipeline latency):
+        // song position must remain frozen at 11.0s and carry the 0.02s credit forward.
+        assert!((clock.advance_with_underflow(3.0, 2.02, 180.0, 1.0) - 11.0).abs() < 1e-6);
+        // Recovery: 0.50s wall passes (0.02s remaining silence + 0.48s real audio) -> 11.48s.
+        assert!((clock.advance_with_underflow(3.5, 2.02, 180.0, 1.0) - 11.48).abs() < 1e-6);
+
+        // 0.5s wall stall at 2.0x speed -> 1.0s of input underflow silence -> stays at 11.48s.
+        assert!((clock.advance_with_underflow(4.0, 3.02, 180.0, 2.0) - 11.48).abs() < 1e-6);
+        // Next 0.5s wall of real audio at 2.0x -> +1.0s song time = 12.48s.
+        assert!((clock.advance_with_underflow(4.5, 3.02, 180.0, 2.0) - 12.48).abs() < 1e-6);
     }
 
     #[test]
