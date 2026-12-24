@@ -396,7 +396,7 @@ impl<S: Source> TimePitchSource<S> {
         let wsola_bypass = Self::is_wsola_bypass(params.stretch_ratio());
         let last_param_gen = params.generation();
 
-        Self {
+        let mut src = Self {
             inner,
             params,
             nudge_bits,
@@ -435,7 +435,17 @@ impl<S: Source> TimePitchSource<S> {
             reclaim_tx,
             ola_reclaim_deferred: false,
             resamp_reclaim_deferred: false,
+        };
+        // Pre-allocate DSP scratch buffers off the audio callback thread ONLY when
+        // speed/pitch/beat-match is already active at source construction, keeping
+        // 0 B heap allocation in default 1.0x / 0 st passthrough.
+        if !wsola_bypass {
+            src.ensure_ola_buffers();
         }
+        if !Self::is_resamp_bypass(resample_ratio) {
+            src.ensure_resamp_buffers();
+        }
+        src
     }
 
     #[inline]
@@ -480,8 +490,13 @@ impl<S: Source> TimePitchSource<S> {
                 .collect();
             self.overlap.resize(self.hop_out * self.channels, 0.0);
             self.ref_tail_mono.resize(self.hop_out, 0.0);
+            let max_span_frames = self.seek_radius * 2 + self.hop_out;
+            self.in_mono.reserve(max_span_frames);
+            self.pref_sq.reserve(max_span_frames + 1);
+            // +2 frames headroom absorbs fractional `next_nominal_in >= 0.5` rounding to
+            // `seek_radius + 1` in `produce_grain` so `fill_input` never reallocates on RT thread.
             self.in_buf
-                .reserve((self.win_frames + self.seek_radius * 2) * self.channels);
+                .reserve((self.win_frames + self.seek_radius * 2 + 2) * self.channels);
             self.out_buf.reserve(self.hop_out * self.channels * 2);
         }
     }
@@ -1734,5 +1749,58 @@ mod tests {
                 "live +12 -> +1 st coefficient-change transient at sample {k}: got {s}"
             );
         }
+    }
+
+    #[test]
+    fn constructor_preallocates_only_when_speed_or_pitch_is_active() {
+        // Default 1.0x / 0 st must remain zero-allocation at construction.
+        let idle_params = Arc::new(TimePitchParams::default());
+        let idle_src = TimePitchSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48000), vec![0.0_f32; 64]),
+            idle_params,
+        );
+        assert!(!idle_src.has_ola_capacity());
+        assert!(!idle_src.has_resamp_capacity());
+
+        // Active speed + pitch pre-warms both OLA (including correlation scratch) and resampler
+        // buffers on the constructor thread so pulling multiple stretched+pitched grains causes
+        // zero heap reallocations on the audio callback thread.
+        // `speed = 1.07` + `+3.0 st` produces `stretch_ratio ≈ 0.89976`, so each `hop_out = 960`
+        // grain advances `next_nominal_in` by `863.7688` (`fract >= 0.5`), exercising the `+2`
+        // frame headroom against `target_f = seek_radius + 1` rounding on every grain.
+        let active_params = Arc::new(TimePitchParams::default());
+        active_params.set_speed(1.07);
+        active_params.set_pitch_semitones(3.0);
+        let samples = stereo_sine(440.0, 0.4, 48_000, 0.6);
+        let mut active_src = TimePitchSource::new(
+            SamplesBuffer::new(nz!(2), nz!(48000), samples),
+            active_params.clone(),
+        );
+        let grain_step = f64::from(active_src.hop_out as u32) * f64::from(active_params.stretch_ratio());
+        assert!(
+            grain_step.fract() >= 0.5,
+            "test must exercise fractional next_nominal_in >= 0.5 rounding (got {grain_step})"
+        );
+        assert!(active_src.has_ola_capacity());
+        assert!(active_src.has_resamp_capacity());
+        let cap_in_buf = active_src.in_buf.capacity();
+        let cap_out_buf = active_src.out_buf.capacity();
+        let cap_in_mono = active_src.in_mono.capacity();
+        let cap_pref_sq = active_src.pref_sq.capacity();
+        let cap_resamp_ring = active_src.resamp_ring.capacity();
+        let cap_resamp_out = active_src.resamp_out.capacity();
+        assert!(cap_in_mono >= active_src.seek_radius * 2 + active_src.hop_out);
+        assert!(cap_pref_sq > active_src.seek_radius * 2 + active_src.hop_out);
+
+        // Pull several WSOLA grains (covering fractional `next_nominal_in` >= 0.5 rounding) and
+        // verify no buffer grew on the audio callback path.
+        let pulled: Vec<f32> = active_src.by_ref().take(16_384).collect();
+        assert_eq!(pulled.len(), 16_384);
+        assert_eq!(active_src.in_buf.capacity(), cap_in_buf);
+        assert_eq!(active_src.out_buf.capacity(), cap_out_buf);
+        assert_eq!(active_src.in_mono.capacity(), cap_in_mono);
+        assert_eq!(active_src.pref_sq.capacity(), cap_pref_sq);
+        assert_eq!(active_src.resamp_ring.capacity(), cap_resamp_ring);
+        assert_eq!(active_src.resamp_out.capacity(), cap_resamp_out);
     }
 }
