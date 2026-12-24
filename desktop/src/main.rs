@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod artist_names;
 mod artwork;
 mod audio;
 mod bookmarks;

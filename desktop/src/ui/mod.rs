@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 pub mod ambient_gl;
+pub mod artist_links;
 pub mod audio_fx_view;
 mod auth_actions;
 pub mod backdrop;
@@ -386,6 +387,8 @@ pub struct MotlyApp {
 
     profile_view_open: bool,
     active_profile: Option<UserProfile>,
+    pending_profile_target: Option<artist_links::ArtistTarget>,
+    resolved_artist_alias: Option<(String, u64)>,
     profile_tab: ProfileTab,
     profile_popular: Vec<Track>,
     profile_popular_cleared: bool,
@@ -955,6 +958,8 @@ impl MotlyApp {
             search_error: None,
             profile_view_open: false,
             active_profile: None,
+            pending_profile_target: None,
+            resolved_artist_alias: None,
             profile_tab: ProfileTab::Popular,
             profile_popular: Vec::new(),
             profile_popular_cleared: false,
@@ -1410,6 +1415,8 @@ impl MotlyApp {
         self.profile_follow_busy = false;
         self.profile_error = None;
         self.active_profile = None;
+        self.pending_profile_target = None;
+        self.resolved_artist_alias = None;
         self.profile_selected_playlist = None;
         self.profile_tracks_next = None;
         self.profile_reposts_next = None;
@@ -2092,6 +2099,9 @@ impl MotlyApp {
         for pl in &self.playlists {
             mask |= detect_script_mask(&pl.title) | detect_script_mask(&pl.creator);
         }
+        for u in &self.search_users {
+            mask |= detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
+        }
         if let Some(ref lyr) = self.lyrics {
             for line in &lyr.synced {
                 mask |= detect_script_mask(&line.text);
@@ -2167,6 +2177,22 @@ impl MotlyApp {
             for t in &pl.tracks {
                 mask |= detect_script_mask(&t.title) | detect_script_mask(&t.artist);
             }
+        }
+        ensure_script_fonts(
+            &self.egui_ctx,
+            &mut self.loaded_script_fonts,
+            mask,
+            self.config.language.prefers_chinese_font(),
+        );
+    }
+
+    fn scan_users_scripts(&mut self, users: &[UserProfile]) {
+        if !self.config.enable_cjk_fonts {
+            return;
+        }
+        let mut mask = 0u8;
+        for u in users {
+            mask |= detect_script_mask(&u.username) | detect_script_mask(&u.full_name);
         }
         ensure_script_fonts(
             &self.egui_ctx,
@@ -2967,8 +2993,8 @@ impl NativeApp for MotlyApp {
         if bar_action.time_mode_toggled {
             self.save_config();
         }
-        if let Some(aid) = bar_action.open_artist {
-            self.open_profile(aid, false);
+        if let Some(target) = bar_action.open_artist {
+            self.open_artist_target(target);
         }
 
         // ── 3. Floating Rounded Liquid Glass Sidebar ─────────────────────────
@@ -3486,12 +3512,12 @@ impl NativeApp for MotlyApp {
             self.login_browser_tab = LoginBrowserTab::ChromiumAndAll;
             self.start_browser_oauth(ctx);
         }
-        if let Some(aid) = main_action
+        if let Some(target) = main_action
             .open_artist
             .or(main_action.now_playing.open_artist)
             .or(main_action.profile.open_artist)
         {
-            self.open_profile(aid, false);
+            self.open_artist_target(target);
         }
         if main_action.profile.back {
             self.profile_view_open = false;
@@ -3504,6 +3530,11 @@ impl NativeApp for MotlyApp {
         if main_action.profile.refresh {
             if let Some(uid) = self.active_profile.as_ref().map(|p| p.id) {
                 self.open_profile(uid, true);
+            } else if let Some(target) = self.pending_profile_target.clone() {
+                match target {
+                    artist_links::ArtistTarget::ById(uid) => self.open_profile(uid, true),
+                    artist_links::ArtistTarget::ByName(_) => self.open_artist_target(target),
+                }
             }
         }
         if let Some((uid, follow)) = main_action.profile.toggle_follow {
@@ -4045,9 +4076,9 @@ impl NativeApp for MotlyApp {
             if let Some((tid, liked)) = qd.toggle_like {
                 self.toggle_like(ctx, tid, liked);
             }
-            if let Some(aid) = qd.open_artist {
+            if let Some(target) = qd.open_artist {
                 self.queue_drawer_open = false;
-                self.open_profile(aid, false);
+                self.open_artist_target(target);
             }
             if let Some(url) = qd.copy_link {
                 self.copy_track_url(ctx, url);

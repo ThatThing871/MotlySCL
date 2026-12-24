@@ -563,7 +563,7 @@ pub struct QueueDrawerAction {
     pub enqueue_track: Option<Track>,
     pub move_queue_item: Option<(usize, isize)>,
     pub toggle_like: Option<(u64, bool)>,
-    pub open_artist: Option<u64>,
+    pub open_artist: Option<crate::ui::artist_links::ArtistTarget>,
     pub copy_link: Option<String>,
     pub shuffle_queue: bool,
     pub clear_queue: bool,

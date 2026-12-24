@@ -293,6 +293,7 @@ pub fn build_demo(ctx: &egui::Context, artwork: &mut ArtworkCache) -> Option<Dem
             urn: format!("soundcloud:tracks:{id}"),
             title: title.to_string(),
             artist: artist.to_string(),
+            uploader_name: None,
             artist_id: Some(artist_id),
             artist_urn: Some(format!("soundcloud:users:{artist_id}")),
             artist_avatar_url: Some(artworks[art_idx].0.to_string()),

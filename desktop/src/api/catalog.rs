@@ -464,9 +464,25 @@ pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track
         .map(normalize_nfc)
         .filter(|s| !s.is_empty());
 
-    let artist = publisher_artist
-        .or(uploader)
-        .unwrap_or_else(|| "Unknown Artist".to_string());
+    // Keep `uploader_name` ONLY when `publisher_metadata.artist` overrides `user.username`
+    // with a different display name (multi-artist collabs / label uploads) OR when a single
+    // uploader's own account name contains an explicit separator (e.g. `"Earth, Wind & Fire"`),
+    // so ~99.9% of single-artist tracks incur 0 bytes of extra heap/JSON overhead.
+    let (artist, uploader_name) = match (publisher_artist, uploader) {
+        (Some(pub_art), Some(up)) => {
+            let keep_up = (!crate::artist_names::artist_names_match(&pub_art, &up)
+                || crate::artist_names::has_explicit_multi_artist_separator(&pub_art))
+            .then_some(up);
+            (pub_art, keep_up)
+        }
+        (Some(pub_art), None) => (pub_art, None),
+        (None, Some(up)) => {
+            let keep_up = crate::artist_names::has_explicit_multi_artist_separator(&up)
+                .then(|| up.clone());
+            (up, keep_up)
+        }
+        (None, None) => ("Unknown Artist".to_string(), None),
+    };
 
     let artist_id = raw.user.as_ref().and_then(|u| u.id).or_else(|| {
         raw.user
@@ -525,6 +541,7 @@ pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track
             .unwrap_or_else(|| format!("soundcloud:tracks:{}", raw.id)),
         title,
         artist,
+        uploader_name,
         artist_id,
         artist_urn,
         artist_avatar_url,
@@ -611,10 +628,18 @@ impl SoundCloudClient {
         if hydrated.duration_ms > target.duration_ms {
             target.duration_ms = hydrated.duration_ms;
         }
-        if !hydrated.artist.is_empty()
+        let same_uploader = target.artist_id.is_none() || target.artist_id == hydrated.artist_id;
+        if same_uploader
+            && !hydrated.artist.is_empty()
             && (hydrated.artist != "Unknown Artist" || target.artist.is_empty())
         {
             target.artist = hydrated.artist.clone();
+            if hydrated.uploader_name.is_some() || hydrated.artist_id.is_some() {
+                target.uploader_name = hydrated.uploader_name.clone();
+            }
+        } else if same_uploader && target.uploader_name.is_none() && hydrated.uploader_name.is_some()
+        {
+            target.uploader_name = hydrated.uploader_name.clone();
         }
         if target.artist_id.is_none() {
             target.artist_id = hydrated.artist_id;

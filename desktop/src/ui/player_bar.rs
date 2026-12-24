@@ -17,9 +17,9 @@ use egui::{
 use crate::artwork::ArtworkCache;
 use crate::audio::PlaybackSnapshot;
 use crate::bookmarks::{format_bookmark_span, TrackBookmark};
-use crate::i18n::{tr, view_artist_profile_tip, Language};
+use crate::i18n::{tr, Language};
 use crate::models::{RepeatMode, StreamQuality, Track};
-use crate::ui::display_text::display_tooltip;
+use crate::ui::artist_links::{render_artist_links, ArtistLinksStyle, ArtistTarget};
 use crate::ui::icons::{
     paint_heart, paint_lucide, paint_pause, paint_play, paint_repeat_one, LUCIDE_BOOKMARK,
     LUCIDE_CAST, LUCIDE_CHEVRON_DOWN, LUCIDE_CHEVRON_UP, LUCIDE_MIC, LUCIDE_PIP, LUCIDE_QUEUE,
@@ -153,7 +153,7 @@ pub struct PlayerBarAction {
     pub toggle_bookmarks_popover: bool,
     pub open_bookmarks_at: Option<(f64, Option<f64>, Option<egui::Pos2>)>,
     pub time_mode_toggled: bool,
-    pub open_artist: Option<u64>,
+    pub open_artist: Option<ArtistTarget>,
     pub copy_link: Option<String>,
 }
 
@@ -967,38 +967,24 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                 }
 
                 let artist_w = (artist_right - artist_left).max(20.0);
-                let artist_rect = text_elided(
+                let artist_outcome = render_artist_links(
                     ui,
                     pos2(artist_left, row2_y),
-                    &track.artist,
-                    regular(11.5),
-                    with_alpha(ui_text_secondary(), bar_alpha),
                     artist_w,
+                    Id::new(("motly_bar_artist", track.id)),
+                    track,
+                    props.lang,
+                    &ArtistLinksStyle {
+                        font: regular(11.5),
+                        color: with_alpha(ui_text_secondary(), bar_alpha),
+                        hover_color: with_alpha(ui_text_primary(), bar_alpha),
+                        sep_color: with_alpha(ui_text_muted(), bar_alpha),
+                        underline_color: Some(with_alpha(props.accent, 0.78 * bar_alpha)),
+                        centered: false,
+                    },
                 );
-                if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
-                    let aresp = ui
-                        .interact(
-                            artist_rect.expand2(vec2(2.0, 1.5)),
-                            Id::new(("motly_bar_artist", track.id)),
-                            Sense::click(),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    let aresp = display_tooltip(
-                        aresp,
-                        &view_artist_profile_tip(props.lang, &track.artist),
-                    );
-                    if aresp.hovered() {
-                        ui.painter().line_segment(
-                            [
-                                pos2(artist_rect.left(), artist_rect.bottom() - 1.0),
-                                pos2(artist_rect.right(), artist_rect.bottom() - 1.0),
-                            ],
-                            Stroke::new(1.0_f32, with_alpha(props.accent, 0.78 * bar_alpha)),
-                        );
-                    }
-                    if aresp.clicked() {
-                        action.open_artist = Some(aid);
-                    }
+                if let Some(target) = artist_outcome.clicked {
+                    action.open_artist = Some(target);
                 }
 
                 // Row 3: Sleek inline rounded seekbar (supports A-B loop, right-drag bookmarks & hover time)

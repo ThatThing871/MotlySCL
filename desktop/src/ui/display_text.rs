@@ -11,6 +11,31 @@ pub(super) fn needs_arabic_layout(text: &str) -> bool {
     !text.is_ascii() && text.chars().any(|c| bidi_class(c) == BidiClass::AL)
 }
 
+pub(super) fn is_rtl_base(text: &str) -> bool {
+    needs_arabic_layout(text)
+        && BidiInfo::new(text, None)
+            .paragraphs
+            .first()
+            .is_some_and(|p| p.level.is_rtl())
+}
+
+/// Formats a multi-artist separator slice (e.g. `", "`, `" (feat. "`, `")"`) for visual
+/// placement between reversed RTL artist segments.
+pub(super) fn display_rtl_separator(sep: &str) -> String {
+    match sep {
+        ", " => " ,".to_string(),
+        "; " => " ;".to_string(),
+        ", & " => " & ,".to_string(),
+        _ => {
+            if let Some(rest) = sep.strip_prefix(" (") {
+                format!(" {}) ", rest.trim_end())
+            } else {
+                visual_line(sep, Some(Level::rtl()))
+            }
+        }
+    }
+}
+
 /// egui lays out code points left to right without contextual Arabic shaping.
 /// Convert display labels at the rendering boundary, keeping the original text
 /// in models, search fields, and system media metadata.
@@ -299,5 +324,15 @@ mod tests {
             let max_width = width(ctx, longer.to_string(), &font);
             assert_eq!(elided_text(ctx, "ببسلام لاسسسسسسس", &font, max_width), longer);
         });
+    }
+
+    #[test]
+    fn rtl_base_and_separator_mirroring_preserve_multi_artist_reading_order() {
+        assert!(is_rtl_base("أحمد, محمد"));
+        assert!(!is_rtl_base("Sơn Tùng M-TP, Snoop Dogg"));
+        assert_eq!(display_rtl_separator(", "), " ,");
+        assert_eq!(display_rtl_separator(", & "), " & ,");
+        assert_eq!(display_rtl_separator(" (feat. "), " feat.) ");
+        assert_eq!(display_rtl_separator(")"), "(");
     }
 }

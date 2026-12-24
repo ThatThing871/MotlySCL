@@ -19,9 +19,10 @@ use egui::{
 use crate::api::lyrics::TrackLyrics;
 use crate::artwork::ArtworkCache;
 use crate::audio::PlaybackSnapshot;
-use crate::i18n::{tr, view_artist_profile_tip, Language};
+use crate::i18n::{tr, Language};
 use crate::models::{RepeatMode, StreamQuality, Track};
-use crate::ui::display_text::{display_rich_text, display_tooltip};
+use crate::ui::artist_links::{render_artist_links, ArtistLinksStyle, ArtistTarget};
+use crate::ui::display_text::display_rich_text;
 use crate::ui::icons::{
     paint_heart, paint_lucide, paint_pause, paint_play, paint_repeat_one, LUCIDE_CHEVRON_DOWN,
     LUCIDE_COPY, LUCIDE_REPEAT, LUCIDE_SHUFFLE, LUCIDE_SKIP_BACK, LUCIDE_SKIP_FORWARD,
@@ -92,7 +93,7 @@ pub struct NowPlayingAction {
     pub move_queue_item: Option<(usize, isize)>,
     pub shuffle_queue: bool,
     pub clear_queue: bool,
-    pub open_artist: Option<u64>,
+    pub open_artist: Option<ArtistTarget>,
     pub fetch_lyrics: bool,
     pub fetch_lyrics_force: bool,
     pub lyrics_needs_smooth_pacing: bool,
@@ -1154,42 +1155,26 @@ fn paint_clickable_artist(
     lang: Language,
     action: &mut NowPlayingAction,
 ) {
-    if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
-        let resp = ui
-            .add(
-                egui::Label::new(display_rich_text(
-                    ui,
-                    &track.artist,
-                    regular(font_size),
-                    NP_TEXT_SECONDARY,
-                ))
-                .truncate()
-                .sense(Sense::click()),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let resp = display_tooltip(resp, &view_artist_profile_tip(lang, &track.artist));
-        if resp.hovered() {
-            ui.painter().line_segment(
-                [
-                    pos2(resp.rect.left(), resp.rect.bottom() - 1.0),
-                    pos2(resp.rect.right(), resp.rect.bottom() - 1.0),
-                ],
-                Stroke::new(1.0_f32, with_alpha(accent, 0.82)),
-            );
-        }
-        if resp.clicked() {
-            action.open_artist = Some(aid);
-        }
-    } else {
-        ui.add(
-            egui::Label::new(display_rich_text(
-                ui,
-                &track.artist,
-                regular(font_size),
-                NP_TEXT_SECONDARY,
-            ))
-            .truncate(),
-        );
+    let max_w = ui.available_width().max(40.0);
+    let (_, row_rect) = ui.allocate_space(vec2(max_w, font_size + 5.0));
+    let outcome = render_artist_links(
+        ui,
+        row_rect.min,
+        row_rect.width(),
+        Id::new(("motly_np_artist", track.id)),
+        track,
+        lang,
+        &ArtistLinksStyle {
+            font: regular(font_size),
+            color: NP_TEXT_SECONDARY,
+            hover_color: TEXT_PRIMARY,
+            sep_color: with_alpha(NP_TEXT_SECONDARY, 0.72),
+            underline_color: Some(with_alpha(accent, 0.82)),
+            centered: true,
+        },
+    );
+    if let Some(target) = outcome.clicked {
+        action.open_artist = Some(target);
     }
 }
 

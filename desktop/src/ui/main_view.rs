@@ -223,7 +223,7 @@ pub struct MainViewAction {
     pub refresh_playlists: bool,
     pub open_account_settings: bool,
     pub start_browser_oauth: bool,
-    pub open_artist: Option<u64>,
+    pub open_artist: Option<crate::ui::artist_links::ArtistTarget>,
     pub copy_track_link: Option<String>,
     pub profile: ProfileViewAction,
     pub now_playing: NowPlayingAction,
@@ -278,7 +278,7 @@ impl MainViewAction {
             self.track_layout_changed = true;
         }
         if let Some(cid) = d.open_creator {
-            self.open_artist = Some(cid);
+            self.open_artist = Some(crate::ui::artist_links::ArtistTarget::ById(cid));
         }
         if let Some(list) = d.play_all {
             self.play_track_in_list = Some((0, list));
@@ -921,7 +921,8 @@ fn render_search_tab(
                         ui.spacing_mut().item_spacing.x = gap;
                         for u in chunk {
                             if user_card(ui, u, card_w, artwork, accent, lang) {
-                                action.open_artist = Some(u.id);
+                                action.open_artist =
+                                    Some(crate::ui::artist_links::ArtistTarget::ById(u.id));
                             }
                         }
                     });

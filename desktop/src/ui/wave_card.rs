@@ -19,10 +19,11 @@ use egui::{
 };
 
 use crate::artwork::ArtworkCache;
-use crate::i18n::{tr, view_artist_profile_tip, Language};
+use crate::i18n::{tr, Language};
 use crate::models::Track;
 use crate::time_fmt::format_relative_upload_age;
-use crate::ui::display_text::display_tooltip;
+use crate::ui::artist_links::{render_artist_links_with_menu, ArtistLinksStyle};
+use crate::ui::display_text::display_text;
 use crate::ui::icons::{
     paint_heart, paint_lucide, paint_pause, paint_play, LUCIDE_COPY, LUCIDE_MESSAGE_SQUARE,
     LUCIDE_PLUS, LUCIDE_REPEAT_2,
@@ -393,42 +394,53 @@ pub fn track_wave_card(
         let title_x = play_r.right() + 10.0;
         let title_max_w = (content_right - title_x - right_meta_w).max(80.0);
 
-        let artist_label = match reposter.filter(|r| !r.trim().is_empty()) {
-            Some(rep) => format!("{}  ·  ↻ {}", track.artist, rep.trim()),
-            None => track.artist.clone(),
-        };
-        let artist_r = Rect::from_min_size(pos2(title_x, top_y + 1.0), vec2(title_max_w, 16.0));
-        let mut child_clicked = play_resp.clicked();
-        if let Some(aid) = track.artist_id.filter(|&a| a > 0) {
-            let aresp = ui
-                .interact(artist_r, id.with("wart"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            let aresp = display_tooltip(aresp, &view_artist_profile_tip(lang, &track.artist));
-            text_elided(
-                ui,
-                artist_r.min,
-                &artist_label,
-                regular(12.0),
-                if aresp.hovered() {
-                    ui_text_primary()
-                } else {
-                    ui_text_secondary()
-                },
-                title_max_w,
-            );
-            if aresp.clicked() {
-                act.open_artist = Some(aid);
-                child_clicked = true;
-            }
+        let reposter_galley = reposter
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(|rep| {
+                ui.painter().layout_no_wrap(
+                    display_text(&format!("  ·  ↻ {rep}")).into_owned(),
+                    regular(11.5),
+                    ui_text_muted(),
+                )
+            });
+        let rep_w = reposter_galley.as_ref().map_or(0.0, |g| g.size().x);
+        let show_rep = reposter_galley.is_some() && title_max_w > rep_w + 56.0;
+        let artist_max_w = if show_rep {
+            (title_max_w - rep_w).max(40.0)
         } else {
-            text_elided(
-                ui,
-                artist_r.min,
-                &artist_label,
-                regular(12.0),
-                ui_text_secondary(),
-                title_max_w,
-            );
+            title_max_w
+        };
+        let mut child_clicked = play_resp.clicked();
+        let artist_outcome = render_artist_links_with_menu(
+            ui,
+            Rect::from_min_size(pos2(title_x, top_y + 1.0), vec2(artist_max_w, 12.0)),
+            id.with("wart"),
+            track,
+            lang,
+            &ArtistLinksStyle {
+                font: regular(12.0),
+                color: ui_text_secondary(),
+                hover_color: ui_text_primary(),
+                sep_color: ui_text_muted(),
+                underline_color: Some(with_alpha(accent, 0.72)),
+                centered: false,
+            },
+            |resp| render_track_context_menu(resp, track, false, lang, &mut act),
+        );
+        if show_rep {
+            if let Some(galley) = reposter_galley {
+                let ry = artist_outcome.rect.center().y - galley.size().y * 0.5;
+                ui.painter().galley(
+                    pos2(artist_outcome.rect.right(), ry),
+                    galley,
+                    ui_text_muted(),
+                );
+            }
+        }
+        if let Some(target) = artist_outcome.clicked {
+            act.open_artist = Some(target);
+            child_clicked = true;
         }
 
         let title_col = if is_current { accent } else { ui_text_primary() };

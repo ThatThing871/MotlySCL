@@ -46,6 +46,8 @@ pub struct Track {
     pub urn: String,
     pub title: String,
     pub artist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploader_name: Option<String>,
     #[serde(default)]
     pub artist_id: Option<u64>,
     #[serde(default)]
@@ -339,6 +341,12 @@ pub enum AppEvent {
     ProfileFailed {
         gen: u64,
         error: String,
+    },
+    ArtistLookupFallbackToSearch {
+        gen: u64,
+        query: String,
+        users: Vec<UserProfile>,
+        has_more: bool,
     },
     ProfileTracksPage {
         gen: u64,

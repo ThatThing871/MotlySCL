@@ -86,7 +86,7 @@ pub struct ProfileViewAction {
     pub play_next_track: Option<Track>,
     pub remove_track: Option<RemoveTrackTarget>,
     pub layout_changed: bool,
-    pub open_artist: Option<u64>,
+    pub open_artist: Option<crate::ui::artist_links::ArtistTarget>,
     pub open_playlist: Option<Playlist>,
     pub play_playlist: Option<Playlist>,
     pub close_playlist: bool,
@@ -247,7 +247,7 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
         }
         if let Some(cid) = d.open_creator {
             if props.profile.is_none_or(|p| p.id != cid) {
-                action.open_artist = Some(cid);
+                action.open_artist = Some(crate::ui::artist_links::ArtistTarget::ById(cid));
             } else {
                 action.close_playlist = true;
             }
@@ -275,11 +275,16 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
         action.play_next_track = d.play_next_track;
         action.remove_track = d.remove_track_index.map(RemoveTrackTarget::ProfilePlaylist);
         action.copy_track_link = d.copy_track_link;
-        if let Some(aid) = d.open_artist {
-            if props.profile.is_some_and(|p| p.id == aid) {
+        if let Some(target) = d.open_artist {
+            let same_profile = matches!(
+                target,
+                crate::ui::artist_links::ArtistTarget::ById(aid)
+                    if props.profile.is_some_and(|p| p.id == aid)
+            );
+            if same_profile {
                 action.close_playlist = true;
             } else {
-                action.open_artist = Some(aid);
+                action.open_artist = Some(target);
             }
         }
         return action;

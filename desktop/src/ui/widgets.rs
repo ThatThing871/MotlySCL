@@ -21,6 +21,10 @@ use crate::i18n::{
 };
 use crate::models::{Playlist, StreamQuality, Track};
 use crate::playback_progress::PlaybackProgressStore;
+use crate::ui::artist_links::{
+    parse_artist_segments, render_artist_links_with_menu, resolve_segment_target, ArtistLinksStyle,
+    ArtistTarget,
+};
 use crate::ui::display_text::{display_rich_text, display_text, display_tooltip, elided_text};
 use crate::ui::icons::{
     paint_heart, paint_heart_scaled, paint_lucide, paint_music_placeholder, paint_pause,
@@ -1255,7 +1259,7 @@ pub struct TrackRowAction {
     pub remove: bool,
     pub move_up: bool,
     pub move_down: bool,
-    pub open_artist: Option<u64>,
+    pub open_artist: Option<ArtistTarget>,
     pub copy_link: bool,
 }
 
@@ -1291,7 +1295,7 @@ pub struct TrackListActions {
     pub enqueue_track: Option<Track>,
     pub play_next_track: Option<Track>,
     pub copy_track_link: Option<String>,
-    pub open_artist: Option<u64>,
+    pub open_artist: Option<ArtistTarget>,
 }
 
 impl TrackListActions {
@@ -1421,10 +1425,26 @@ pub(crate) fn render_track_context_menu_items(
         act.toggle_like = true;
         ui.close();
     }
-    if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
-        if ui.button(s.ctx_view_artist).clicked() {
-            act.open_artist = Some(aid);
-            ui.close();
+    let segments = parse_artist_segments(&track.artist, track.uploader_name.as_deref());
+    let mut emitted_artist = false;
+    if segments.len() > 1 {
+        for seg in segments.iter().take(6) {
+            if let Some(target) = resolve_segment_target(track, seg.name, segments.len()) {
+                emitted_artist = true;
+                let lbl = display_text(&view_artist_profile_tip(lang, seg.name)).into_owned();
+                if ui.button(lbl).clicked() {
+                    act.open_artist = Some(target);
+                    ui.close();
+                }
+            }
+        }
+    }
+    if !emitted_artist {
+        if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
+            if ui.button(s.ctx_view_artist).clicked() {
+                act.open_artist = Some(ArtistTarget::ById(aid));
+                ui.close();
+            }
         }
     }
     if track.permalink_url.as_deref().is_some_and(|u| !u.is_empty())
@@ -1786,14 +1806,24 @@ pub fn track_row_with_repost(
     } else {
         text_max_w
     };
-    let artist_rect = text_elided(
+    let artist_font = regular(if compact { 12.0 } else { 12.5 });
+    let artist_outcome = render_artist_links_with_menu(
         ui,
-        pos2(text_x, artist_y),
-        &track.artist,
-        regular(if compact { 12.0 } else { 12.5 }),
-        ui_text_secondary(),
-        artist_max_w,
+        Rect::from_min_size(pos2(text_x, artist_y), vec2(artist_max_w, artist_font.size)),
+        id.with("artist_link"),
+        track,
+        lang,
+        &ArtistLinksStyle {
+            font: artist_font,
+            color: ui_text_secondary(),
+            hover_color: ui_text_primary(),
+            sep_color: ui_text_muted(),
+            underline_color: Some(with_alpha(accent, 0.78)),
+            centered: false,
+        },
+        |resp| render_track_context_menu(resp, track, show_remove, lang, &mut act),
     );
+    let artist_rect = artist_outcome.rect;
     if show_age {
         if let Some(galley) = age_galley {
             let age_y = artist_rect.center().y - galley.size().y * 0.5;
@@ -1801,25 +1831,9 @@ pub fn track_row_with_repost(
                 .galley(pos2(artist_rect.right(), age_y), galley, ui_text_muted());
         }
     }
-    if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
-        let art_click_r = artist_rect.expand2(vec2(2.0, 2.0));
-        let art_link = ui
-            .interact(art_click_r, id.with("artist_link"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let art_link = display_tooltip(art_link, &view_artist_profile_tip(lang, &track.artist));
-        if art_link.hovered() {
-            ui.painter().line_segment(
-                [
-                    pos2(artist_rect.left(), artist_rect.bottom() - 1.0),
-                    pos2(artist_rect.right(), artist_rect.bottom() - 1.0),
-                ],
-                Stroke::new(1.0_f32, with_alpha(accent, 0.78)),
-            );
-        }
-        if art_link.clicked() {
-            consumed_click = true;
-            act.open_artist = Some(aid);
-        }
+    if let Some(target) = artist_outcome.clicked {
+        consumed_click = true;
+        act.open_artist = Some(target);
     }
 
     if row_resp.clicked() && !consumed_click {
@@ -1942,7 +1956,7 @@ pub struct PlaylistDetailAction {
     pub enqueue_track: Option<Track>,
     pub play_next_track: Option<Track>,
     pub remove_track_index: Option<usize>,
-    pub open_artist: Option<u64>,
+    pub open_artist: Option<ArtistTarget>,
     pub copy_track_link: Option<String>,
     pub layout_changed: bool,
 }
@@ -2179,39 +2193,28 @@ pub fn track_grid_card(
         .layout_no_wrap(dur_str, regular(11.0), ui_text_muted());
     let artist_y = title_y + 19.0;
     let artist_max_w = (text_w - dur_g.size().x - 8.0).max(40.0);
-    let artist_r = Rect::from_min_size(pos2(text_x, artist_y), vec2(artist_max_w, 16.0));
-    let mut artist_clicked = false;
-    if let Some(aid) = track.artist_id.filter(|&a| a > 0) {
-        let aresp = ui
-            .interact(artist_r, id.with("gart"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let aresp = display_tooltip(aresp, &view_artist_profile_tip(lang, &track.artist));
-        text_elided(
-            ui,
-            artist_r.min,
-            &track.artist,
-            regular(12.0),
-            if aresp.hovered() {
-                ui_text_primary()
-            } else {
-                ui_text_secondary()
-            },
-            artist_max_w,
-        );
-        if aresp.clicked() {
-            act.open_artist = Some(aid);
-            artist_clicked = true;
-        }
+    let artist_outcome = render_artist_links_with_menu(
+        ui,
+        Rect::from_min_size(pos2(text_x, artist_y), vec2(artist_max_w, 12.0)),
+        id.with("gart"),
+        track,
+        lang,
+        &ArtistLinksStyle {
+            font: regular(12.0),
+            color: ui_text_secondary(),
+            hover_color: ui_text_primary(),
+            sep_color: ui_text_muted(),
+            underline_color: Some(with_alpha(accent, 0.72)),
+            centered: false,
+        },
+        |resp| render_track_context_menu(resp, track, false, lang, &mut act),
+    );
+    let artist_clicked = if let Some(target) = artist_outcome.clicked {
+        act.open_artist = Some(target);
+        true
     } else {
-        text_elided(
-            ui,
-            artist_r.min,
-            &track.artist,
-            regular(12.0),
-            ui_text_secondary(),
-            artist_max_w,
-        );
-    }
+        false
+    };
 
     ui.painter().galley(
         pos2(card_r.right() - dur_g.size().x, artist_y + 1.0),
