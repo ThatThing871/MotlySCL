@@ -28,6 +28,7 @@ const MIN_GAIN: f32 = 0.45;
 const MAX_GAIN: f32 = 1.85;
 const TOGGLE_RAMP_SECS: f32 = 0.025;
 const CEILING: f32 = 0.98;
+const DENORMAL_GUARD: f32 = 1e-20;
 
 #[derive(Default)]
 pub struct LoudnessParams {
@@ -105,17 +106,25 @@ impl LoudnessAgc {
         self.gain = 1.0;
     }
 
+    pub(crate) fn flush_denormals(&mut self) {
+        if self.rms_sq < DENORMAL_GUARD {
+            self.rms_sq = 0.0;
+        }
+        if self.fast_rms_sq < DENORMAL_GUARD {
+            self.fast_rms_sq = 0.0;
+        }
+    }
+
     #[inline]
-    pub(crate) fn process_sample(&mut self, s: f32) -> f32 {
+    fn advance_gain(&mut self, power: f32) -> Option<f32> {
         if self.mix < self.target_mix {
             self.mix = (self.mix + self.mix_step).min(self.target_mix);
         } else if self.mix > self.target_mix {
             self.mix = (self.mix - self.mix_step).max(self.target_mix);
         }
 
-        let s2 = s * s;
-        self.rms_sq += self.env_alpha * (s2 - self.rms_sq);
-        self.fast_rms_sq += self.fast_env_alpha * (s2 - self.fast_rms_sq);
+        self.rms_sq += self.env_alpha * (power - self.rms_sq);
+        self.fast_rms_sq += self.fast_env_alpha * (power - self.fast_rms_sq);
 
         let target_gain =
             if self.fast_rms_sq >= HOLD_GATE_RMS_SQ && self.rms_sq >= HOLD_GATE_RMS_SQ {
@@ -123,10 +132,14 @@ impl LoudnessAgc {
                 (TARGET_RMS / rms).clamp(MIN_GAIN, MAX_GAIN)
             } else if self.fast_rms_sq >= MIN_SIGNAL_RMS_SQ || self.rms_sq >= MIN_SIGNAL_RMS_SQ {
                 // Quiet intro/outro hold gate: freeze current gain immediately via fast RMS
-                // detector so sudden loud->quiet drops never pump noise floor toward MAX_GAIN.
+                // detector so sudden loud->quiet drops never pump noise floor toward MAX_GAIN,
+                // and flush fast_rms_sq before it can decay into subnormals while slow rms_sq lingers.
+                self.flush_denormals();
                 self.gain
             } else {
-                // Silence floor: never boost silence; gently drift any residual boost back toward 1.0.
+                // Silence floor: flush near-zero envelopes before they decay into x86 subnormals,
+                // never boost silence, and gently drift any residual boost back toward 1.0.
+                self.flush_denormals();
                 self.gain.min(1.0)
             };
 
@@ -139,14 +152,34 @@ impl LoudnessAgc {
 
         if self.target_mix <= 0.0 && self.mix <= 0.0 {
             self.reset();
-            return s;
+            return None;
         }
         let eff_gain = if self.mix >= 0.9999 {
             self.gain
         } else {
             1.0 + (self.gain - 1.0) * self.mix
         };
-        s * eff_gain
+        Some(eff_gain)
+    }
+
+    #[inline]
+    pub(crate) fn process_sample(&mut self, s: f32) -> f32 {
+        match self.advance_gain(s * s) {
+            Some(eff_gain) => s * eff_gain,
+            None => s,
+        }
+    }
+
+    /// Stereo-linked frame processing: measures combined L/R mean-square power once per frame
+    /// and applies the exact same gain to both channels, eliminating `fs/2` envelope ripple
+    /// and L/R stereo image drift on hard-panned mixes.
+    #[inline]
+    pub(crate) fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let power = 0.5 * (l * l + r * r);
+        match self.advance_gain(power) {
+            Some(eff_gain) => (l * eff_gain, r * eff_gain),
+            None => (l, r),
+        }
     }
 
     #[inline]
@@ -340,5 +373,67 @@ mod tests {
         );
         assert!(!agc.is_active());
         assert!((prev - 0.90).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stereo_linked_agc_preserves_exact_lr_balance_without_half_rate_ripple() {
+        let mut agc = LoudnessAgc::with_initial_enabled(48_000, 1, true);
+
+        // Hard-panned stereo (L = 0.75, R = 0.0): right channel must stay strictly 0.0 and
+        // gain must converge monotonically without alternating L/R fs/2 ripple.
+        let mut prev_l = 0.0_f32;
+        for k in 0..24_000 {
+            let (ol, or) = agc.process_stereo(0.75, 0.0);
+            assert_eq!(or.to_bits(), 0.0_f32.to_bits());
+            if k > 2_000 {
+                assert!(
+                    (ol - prev_l).abs() < 1e-4,
+                    "hard-panned stereo AGC rippled at frame {k}: {prev_l} -> {ol}"
+                );
+            }
+            prev_l = ol;
+        }
+
+        // Asymmetric stereo (L = 0.60, R = 0.20, exact 3:1 ratio): stereo-linked gain must
+        // preserve the exact L/R ratio on every single frame (0 stereo image drift).
+        for k in 0..12_000 {
+            let (ol, or) = agc.process_stereo(0.60, 0.20);
+            let ratio = ol / or;
+            assert!(
+                (ratio - 3.0).abs() < 1e-5,
+                "stereo L/R balance drifted at frame {k}: ratio={ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn prolonged_silence_flushes_rms_envelopes_to_zero_without_subnormals() {
+        let mut agc = LoudnessAgc::with_initial_enabled(48_000, 1, true);
+        // Prime envelopes with loud audio.
+        for _ in 0..4_800 {
+            let _ = agc.process_stereo(0.6, 0.6);
+        }
+        assert!(agc.rms_sq > 0.01 && agc.fast_rms_sq > 0.01);
+
+        // Feed 15 seconds of pure digital silence (~50 slow time constants so slow rms_sq
+        // crosses DENORMAL_GUARD=1e-20 around 13.5s): neither envelope may ever enter
+        // IEEE-754 subnormal range (< f32::MIN_POSITIVE) and both must settle at exact 0.0.
+        for _ in 0..(48_000 * 15) {
+            let (ol, or) = agc.process_stereo(0.0, 0.0);
+            assert_eq!(ol, 0.0);
+            assert_eq!(or, 0.0);
+            assert!(
+                agc.rms_sq == 0.0 || agc.rms_sq >= f32::MIN_POSITIVE,
+                "rms_sq entered subnormal range: {:e}",
+                agc.rms_sq
+            );
+            assert!(
+                agc.fast_rms_sq == 0.0 || agc.fast_rms_sq >= f32::MIN_POSITIVE,
+                "fast_rms_sq entered subnormal range: {:e}",
+                agc.fast_rms_sq
+            );
+        }
+        assert_eq!(agc.rms_sq, 0.0);
+        assert_eq!(agc.fast_rms_sq, 0.0);
     }
 }

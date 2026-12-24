@@ -38,7 +38,7 @@ mod imp {
     use std::ptr::null_mut;
     use std::sync::OnceLock;
     use windows_sys::core::BOOL;
-    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE};
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
@@ -96,14 +96,20 @@ mod imp {
             if module.is_null() {
                 return None;
             }
-            let set_sym = GetProcAddress(
+            let Some(set_sym) = GetProcAddress(
                 module,
                 c"AvSetMmThreadCharacteristicsW".as_ptr().cast::<u8>(),
-            )?;
-            let revert_sym = GetProcAddress(
+            ) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
+            let Some(revert_sym) = GetProcAddress(
                 module,
                 c"AvRevertMmThreadCharacteristics".as_ptr().cast::<u8>(),
-            )?;
+            ) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
             Some(AvrtApi {
                 set_characteristics: std::mem::transmute::<
                     unsafe extern "system" fn() -> isize,
@@ -167,7 +173,12 @@ mod imp {
         }
     }
 
+    pub fn prewarm_audio_priority_api() {
+        let _ = load_avrt_api();
+    }
+
     pub fn promote_audio_worker_thread() {
+        prewarm_audio_priority_api();
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         }
@@ -179,12 +190,23 @@ mod imp {
     use super::AudioPriorityOutcome;
 
     #[inline]
+    pub fn prewarm_audio_priority_api() {}
+
+    #[inline]
     pub fn promote_audio_callback_thread() -> AudioPriorityOutcome {
         AudioPriorityOutcome::Unchanged
     }
 
     #[inline]
     pub fn promote_audio_worker_thread() {}
+}
+
+/// Pre-loads platform real-time priority symbols (`avrt.dll` on Windows) strictly off
+/// the real-time audio callback thread so sample 0 never invokes `LoadLibraryExW` or
+/// takes the Windows loader lock inside the CPAL callback.
+#[inline]
+pub fn prewarm_audio_priority_api() {
+    imp::prewarm_audio_priority_api();
 }
 
 /// Promotes the current real-time audio callback thread once per OS thread.
@@ -210,6 +232,9 @@ pub struct AudioCallbackPrioritySource<S> {
 
 impl<S> AudioCallbackPrioritySource<S> {
     pub fn new(inner: S) -> Self {
+        // Constructed off-thread on `spawn_blocking` before `Player::append(...)`:
+        // pre-warm `avrt.dll` here so the first RT callback only runs the fast MMCSS call.
+        prewarm_audio_priority_api();
         Self {
             inner,
             promoted: false,
@@ -268,6 +293,7 @@ mod tests {
         // Run on a dedicated throwaway thread so any Windows MMCSS registration is cleanly
         // reverted on thread exit and does not alter the test harness thread priority.
         let handle = std::thread::spawn(|| {
+            prewarm_audio_priority_api();
             let first = promote_audio_callback_thread();
             let second = promote_audio_callback_thread();
             promote_audio_worker_thread();

@@ -35,8 +35,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use serde::{Deserialize, Serialize};
 
+use crate::audio::fx_chain::ParamSeqLock;
+
 const HADAMARD_NORM: f32 = 0.353_553_38; // 1.0 / sqrt(8.0)
 const MAX_FEEDBACK_GAIN: f32 = 0.9992;
+const FREEZE_RMS_SQ_SUM_LIMIT: f32 = 0.80 * 0.80 * 8.0; // 5.12 => sqrt(sq_sum / 8) > 0.80
 const MAX_PREDELAY_MS: f32 = 250.0;
 const MAX_ER_MS: f32 = 100.0;
 const MAX_SIZE: f32 = 2.0;
@@ -389,7 +392,12 @@ impl SpaceReverbConfig {
 }
 
 /// Lock-free atomic parameters shared between UI and audio output threads.
+///
+/// Uses an even/odd seqlock on `version` (writers serialized off-thread by `write_lock`,
+/// real-time audio readers 100% lock-free and wait-free bounded via `try_read_snapshot`)
+/// so preset switches never expose a torn mix of old and new fields.
 pub struct SpaceReverbParams {
+    seq: ParamSeqLock,
     enabled: AtomicBool,
     freeze: AtomicBool,
     mix_bits: AtomicU32,
@@ -406,13 +414,13 @@ pub struct SpaceReverbParams {
     mod_rate_bits: AtomicU32,
     mod_depth_bits: AtomicU32,
     width_bits: AtomicU32,
-    version: AtomicU32,
 }
 
 impl Default for SpaceReverbParams {
     fn default() -> Self {
         let c = SpaceReverbConfig::default();
         Self {
+            seq: ParamSeqLock::default(),
             enabled: AtomicBool::new(c.enabled),
             freeze: AtomicBool::new(c.freeze),
             mix_bits: AtomicU32::new(c.mix.to_bits()),
@@ -429,7 +437,6 @@ impl Default for SpaceReverbParams {
             mod_rate_bits: AtomicU32::new(c.mod_rate_hz.to_bits()),
             mod_depth_bits: AtomicU32::new(c.mod_depth.to_bits()),
             width_bits: AtomicU32::new(c.stereo_width.to_bits()),
-            version: AtomicU32::new(0),
         }
     }
 }
@@ -437,58 +444,52 @@ impl Default for SpaceReverbParams {
 impl SpaceReverbParams {
     pub fn set(&self, cfg: &SpaceReverbConfig) {
         let c = cfg.sanitized();
-        self.enabled.store(c.enabled, Ordering::Relaxed);
-        self.freeze.store(c.freeze, Ordering::Relaxed);
-        self.mix_bits.store(c.mix.to_bits(), Ordering::Relaxed);
-        self.decay_bits
-            .store(c.decay_secs.to_bits(), Ordering::Relaxed);
-        self.size_bits.store(c.size.to_bits(), Ordering::Relaxed);
-        self.duck_bits.store(c.duck.to_bits(), Ordering::Relaxed);
-        self.pre_delay_bits
-            .store(c.pre_delay_ms.to_bits(), Ordering::Relaxed);
-        self.er_level_bits
-            .store(c.er_level.to_bits(), Ordering::Relaxed);
-        self.diffusion_bits
-            .store(c.diffusion.to_bits(), Ordering::Relaxed);
-        self.bass_decay_bits
-            .store(c.bass_decay.to_bits(), Ordering::Relaxed);
-        self.treble_decay_bits
-            .store(c.treble_decay.to_bits(), Ordering::Relaxed);
-        self.low_cut_bits
-            .store(c.low_cut_hz.to_bits(), Ordering::Relaxed);
-        self.high_cut_bits
-            .store(c.high_cut_hz.to_bits(), Ordering::Relaxed);
-        self.mod_rate_bits
-            .store(c.mod_rate_hz.to_bits(), Ordering::Relaxed);
-        self.mod_depth_bits
-            .store(c.mod_depth.to_bits(), Ordering::Relaxed);
-        self.width_bits
-            .store(c.stereo_width.to_bits(), Ordering::Relaxed);
-        self.version.fetch_add(1, Ordering::Release);
+        self.seq.write(|| {
+            self.enabled.store(c.enabled, Ordering::Relaxed);
+            self.freeze.store(c.freeze, Ordering::Relaxed);
+            self.mix_bits.store(c.mix.to_bits(), Ordering::Relaxed);
+            self.decay_bits
+                .store(c.decay_secs.to_bits(), Ordering::Relaxed);
+            self.size_bits.store(c.size.to_bits(), Ordering::Relaxed);
+            self.duck_bits.store(c.duck.to_bits(), Ordering::Relaxed);
+            self.pre_delay_bits
+                .store(c.pre_delay_ms.to_bits(), Ordering::Relaxed);
+            self.er_level_bits
+                .store(c.er_level.to_bits(), Ordering::Relaxed);
+            self.diffusion_bits
+                .store(c.diffusion.to_bits(), Ordering::Relaxed);
+            self.bass_decay_bits
+                .store(c.bass_decay.to_bits(), Ordering::Relaxed);
+            self.treble_decay_bits
+                .store(c.treble_decay.to_bits(), Ordering::Relaxed);
+            self.low_cut_bits
+                .store(c.low_cut_hz.to_bits(), Ordering::Relaxed);
+            self.high_cut_bits
+                .store(c.high_cut_hz.to_bits(), Ordering::Relaxed);
+            self.mod_rate_bits
+                .store(c.mod_rate_hz.to_bits(), Ordering::Relaxed);
+            self.mod_depth_bits
+                .store(c.mod_depth.to_bits(), Ordering::Relaxed);
+            self.width_bits
+                .store(c.stereo_width.to_bits(), Ordering::Relaxed);
+        });
     }
 
     pub fn set_disabled(&self) {
-        self.enabled.store(false, Ordering::Relaxed);
-        self.freeze.store(false, Ordering::Relaxed);
-        self.version.fetch_add(1, Ordering::Release);
+        self.seq.write(|| {
+            self.enabled.store(false, Ordering::Relaxed);
+            self.freeze.store(false, Ordering::Relaxed);
+        });
     }
 
     #[inline]
     pub fn version(&self) -> u32 {
-        self.version.load(Ordering::Acquire)
+        self.seq.version()
     }
 
-    pub fn is_active(&self) -> bool {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return false;
-        }
-        let mix = f32::from_bits(self.mix_bits.load(Ordering::Relaxed));
-        mix > 0.002 || self.freeze.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn read_snapshot(&self) -> (u32, SpaceReverbConfig) {
-        let ver = self.version.load(Ordering::Acquire);
-        let cfg = SpaceReverbConfig {
+    #[inline]
+    fn load_fields_relaxed(&self) -> SpaceReverbConfig {
+        SpaceReverbConfig {
             enabled: self.enabled.load(Ordering::Relaxed),
             mix: f32::from_bits(self.mix_bits.load(Ordering::Relaxed)),
             decay_secs: f32::from_bits(self.decay_bits.load(Ordering::Relaxed)),
@@ -506,8 +507,22 @@ impl SpaceReverbParams {
             mod_depth: f32::from_bits(self.mod_depth_bits.load(Ordering::Relaxed)),
             stereo_width: f32::from_bits(self.width_bits.load(Ordering::Relaxed)),
         }
-        .sanitized();
-        (ver, cfg)
+        .sanitized()
+    }
+
+    /// Lock-free wait-free bounded seqlock read for the real-time audio callback.
+    #[inline]
+    pub(crate) fn try_read_snapshot(&self) -> Option<(u32, SpaceReverbConfig)> {
+        self.seq.try_read(|| self.load_fields_relaxed())
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.read_snapshot().1.is_effectively_active()
+    }
+
+    /// Off-thread consistent snapshot read (never returns a torn preset).
+    pub(crate) fn read_snapshot(&self) -> (u32, SpaceReverbConfig) {
+        self.seq.read_consistent(|| self.load_fields_relaxed())
     }
 }
 
@@ -905,6 +920,9 @@ pub struct SpaceReverbState {
     cur_predelay_samples: f32,
     wet_fade: f32,
     wet_fade_step: f32,
+    cached_eff_mix: f32,
+    cached_dry_gain: f32,
+    cached_wet_gain: f32,
     anti_denormal: f32,
     block_counter: u32,
     in_low_cut_cached: f32,
@@ -968,6 +986,9 @@ impl SpaceReverbState {
             cur_predelay_samples: 0.0,
             wet_fade: 0.0,
             wet_fade_step: 0.001,
+            cached_eff_mix: -1.0,
+            cached_dry_gain: 1.0,
+            cached_wet_gain: 0.0,
             anti_denormal: DENORMAL_GUARD_F32,
             block_counter: 0,
             in_low_cut_cached: -1.0,
@@ -1070,25 +1091,30 @@ impl SpaceReverbState {
         self.wet_fade = 0.0;
     }
 
-    fn recompute_derived(&mut self) {
-        let sr = self.sample_rate as f32;
-        let size = self.cur.size.clamp(0.4, MAX_SIZE);
-
+    fn recompute_input_filters(&mut self) {
+        let sr = self.sample_rate as f64;
         if (self.in_low_cut_cached - self.cur.low_cut_hz).abs() > 0.25 {
             self.in_low_cut_cached = self.cur.low_cut_hz;
-            self.in_hp[0].set_highpass(self.cur.low_cut_hz as f64, sr as f64);
-            self.in_hp[1].set_highpass(self.cur.low_cut_hz as f64, sr as f64);
+            self.in_hp[0].set_highpass(self.cur.low_cut_hz as f64, sr);
+            self.in_hp[1].set_highpass(self.cur.low_cut_hz as f64, sr);
         }
         if (self.in_high_cut_cached - self.cur.high_cut_hz).abs() > 2.0 {
             self.in_high_cut_cached = self.cur.high_cut_hz;
-            self.in_lp[0].set_lowpass(self.cur.high_cut_hz as f64, sr as f64);
-            self.in_lp[1].set_lowpass(self.cur.high_cut_hz as f64, sr as f64);
+            self.in_lp[0].set_lowpass(self.cur.high_cut_hz as f64, sr);
+            self.in_lp[1].set_lowpass(self.cur.high_cut_hz as f64, sr);
         }
+    }
 
+    fn recompute_mod(&mut self) {
+        let sr = self.sample_rate as f32;
         // Modulation rate & peak swing in samples (<= 1.6 ms prevents audible pitch warble).
         self.lfo_inc = TAU * self.cur.mod_rate_hz / sr;
         self.mod_swing_samples = self.cur.mod_depth * MAX_MOD_SWING_MS * 0.001 * sr;
+    }
 
+    fn recompute_er_delays(&mut self) {
+        let sr = self.sample_rate as f32;
+        let size = self.cur.size.clamp(0.4, MAX_SIZE);
         // Early reflection tap delays scaled by room size.
         let er_max = self.er_l.buf.len().saturating_sub(2);
         for i in 0..8 {
@@ -1097,7 +1123,11 @@ impl SpaceReverbState {
             self.er_delays_r[i] =
                 ((ER_TAPS_R_MS[i] * size * 0.001 * sr).round() as usize).clamp(1, er_max);
         }
+    }
 
+    fn recompute_fdn_gains(&mut self) {
+        let sr = self.sample_rate as f32;
+        let size = self.cur.size.clamp(0.4, MAX_SIZE);
         // 8-line FDN delay lengths + guaranteed-stable 3-band RT60 feedback gains (< 0.9992).
         let rt_mid = self.cur.decay_secs.clamp(0.2, 20.0);
         let rt_bass = (rt_mid * self.cur.bass_decay).clamp(0.15, 24.0);
@@ -1124,38 +1154,60 @@ impl SpaceReverbState {
         }
     }
 
-    pub fn update_toward(&mut self, target: &SpaceReverbConfig) {
-        let mut dirty = false;
-        let mut glide = |cur: &mut f32, tgt: f32, eps: f32| {
-            let d = tgt - *cur;
-            if d.abs() > eps {
-                *cur += d * PARAM_GLIDE;
-                dirty = true;
-            } else if (*cur - tgt).abs() > 0.0 {
-                *cur = tgt;
-                dirty = true;
-            }
-        };
+    fn recompute_derived(&mut self) {
+        self.recompute_input_filters();
+        self.recompute_mod();
+        self.recompute_er_delays();
+        self.recompute_fdn_gains();
+    }
 
+    #[inline]
+    fn glide_param(cur: &mut f32, tgt: f32, eps: f32) -> bool {
+        let d = tgt - *cur;
+        if d.abs() > eps {
+            *cur += d * PARAM_GLIDE;
+            true
+        } else if (*cur - tgt).abs() > 0.0 {
+            *cur = tgt;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn update_toward(&mut self, target: &SpaceReverbConfig) {
         self.cur.enabled = target.enabled;
         self.cur.freeze = target.freeze;
-        glide(&mut self.cur.mix, target.mix, 0.002);
-        glide(&mut self.cur.decay_secs, target.decay_secs, 0.01);
-        glide(&mut self.cur.size, target.size, 0.003);
-        glide(&mut self.cur.duck, target.duck, 0.003);
-        glide(&mut self.cur.pre_delay_ms, target.pre_delay_ms, 0.2);
-        glide(&mut self.cur.er_level, target.er_level, 0.003);
-        glide(&mut self.cur.diffusion, target.diffusion, 0.003);
-        glide(&mut self.cur.bass_decay, target.bass_decay, 0.005);
-        glide(&mut self.cur.treble_decay, target.treble_decay, 0.005);
-        glide(&mut self.cur.low_cut_hz, target.low_cut_hz, 0.5);
-        glide(&mut self.cur.high_cut_hz, target.high_cut_hz, 15.0);
-        glide(&mut self.cur.mod_rate_hz, target.mod_rate_hz, 0.005);
-        glide(&mut self.cur.mod_depth, target.mod_depth, 0.003);
-        glide(&mut self.cur.stereo_width, target.stereo_width, 0.005);
+        let _ = Self::glide_param(&mut self.cur.mix, target.mix, 0.002);
+        let decay_dirty = Self::glide_param(&mut self.cur.decay_secs, target.decay_secs, 0.01);
+        let size_dirty = Self::glide_param(&mut self.cur.size, target.size, 0.003);
+        let _ = Self::glide_param(&mut self.cur.duck, target.duck, 0.003);
+        let _ = Self::glide_param(&mut self.cur.pre_delay_ms, target.pre_delay_ms, 0.2);
+        let _ = Self::glide_param(&mut self.cur.er_level, target.er_level, 0.003);
+        let _ = Self::glide_param(&mut self.cur.diffusion, target.diffusion, 0.003);
+        let bass_dirty = Self::glide_param(&mut self.cur.bass_decay, target.bass_decay, 0.005);
+        let treble_dirty =
+            Self::glide_param(&mut self.cur.treble_decay, target.treble_decay, 0.005);
+        let low_cut_dirty = Self::glide_param(&mut self.cur.low_cut_hz, target.low_cut_hz, 0.5);
+        let high_cut_dirty =
+            Self::glide_param(&mut self.cur.high_cut_hz, target.high_cut_hz, 15.0);
+        let mod_rate_dirty =
+            Self::glide_param(&mut self.cur.mod_rate_hz, target.mod_rate_hz, 0.005);
+        let mod_depth_dirty =
+            Self::glide_param(&mut self.cur.mod_depth, target.mod_depth, 0.003);
+        let _ = Self::glide_param(&mut self.cur.stereo_width, target.stereo_width, 0.005);
 
-        if dirty {
-            self.recompute_derived();
+        if low_cut_dirty || high_cut_dirty {
+            self.recompute_input_filters();
+        }
+        if mod_rate_dirty || mod_depth_dirty {
+            self.recompute_mod();
+        }
+        if size_dirty {
+            self.recompute_er_delays();
+        }
+        if size_dirty || decay_dirty || bass_dirty || treble_dirty || mod_depth_dirty {
+            self.recompute_fdn_gains();
         }
 
         // Flush subnormals every 64 frames to avoid x86 denormal CPU spikes.
@@ -1343,17 +1395,13 @@ impl SpaceReverbState {
             }
         }
 
-        // Gentle freeze ceiling stabilizer (only engages if frozen RMS exceeds 0.80).
-        if frozen_unitary {
-            let rms = (sq_sum * 0.125).sqrt();
-            if rms > 0.80 {
-                self.freeze_stab_gain = 0.9992;
-            } else {
-                self.freeze_stab_gain = 1.0;
-            }
+        // Gentle freeze ceiling stabilizer (only engages if frozen RMS exceeds 0.80,
+        // avoiding per-frame `sqrt()` via exact `sq_sum > 0.80^2 * 8 == 5.12` threshold).
+        self.freeze_stab_gain = if frozen_unitary && sq_sum > FREEZE_RMS_SQ_SUM_LIMIT {
+            0.9992
         } else {
-            self.freeze_stab_gain = 1.0;
-        }
+            1.0
+        };
 
         // 8. Orthogonal 8-line Hadamard feedback mixing + stereo input injection.
         let mut mixed = taps;
@@ -1390,19 +1438,20 @@ impl SpaceReverbState {
         wet_l *= duck_gain;
         wet_r *= duck_gain;
 
-        // 11. Equal-power wet/dry crossfade scaled by click-free master wet_fade.
-        let eff_mix = (if self.cur.freeze {
-            self.cur.mix.max(0.35)
-        } else {
-            self.cur.mix
-        })
-        .clamp(0.0, 1.0)
-            * self.wet_fade;
-        let angle = eff_mix * FRAC_PI_2;
-        let dry_gain = angle.cos();
-        let wet_gain = angle.sin();
-        let out_l = dry_l * dry_gain + wet_l * wet_gain;
-        let out_r = dry_r * dry_gain + wet_r * wet_gain;
+        // 11. Equal-power wet/dry crossfade scaled by click-free master wet_fade, smoothing
+        //     the `mix < 0.35` Freeze floor via `self.freeze_mix` (25 ms) and caching
+        //     `(dry_gain, wet_gain)` so steady mix executes 0 trig calls per frame.
+        let freeze_floor = self.cur.mix.max(0.35);
+        let base_mix = self.cur.mix + (freeze_floor - self.cur.mix) * self.freeze_mix;
+        let eff_mix = base_mix.clamp(0.0, 1.0) * self.wet_fade;
+        if (eff_mix - self.cached_eff_mix).abs() > 1e-6 {
+            self.cached_eff_mix = eff_mix;
+            let (wet_g, dry_g) = (eff_mix * FRAC_PI_2).sin_cos();
+            self.cached_dry_gain = dry_g;
+            self.cached_wet_gain = wet_g;
+        }
+        let out_l = dry_l * self.cached_dry_gain + wet_l * self.cached_wet_gain;
+        let out_r = dry_r * self.cached_dry_gain + wet_r * self.cached_wet_gain;
 
         if !out_l.is_finite() || !out_r.is_finite() {
             self.clear();
@@ -1724,5 +1773,119 @@ mod tests {
             max_step <= baseline_step * 1.6,
             "mod_depth 0 <-> nonzero reader switch clicked: max_step={max_step:.4} (baseline={baseline_step:.4})"
         );
+    }
+
+    #[test]
+    fn freeze_toggle_on_low_mix_preset_ramps_smoothly_without_step_click() {
+        // StudioBooth has mix = 0.16 (< 0.35 Freeze floor): toggling Freeze must glide
+        // `eff_mix` smoothly over 25 ms via `freeze_mix` instead of snapping instantaneously.
+        let mut cfg = SpaceReverbPreset::StudioBooth.default_config();
+        cfg.duck = 0.0;
+        let mut st = SpaceReverbState::new(48_000);
+        st.apply_config_immediate(&cfg);
+
+        // Prime tank with steady 440 Hz sine and measure natural baseline slope.
+        let mut prev = 0.0_f32;
+        let mut baseline_step = 0.0_f32;
+        for k in 0..12_000 {
+            let s = (TAU * 440.0 * k as f32 / 48_000.0).sin() * 0.5;
+            let ((l, _), _) = st.process_stereo(s, s, &cfg, true);
+            if k >= 8_000 {
+                baseline_step = baseline_step.max((l - prev).abs());
+            }
+            prev = l;
+        }
+
+        // Toggle Freeze ON -> OFF across 2,400 frames (~50 ms each) on live audio.
+        let mut max_step = 0.0_f32;
+        cfg.freeze = true;
+        for k in 12_000..14_400 {
+            let s = (TAU * 440.0 * k as f32 / 48_000.0).sin() * 0.5;
+            let ((l, _), _) = st.process_stereo(s, s, &cfg, true);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(
+            (st.cached_eff_mix - 0.35).abs() < 1e-4,
+            "expected settled Freeze mix floor 0.35, got {}",
+            st.cached_eff_mix
+        );
+
+        cfg.freeze = false;
+        for k in 14_400..16_800 {
+            let s = (TAU * 440.0 * k as f32 / 48_000.0).sin() * 0.5;
+            let ((l, _), _) = st.process_stereo(s, s, &cfg, true);
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(
+            (st.cached_eff_mix - cfg.mix).abs() < 1e-4,
+            "expected Freeze release back to {}, got {}",
+            cfg.mix,
+            st.cached_eff_mix
+        );
+        assert!(
+            max_step <= baseline_step * 1.6,
+            "Freeze toggle on mix=0.16 produced a step click: max_step={max_step:.4} (baseline={baseline_step:.4})"
+        );
+    }
+
+    #[test]
+    fn space_reverb_params_read_snapshot_never_observes_torn_preset() {
+        use std::sync::Arc;
+        let params = Arc::new(SpaceReverbParams::default());
+        let a = SpaceReverbPreset::StudioBooth.default_config().sanitized();
+        let b = SpaceReverbPreset::Cathedral.default_config().sanitized();
+        params.set(&a);
+
+        let writer_params = Arc::clone(&params);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_w = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            for i in 0usize..4_000 {
+                writer_params.set(if i.is_multiple_of(2) { &b } else { &a });
+            }
+            done_w.store(true, Ordering::Release);
+        });
+
+        let mut reads = 0usize;
+        while !done.load(Ordering::Acquire) || reads < 200 {
+            let (_, snap) = params.read_snapshot();
+            assert!(
+                snap == a || snap == b,
+                "observed torn SpaceReverbConfig snapshot: {snap:?}"
+            );
+            reads += 1;
+        }
+        handle.join().expect("writer thread panicked");
+    }
+
+    #[test]
+    fn dirty_flags_preserve_fdn_gains_on_mix_duck_width_and_recompute_on_decay() {
+        let mut cfg = SpaceReverbPreset::ConcertHall.default_config();
+        let mut st = SpaceReverbState::new(48_000);
+        st.apply_config_immediate(&cfg);
+        let initial_g_mid = st.g_mid;
+        let initial_fdn_delays = st.fdn_delays;
+
+        // Gliding mix/duck/stereo_width only must leave FDN delays & gains bit-identical.
+        cfg.mix = 0.65;
+        cfg.duck = 0.80;
+        cfg.stereo_width = 1.40;
+        for _ in 0..80 {
+            st.update_toward(&cfg);
+        }
+        assert_eq!(st.g_mid, initial_g_mid);
+        assert_eq!(st.fdn_delays, initial_fdn_delays);
+        assert!((st.cur.mix - 0.65).abs() < 0.01);
+
+        // Changing decay_secs & size must recompute FDN delays and feedback gains.
+        cfg.decay_secs = 8.0;
+        cfg.size = 1.4;
+        for _ in 0..80 {
+            st.update_toward(&cfg);
+        }
+        assert_ne!(st.g_mid, initial_g_mid);
+        assert_ne!(st.fdn_delays, initial_fdn_delays);
     }
 }

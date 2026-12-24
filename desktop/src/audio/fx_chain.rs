@@ -10,7 +10,7 @@
 
 use std::f64::consts::PI;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,6 +35,66 @@ const NORMAL_CEILING: f32 = 0.96;
 /// adaptive soft-clamp cap `0.705 * sqrt(2) = 0.997 < 1.0` even on sample-0 simultaneous spikes).
 const CROSSFADE_CEILING: f32 = 0.68;
 const HARD_CAP: f32 = 0.995;
+
+/// Even/odd seqlock coordinating off-thread UI/control parameter writes with bounded
+/// wait-free reads on the real-time audio callback thread (zero torn snapshots).
+pub(crate) struct ParamSeqLock {
+    write_lock: Mutex<()>,
+    version: AtomicU32,
+}
+
+impl Default for ParamSeqLock {
+    fn default() -> Self {
+        Self {
+            write_lock: Mutex::new(()),
+            version: AtomicU32::new(0),
+        }
+    }
+}
+
+impl ParamSeqLock {
+    #[inline]
+    pub(crate) fn version(&self) -> u32 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn write<F: FnOnce()>(&self, f: F) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ver = self.version.load(Ordering::Relaxed);
+        self.version.store(ver.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        f();
+        self.version.store(ver.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn try_read<T, F: Fn() -> T>(&self, read_fields: F) -> Option<(u32, T)> {
+        for _ in 0..8 {
+            let v1 = self.version.load(Ordering::Acquire);
+            if v1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let val = read_fields();
+            fence(Ordering::Acquire);
+            let v2 = self.version.load(Ordering::Relaxed);
+            if v1 == v2 {
+                return Some((v1, val));
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+
+    pub(crate) fn read_consistent<T, F: Fn() -> T>(&self, read_fields: F) -> (u32, T) {
+        loop {
+            if let Some(snap) = self.try_read(&read_fields) {
+                return snap;
+            }
+            std::thread::yield_now();
+        }
+    }
+}
 
 /// Per-player lock-free post-limiter gain & resume fade-in control.
 ///
@@ -199,31 +259,51 @@ impl MasterFxHandles {
     /// Off-thread: drops reverb buffers belonging to sources already retired on the audio
     /// thread (`Arc::strong_count == 1`). Returns how many dead slots were collected.
     pub fn prune_dead_reverb_slots(&self) -> usize {
-        let mut dropped = 0usize;
+        let mut dead_slots: Vec<ReverbSlot> = Vec::new();
         if let Ok(mut slots) = self.live_reverb_slots.lock() {
-            let before = slots.len();
-            slots.retain(|(_, s)| Arc::strong_count(s) > 1);
-            dropped = before.saturating_sub(slots.len());
+            let mut i = 0;
+            while i < slots.len() {
+                if Arc::strong_count(&slots[i].1) <= 1 {
+                    dead_slots.push(slots.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
         }
+        let dropped = dead_slots.len();
+        drop(dead_slots);
         dropped
     }
 
     /// Off-thread: immediately frees attached reverb buffers on paused/idle players when
     /// Space Reverb is turned Off (e.g. Ultra-Lite while paused). Uses non-blocking
     /// `try_lock()` so a concurrently resuming audio thread is never stalled and instead
-    /// completes its normal smooth wet fade-out.
+    /// completes its normal smooth wet fade-out. Drops retired `Box<SpaceReverbState>`
+    /// and dead slots strictly outside all mutex guards.
     pub fn retire_paused_reverb_buffers(&self) -> usize {
-        let mut freed = 0usize;
+        let mut to_drop: Vec<Box<SpaceReverbState>> = Vec::new();
+        let mut dead_slots: Vec<ReverbSlot> = Vec::new();
         if let Ok(mut slots) = self.live_reverb_slots.lock() {
-            slots.retain(|(_, s)| Arc::strong_count(s) > 1);
-            for (_, slot) in slots.iter() {
-                if let Ok(mut guard) = slot.try_lock() {
-                    if guard.take().is_some() {
-                        freed += 1;
+            let mut i = 0;
+            while i < slots.len() {
+                if Arc::strong_count(&slots[i].1) <= 1 {
+                    dead_slots.push(slots.swap_remove(i).1);
+                } else {
+                    let retired = slots[i]
+                        .1
+                        .try_lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take());
+                    if let Some(buf) = retired {
+                        to_drop.push(buf);
                     }
+                    i += 1;
                 }
             }
         }
+        let freed = to_drop.len();
+        drop(to_drop);
+        drop(dead_slots);
         freed
     }
 }
@@ -455,6 +535,10 @@ impl<S: Source> MasterFxSource<S> {
             (1.0 - (-1.0 / (GAIN_SMOOTH_SECS * sample_rate as f64)).exp()).clamp(1e-5, 1.0) as f32;
         let fade_in_total = ((SEEK_FADE_MS * 0.001 * sample_rate as f32).round() as u32).max(16);
 
+        // Mono & stereo both advance `LoudnessAgc` once per audio frame (stereo-linked),
+        // while rare >2ch fallback advances once per sample.
+        let agc_steps_per_frame = if supports_stereo_fx { 1 } else { channels };
+
         Self {
             inner,
             channels,
@@ -462,7 +546,7 @@ impl<S: Source> MasterFxSource<S> {
             handles,
             loudness_agc: LoudnessAgc::with_initial_enabled(
                 sample_rate,
-                channels,
+                agc_steps_per_frame,
                 loudness_enabled,
             ),
             bass_enabled_hint,
@@ -514,9 +598,14 @@ impl<S: Source> MasterFxSource<S> {
     fn sync_block(&mut self) {
         self.loudness_agc
             .set_enabled(self.handles.loudness.is_enabled());
-        self.bass_enabled_hint = self.handles.bass_boost.is_active();
+        self.loudness_agc.flush_denormals();
+        if let Some(bass_active) = self.handles.bass_boost.try_is_active() {
+            self.bass_enabled_hint = bass_active;
+        }
         self.crossfade_active_cached = self.handles.crossfade_active.load(Ordering::Acquire);
-        self.eq_unclamped_cached = self.handles.eq_params.has_unclamped_boost();
+        if let Some(unclamped) = self.handles.eq_params.try_has_unclamped_boost() {
+            self.eq_unclamped_cached = unclamped;
+        }
         self.time_pitch_active_cached = !self.handles.time_pitch.is_passthrough();
         self.limiter.set_crossfade_headroom(
             self.crossfade_active_cached,
@@ -527,9 +616,10 @@ impl<S: Source> MasterFxSource<S> {
 
         let rev_ver = self.handles.space_reverb.version();
         if rev_ver != self.reverb_seen_ver {
-            let (new_ver, cfg) = self.handles.space_reverb.read_snapshot();
-            self.reverb_seen_ver = new_ver;
-            self.reverb_target = cfg;
+            if let Some((new_ver, cfg)) = self.handles.space_reverb.try_read_snapshot() {
+                self.reverb_seen_ver = new_ver;
+                self.reverb_target = cfg;
+            }
         }
 
         let want_reverb = self.reverb_target.is_effectively_active();
@@ -616,15 +706,14 @@ impl<S: Source> MasterFxSource<S> {
         let (mut l, mut r) = (in_l, in_r);
 
         // Stage 1: Smart Volume Normalization AGC with 25 ms click-free toggle ramp & hold gate.
-        // For mono sources, advance AGC strictly once per input sample to match its 1-ch time constants.
+        // Mono advances once per sample; stereo runs stereo-linked once per frame (exact L/R balance).
         if loudness_running {
             if mono_agc {
                 let s = self.loudness_agc.process_sample(l);
                 l = s;
                 r = s;
             } else {
-                l = self.loudness_agc.process_sample(l);
-                r = self.loudness_agc.process_sample(r);
+                (l, r) = self.loudness_agc.process_stereo(l, r);
             }
         }
 
