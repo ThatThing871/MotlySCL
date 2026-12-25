@@ -191,8 +191,24 @@ struct GlState {
     gl_surface: Surface<WindowSurface>,
     surface_size: (u32, u32),
     context_current: bool,
+    is_wayland: bool,
     gl: Arc<glow::Context>,
     window: Window,
+}
+
+const fn preferred_swap_interval(is_wayland: bool) -> SwapInterval {
+    if is_wayland {
+        // On Wayland (e.g. KDE Plasma KWin), Mesa's `SwapInterval::Wait(1)` registers a
+        // `wl_surface.frame` callback inside `eglSwapBuffers` that can block the entire
+        // winit event loop thread while the surface is suspended/minimized.
+        SwapInterval::DontWait
+    } else {
+        SwapInterval::Wait(NonZeroU32::MIN)
+    }
+}
+
+const fn should_shrink_and_detach_gl_on_sleep(is_wayland: bool) -> bool {
+    !is_wayland
 }
 
 impl GlState {
@@ -276,6 +292,7 @@ impl GlState {
             .window_handle()
             .map_err(|e| format!("window_handle failed: {e}"))?
             .as_raw();
+        let is_wayland = matches!(raw_wh, raw_window_handle::RawWindowHandle::Wayland(_));
 
         let primary_ctx = ContextAttributesBuilder::new().build(Some(raw_wh));
         let fallback_ctx = ContextAttributesBuilder::new()
@@ -305,8 +322,6 @@ impl GlState {
             .make_current(&gl_surface)
             .map_err(|e| format!("make_current failed: {e}"))?;
 
-        let _ = gl_surface.set_swap_interval(&gl_context, SwapInterval::Wait(NonZeroU32::MIN));
-
         let gl = unsafe {
             Arc::new(glow::Context::from_loader_function(|s| {
                 let cstr = CString::new(s).expect("valid C proc name");
@@ -314,14 +329,26 @@ impl GlState {
             }))
         };
 
-        Ok(Self {
+        let state = Self {
             gl_context: Some(gl_context),
             gl_surface,
             surface_size: (w_px.max(1), h_px.max(1)),
             context_current: true,
+            is_wayland,
             gl,
             window,
-        })
+        };
+        state.apply_swap_interval();
+        Ok(state)
+    }
+
+    fn apply_swap_interval(&self) {
+        if let Some(ref ctx) = self.gl_context {
+            let interval = preferred_swap_interval(self.is_wayland);
+            if let Err(err) = self.gl_surface.set_swap_interval(ctx, interval) {
+                eprintln!("[gl] set_swap_interval({interval:?}) failed: {err}");
+            }
+        }
     }
 
     fn ensure_current(&mut self) -> bool {
@@ -332,6 +359,15 @@ impl GlState {
             match ctx.make_current(&self.gl_surface) {
                 Ok(()) => {
                     self.context_current = true;
+                    self.apply_swap_interval();
+                    unsafe {
+                        self.gl.viewport(
+                            0,
+                            0,
+                            self.surface_size.0 as i32,
+                            self.surface_size.1 as i32,
+                        );
+                    }
                     return true;
                 }
                 Err(err) => {
@@ -358,6 +394,14 @@ impl GlState {
             let h = NonZeroU32::new(physical_size.height).unwrap();
             self.gl_surface.resize(ctx, w, h);
             self.surface_size = (physical_size.width, physical_size.height);
+            unsafe {
+                self.gl.viewport(
+                    0,
+                    0,
+                    physical_size.width as i32,
+                    physical_size.height as i32,
+                );
+            }
         }
     }
 
@@ -382,14 +426,17 @@ impl GlState {
             return;
         }
         if let Some(ref ctx) = self.gl_context {
-            if self.surface_size != (1, 1) {
+            let shrink_and_detach = should_shrink_and_detach_gl_on_sleep(self.is_wayland);
+            if shrink_and_detach && self.surface_size != (1, 1) {
                 let one = NonZeroU32::MIN;
                 self.gl_surface.resize(ctx, one, one);
                 self.surface_size = (1, 1);
             }
             unsafe {
                 self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                self.gl.viewport(0, 0, 1, 1);
+                if shrink_and_detach {
+                    self.gl.viewport(0, 0, 1, 1);
+                }
                 self.gl.active_texture(glow::TEXTURE1);
                 self.gl.bind_texture(glow::TEXTURE_2D, None);
                 self.gl.active_texture(glow::TEXTURE0);
@@ -400,7 +447,7 @@ impl GlState {
                 self.gl.use_program(None);
                 self.gl.finish();
             }
-            if ctx.make_not_current_in_place().is_ok() {
+            if shrink_and_detach && ctx.make_not_current_in_place().is_ok() {
                 self.context_current = false;
             }
         }
@@ -411,7 +458,9 @@ impl GlState {
             return;
         }
         if let Some(ref ctx) = self.gl_context {
-            let _ = self.gl_surface.swap_buffers(ctx);
+            if let Err(err) = self.gl_surface.swap_buffers(ctx) {
+                eprintln!("[gl] swap_buffers failed: {err}");
+            }
         }
     }
 
@@ -429,6 +478,106 @@ impl GlState {
 /// button is held, preventing 144–240 Hz displays from triggering full-rate Liquid
 /// Glass blurs on idle cursor movement while always scheduling the final cursor position.
 const CURSOR_MOVE_MIN_INTERVAL: Duration = Duration::from_millis(16);
+/// Minimum frame interval when swap interval is non-blocking (`SwapInterval::DontWait`
+/// on Wayland) so animations cap smoothly at ~125 Hz instead of spinning without VSync.
+const WAYLAND_NON_BLOCKING_MIN_FRAME_INTERVAL: Duration = Duration::from_millis(8);
+
+fn clamp_non_blocking_swap_deadline(
+    deadline: Instant,
+    pass_start: Instant,
+    now: Instant,
+    non_blocking_swap: bool,
+) -> Instant {
+    if non_blocking_swap {
+        deadline.max((pass_start + WAYLAND_NON_BLOCKING_MIN_FRAME_INTERVAL).max(now))
+    } else {
+        deadline
+    }
+}
+
+fn merge_textures_delta(dst: &mut egui::TexturesDelta, src: egui::TexturesDelta) {
+    dst.append(src);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowRestoreTrigger {
+    None,
+    RestoreAndRedraw,
+    InputWhileParked,
+}
+
+const WAYLAND_MINIMIZE_SETTLE_GRACE: Duration = Duration::from_millis(350);
+
+const fn should_use_minimized_sleep_for_tray(is_wayland: bool) -> bool {
+    is_wayland
+}
+
+const fn should_skip_redundant_tray_hide(
+    already_hidden: bool,
+    minimized_sleep: bool,
+    is_wayland: bool,
+) -> bool {
+    already_hidden && (!minimized_sleep || is_wayland)
+}
+
+fn should_wake_from_minimized_sleep(
+    event: &WindowEvent,
+    is_minimized: Option<bool>,
+    is_wayland: bool,
+    elapsed_since_sleep: Duration,
+) -> bool {
+    if is_minimized == Some(true) {
+        return false;
+    }
+    if !is_wayland {
+        return matches!(
+            classify_window_restore_event(event, is_minimized),
+            WindowRestoreTrigger::RestoreAndRedraw | WindowRestoreTrigger::InputWhileParked
+        ) || matches!(event, WindowEvent::RedrawRequested);
+    }
+    match event {
+        // winit's Wayland backend sets `redraw_requested = true` on every `xdg_toplevel.configure`,
+        // including the configure emitted right after `set_minimized(true)`.
+        WindowEvent::RedrawRequested => false,
+        WindowEvent::Focused(true)
+        | WindowEvent::Occluded(false)
+        | WindowEvent::MouseInput { .. }
+        | WindowEvent::MouseWheel { .. }
+        | WindowEvent::KeyboardInput { .. } => true,
+        WindowEvent::CursorEntered { .. }
+        | WindowEvent::CursorMoved { .. }
+        | WindowEvent::ScaleFactorChanged { .. } => {
+            elapsed_since_sleep >= WAYLAND_MINIMIZE_SETTLE_GRACE
+        }
+        WindowEvent::Resized(sz) if sz.width > 0 && sz.height > 0 => {
+            elapsed_since_sleep >= WAYLAND_MINIMIZE_SETTLE_GRACE
+        }
+        _ => false,
+    }
+}
+
+fn classify_window_restore_event(
+    event: &WindowEvent,
+    is_minimized: Option<bool>,
+) -> WindowRestoreTrigger {
+    if is_minimized == Some(true) {
+        return WindowRestoreTrigger::None;
+    }
+    match event {
+        WindowEvent::Focused(true)
+        | WindowEvent::Occluded(false)
+        | WindowEvent::ScaleFactorChanged { .. } => WindowRestoreTrigger::RestoreAndRedraw,
+        WindowEvent::Resized(sz) if sz.width > 0 && sz.height > 0 => {
+            WindowRestoreTrigger::RestoreAndRedraw
+        }
+        WindowEvent::CursorEntered { .. }
+        | WindowEvent::CursorMoved { .. }
+        | WindowEvent::MouseInput { .. }
+        | WindowEvent::MouseWheel { .. }
+        | WindowEvent::KeyboardInput { .. } => WindowRestoreTrigger::InputWhileParked,
+        _ => WindowRestoreTrigger::None,
+    }
+}
 
 fn mouse_button_bit(button: MouseButton) -> u8 {
     match button {
@@ -692,6 +841,7 @@ fn is_redraw_pending_within(queued_at: Option<Instant>, now: Instant, timeout: D
     queued_at.is_some_and(|t| now.saturating_duration_since(t) < timeout)
 }
 
+#[cfg(test)]
 fn is_redraw_pending(queued_at: Option<Instant>, now: Instant) -> bool {
     is_redraw_pending_within(queued_at, now, REDRAW_QUEUE_TIMEOUT)
 }
@@ -740,6 +890,7 @@ struct ActiveRunner {
     egui_winit: egui_winit::State,
     viewport_info: ViewportInfo,
     app: Box<dyn NativeApp>,
+    pending_textures_delta: egui::TexturesDelta,
     next_repaint: Option<Instant>,
     /// One-shot post-startup working-set trim deadline (~4s after first frame) that evicts
     /// one-shot OpenGL shader compiler, TLS cert setup, and startup JSON pages from the OS
@@ -753,6 +904,7 @@ struct ActiveRunner {
     first_frame_shown: bool,
     is_maximized: bool,
     minimized_sleep: bool,
+    minimized_sleep_since: Option<Instant>,
     occluded: bool,
     covered_by_foreground: bool,
     #[cfg(target_os = "windows")]
@@ -854,6 +1006,19 @@ impl MotlyRunner {
         raw
     }
 
+    fn flush_pending_textures(st: &mut ActiveRunner) {
+        if st.pending_textures_delta.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut st.pending_textures_delta);
+        for (id, image_delta) in &pending.set {
+            st.painter.set_texture(*id, image_delta);
+        }
+        for id in pending.free {
+            st.painter.free_texture(id);
+        }
+    }
+
     fn flush_and_trim_working_set(st: &mut ActiveRunner) {
         // Drop any cached frame computations before running one metadata-preserving empty
         // egui pass so queued `set_fonts(...)` (from `reset_fonts_for_sleep`) actually swaps
@@ -871,14 +1036,14 @@ impl MotlyRunner {
             let mut tm = tex_mgr.write();
             tm.take_delta()
         };
-        let has_tex_work = !flush_out.textures_delta.set.is_empty()
-            || !flush_out.textures_delta.free.is_empty()
-            || !delta.set.is_empty()
-            || !delta.free.is_empty();
+        let has_tex_work = !flush_out.textures_delta.is_empty() || !delta.is_empty();
 
         // Only touch OpenGL if the context is currently active or pending texture frees exist
         // (avoids waking the GPU driver when transitioning Minimized -> Tray).
-        if (st.gl_state.context_current || has_tex_work) && st.gl_state.ensure_current() {
+        if (st.gl_state.context_current || has_tex_work || !st.pending_textures_delta.is_empty())
+            && st.gl_state.ensure_current()
+        {
+            Self::flush_pending_textures(st);
             for (id, image_delta) in &flush_out.textures_delta.set {
                 st.painter.set_texture(*id, image_delta);
             }
@@ -894,6 +1059,9 @@ impl MotlyRunner {
             let _ = crate::ui::glass_gl::release_gpu_resources(&st.gl_state.gl);
             let _ = crate::ui::ambient_gl::release_gpu_resources(&st.gl_state.gl);
             st.gl_state.suspend_for_sleep();
+        } else if has_tex_work {
+            merge_textures_delta(&mut st.pending_textures_delta, flush_out.textures_delta);
+            merge_textures_delta(&mut st.pending_textures_delta, delta);
         }
         crate::platform::trim_process_memory();
     }
@@ -903,12 +1071,20 @@ impl MotlyRunner {
         hidden: &Arc<AtomicBool>,
         event_loop: &ActiveEventLoop,
     ) {
-        if hidden.load(Ordering::Acquire) && !st.minimized_sleep {
+        if should_skip_redundant_tray_hide(
+            hidden.load(Ordering::Acquire),
+            st.minimized_sleep,
+            st.gl_state.is_wayland,
+        ) {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
         st.app.sync_headless_for_sleep();
-        st.minimized_sleep = false;
+        // On Wayland, `Window::set_visible(false)` is a no-op; minimizing the window
+        // keeps it off-screen and lets compositor focus/resize events wake `minimized_sleep`
+        // cleanly instead of leaving a visible window frozen with `window_hidden = true`.
+        st.minimized_sleep = should_use_minimized_sleep_for_tray(st.gl_state.is_wayland);
+        st.minimized_sleep_since = st.minimized_sleep.then(Instant::now);
         st.occluded = false;
         st.covered_by_foreground = false;
         hidden.store(true, Ordering::Release);
@@ -925,7 +1101,11 @@ impl MotlyRunner {
             }
         }
         #[cfg(not(target_os = "windows"))]
-        st.gl_state.window.set_visible(false);
+        if st.gl_state.is_wayland {
+            st.gl_state.window.set_minimized(true);
+        } else {
+            st.gl_state.window.set_visible(false);
+        }
         st.app.on_hide_to_tray(&st.egui_ctx, &st.gl_state.window);
         Self::flush_and_trim_working_set(st);
         let now = Instant::now();
@@ -948,6 +1128,7 @@ impl MotlyRunner {
         }
         st.app.sync_headless_for_sleep();
         st.minimized_sleep = true;
+        st.minimized_sleep_since = Some(Instant::now());
         st.occluded = false;
         st.covered_by_foreground = false;
         hidden.store(true, Ordering::Release);
@@ -986,27 +1167,58 @@ impl MotlyRunner {
         window.request_user_attention(Some(UserAttentionType::Informational));
     }
 
-    fn wake_from_minimized(st: &mut ActiveRunner, hidden: &Arc<AtomicBool>) {
+    fn schedule_immediate_redraw(st: &mut ActiveRunner, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        st.next_repaint = Some(now);
+        st.redraw_queued_at = Some(now);
+        st.gl_state.window.request_redraw();
+        if !event_loop.exiting() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + REDRAW_QUEUE_TIMEOUT));
+        }
+    }
+
+    fn resume_visible_rendering(st: &mut ActiveRunner, event_loop: &ActiveEventLoop) {
+        st.minimized_sleep = false;
+        st.minimized_sleep_since = None;
+        st.occluded = false;
+        st.covered_by_foreground = false;
+        st.hidden_trim.clear();
+        if st.gl_state.ensure_current() {
+            Self::flush_pending_textures(st);
+            st.gl_state
+                .ensure_surface_size(st.gl_state.window.inner_size());
+        }
+        Self::schedule_immediate_redraw(st, event_loop);
+    }
+
+    fn wake_from_minimized(
+        st: &mut ActiveRunner,
+        hidden: &Arc<AtomicBool>,
+        event_loop: &ActiveEventLoop,
+        raise_window: bool,
+    ) {
         if !st.minimized_sleep {
             return;
         }
         st.minimized_sleep = false;
+        st.minimized_sleep_since = None;
         st.occluded = false;
         st.covered_by_foreground = false;
         st.hidden_trim.clear();
         st.last_smooth_lyrics_paint = None;
         hidden.store(false, Ordering::Release);
-        if !st.gl_state.ensure_current() {
+        if st.gl_state.ensure_current() {
+            Self::flush_pending_textures(st);
+        } else {
             eprintln!("[gl] Deferring surface resize until redraw after minimize wake");
         }
         st.app.on_restore_from_minimize();
         st.gl_state
             .ensure_surface_size(st.gl_state.window.inner_size());
-        Self::raise_window_to_front(&st.gl_state.window);
-        let now = Instant::now();
-        st.next_repaint = Some(now);
-        st.redraw_queued_at = Some(now);
-        st.gl_state.window.request_redraw();
+        if raise_window {
+            Self::raise_window_to_front(&st.gl_state.window);
+        }
+        Self::schedule_immediate_redraw(st, event_loop);
     }
 
     fn sync_maximized_state(st: &mut ActiveRunner) {
@@ -1018,8 +1230,13 @@ impl MotlyRunner {
         }
     }
 
-    fn restore_from_tray(st: &mut ActiveRunner, hidden: &Arc<AtomicBool>) {
+    fn restore_from_tray(
+        st: &mut ActiveRunner,
+        hidden: &Arc<AtomicBool>,
+        event_loop: &ActiveEventLoop,
+    ) {
         st.minimized_sleep = false;
+        st.minimized_sleep_since = None;
         st.occluded = false;
         st.covered_by_foreground = false;
         st.hidden_trim.clear();
@@ -1028,7 +1245,9 @@ impl MotlyRunner {
         // Clear `hidden` and re-attach GL context BEFORE showing the native window so
         // Win32/X11/AppKit paint & focus events delivered during show never discard or miss GL.
         hidden.store(false, Ordering::Release);
-        if !st.gl_state.ensure_current() {
+        if st.gl_state.ensure_current() {
+            Self::flush_pending_textures(st);
+        } else {
             eprintln!("[gl] Deferring surface resize until redraw after tray restore");
         }
         #[cfg(target_os = "windows")]
@@ -1055,21 +1274,20 @@ impl MotlyRunner {
         st.app.on_restore_from_tray();
         st.gl_state
             .ensure_surface_size(st.gl_state.window.inner_size());
-        let now = Instant::now();
-        st.next_repaint = Some(now);
-        st.redraw_queued_at = Some(now);
-        st.gl_state.window.request_redraw();
+        Self::schedule_immediate_redraw(st, event_loop);
     }
 
-    fn activate_and_focus_window(st: &mut ActiveRunner, hidden: &Arc<AtomicBool>) {
+    fn activate_and_focus_window(
+        st: &mut ActiveRunner,
+        hidden: &Arc<AtomicBool>,
+        event_loop: &ActiveEventLoop,
+    ) {
         if st.minimized_sleep {
             st.gl_state.window.set_minimized(false);
-            Self::wake_from_minimized(st, hidden);
+            Self::wake_from_minimized(st, hidden, event_loop, true);
         } else if hidden.load(Ordering::Acquire) || st.gl_state.window.is_visible() == Some(false) {
-            Self::restore_from_tray(st, hidden);
+            Self::restore_from_tray(st, hidden, event_loop);
         } else {
-            st.occluded = false;
-            st.covered_by_foreground = false;
             #[cfg(target_os = "windows")]
             if let Ok(wh) = st.gl_state.window.window_handle() {
                 if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
@@ -1086,10 +1304,8 @@ impl MotlyRunner {
                 Self::raise_window_to_front(&st.gl_state.window);
             }
             st.gl_state.window.focus_window();
-            let now = Instant::now();
-            st.next_repaint = Some(now);
-            st.redraw_queued_at = Some(now);
-            st.gl_state.window.request_redraw();
+            st.last_smooth_lyrics_paint = None;
+            Self::resume_visible_rendering(st, event_loop);
         }
     }
 
@@ -1104,6 +1320,9 @@ impl MotlyRunner {
             return;
         }
         let gl_ready = st.gl_state.ensure_current();
+        if gl_ready {
+            Self::flush_pending_textures(st);
+        }
 
         let win = &st.gl_state.window;
         #[cfg(target_os = "windows")]
@@ -1186,12 +1405,18 @@ impl MotlyRunner {
                     st.occluded,
                     st.covered_by_foreground,
                 ) {
-                    let when = viewport_repaint_deadline(
-                        delay,
-                        hover_only_input,
-                        active_ui_anim,
+                    let now = Instant::now();
+                    let when = clamp_non_blocking_swap_deadline(
+                        viewport_repaint_deadline(
+                            delay,
+                            hover_only_input,
+                            active_ui_anim,
+                            pass_start,
+                            now,
+                        ),
                         pass_start,
-                        Instant::now(),
+                        now,
+                        st.gl_state.is_wayland,
                     );
                     match st.next_repaint {
                         None => st.next_repaint = Some(when),
@@ -1329,6 +1554,17 @@ impl MotlyRunner {
                 for &id in &textures_delta.free {
                     st.painter.free_texture(id);
                 }
+            } else {
+                let mut preserved = egui::TexturesDelta::default();
+                for (id, image_delta) in textures_delta.set {
+                    if id == egui::TextureId::default() {
+                        preserved.set.push((id, image_delta));
+                    }
+                }
+                preserved.free = textures_delta.free;
+                if !preserved.is_empty() {
+                    merge_textures_delta(&mut st.pending_textures_delta, preserved);
+                }
             }
             Self::enter_tray_mode(st, hidden, event_loop);
             return;
@@ -1456,14 +1692,19 @@ impl MotlyRunner {
             for &id in &textures_delta.free {
                 st.painter.free_texture(id);
             }
-        } else if !hidden.load(Ordering::Acquire)
-            && !gpu_occluded
-            && dims[0] > 0
-            && dims[1] > 0
-            && !is_minimized
-        {
-            let retry_at = Instant::now() + Duration::from_millis(50);
-            st.next_repaint = Some(st.next_repaint.map_or(retry_at, |prev| prev.min(retry_at)));
+        } else {
+            if !textures_delta.is_empty() {
+                merge_textures_delta(&mut st.pending_textures_delta, textures_delta);
+            }
+            if !hidden.load(Ordering::Acquire)
+                && !gpu_occluded
+                && dims[0] > 0
+                && dims[1] > 0
+                && !is_minimized
+            {
+                let retry_at = Instant::now() + Duration::from_millis(50);
+                st.next_repaint = Some(st.next_repaint.map_or(retry_at, |prev| prev.min(retry_at)));
+            }
         }
     }
 }
@@ -1582,6 +1823,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             egui_winit,
             viewport_info,
             app,
+            pending_textures_delta: egui::TexturesDelta::default(),
             next_repaint: Some(Instant::now()),
             startup_trim_at: None,
             hidden_trim: HiddenTrimSchedule::default(),
@@ -1592,6 +1834,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             first_frame_shown: false,
             is_maximized: initial_maximized,
             minimized_sleep: false,
+            minimized_sleep_since: None,
             occluded: false,
             covered_by_foreground: false,
             #[cfg(target_os = "windows")]
@@ -1619,6 +1862,11 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             let focused = st.gl_state.window.has_focus();
             if focused {
                 st.covered_by_foreground = false;
+                if st.occluded {
+                    st.occluded = false;
+                    st.redraw_queued_at = None;
+                    st.next_repaint = Some(now);
+                }
             } else if should_poll_windows_cover_state(
                 focused,
                 st.app.wants_smooth_lyrics_pacing(),
@@ -1695,16 +1943,13 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                         Self::enter_tray_mode(st, &self.window_hidden, event_loop);
                     }
                     TrayWakeOutcome::ShowWindow => {
-                        Self::activate_and_focus_window(st, &self.window_hidden);
+                        Self::activate_and_focus_window(st, &self.window_hidden, event_loop);
                     }
                     TrayWakeOutcome::PumpVisibleUi => {
-                        let now = Instant::now();
-                        st.next_repaint = Some(now);
-                        if !Self::is_gpu_occluded(st)
-                            && !is_redraw_pending(st.redraw_queued_at, now)
-                        {
-                            st.redraw_queued_at = Some(now);
-                            st.gl_state.window.request_redraw();
+                        if st.gl_state.is_wayland || !Self::is_gpu_occluded(st) {
+                            Self::resume_visible_rendering(st, event_loop);
+                        } else {
+                            st.next_repaint = Some(Instant::now());
                         }
                     }
                     TrayWakeOutcome::Ignore => {}
@@ -1765,17 +2010,21 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
 
         // Wake smoothly from taskbar minimize before checking `window_hidden`.
+        let is_minimized = st.gl_state.window.is_minimized();
+        let restore_trigger = classify_window_restore_event(&event, is_minimized);
         if st.minimized_sleep {
-            let restoring = st.gl_state.window.is_minimized() != Some(true)
-                && (matches!(event, WindowEvent::Resized(sz) if sz.width > 0 && sz.height > 0)
-                    || matches!(
-                        event,
-                        WindowEvent::Focused(true)
-                            | WindowEvent::RedrawRequested
-                            | WindowEvent::Occluded(false)
-                    ));
-            if restoring {
-                Self::wake_from_minimized(st, &self.window_hidden);
+            let elapsed = st
+                .minimized_sleep_since
+                .map_or(WAYLAND_MINIMIZE_SETTLE_GRACE, |t| t.elapsed());
+            let wake = should_wake_from_minimized_sleep(
+                &event,
+                is_minimized,
+                st.gl_state.is_wayland,
+                elapsed,
+            );
+            if wake {
+                let raise_window = !matches!(event, WindowEvent::Focused(true));
+                Self::wake_from_minimized(st, &self.window_hidden, event_loop, raise_window);
             } else {
                 return;
             }
@@ -1787,8 +2036,8 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
 
         if let WindowEvent::Occluded(occ) = event {
-            st.occluded = occ;
             if occ {
+                st.occluded = true;
                 st.redraw_queued_at = None;
                 st.last_smooth_lyrics_paint = None;
                 // Drop future periodic animation timers while occluded, but preserve
@@ -1801,27 +2050,19 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                 }
                 return;
             }
-            let now = Instant::now();
-            st.next_repaint = Some(now);
-            st.redraw_queued_at = Some(now);
-            st.gl_state.window.request_redraw();
+            Self::resume_visible_rendering(st, event_loop);
+            return;
         }
 
         if matches!(event, WindowEvent::Focused(true)) {
             st.gl_state.window.request_user_attention(None);
-            st.covered_by_foreground = false;
-            st.redraw_queued_at = None;
-            st.next_repaint = Some(Instant::now());
-        } else if matches!(
-            event,
-            WindowEvent::CursorMoved { .. }
-                | WindowEvent::MouseInput { .. }
-                | WindowEvent::MouseWheel { .. }
-        ) && st.covered_by_foreground
+            if is_minimized != Some(true) {
+                Self::resume_visible_rendering(st, event_loop);
+            }
+        } else if matches!(restore_trigger, WindowRestoreTrigger::InputWhileParked)
+            && (st.occluded || st.covered_by_foreground)
         {
-            st.covered_by_foreground = false;
-            st.redraw_queued_at = None;
-            st.next_repaint = Some(Instant::now());
+            Self::resume_visible_rendering(st, event_loop);
         }
 
         #[cfg(target_os = "linux")]
@@ -1839,17 +2080,22 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         };
 
         if let WindowEvent::Resized(size) = &event {
-            if (size.width == 0 && size.height == 0)
-                || st.gl_state.window.is_minimized() == Some(true)
-            {
+            if (size.width == 0 && size.height == 0) || is_minimized == Some(true) {
                 Self::enter_minimized_sleep(st, &self.window_hidden, event_loop);
                 return;
             }
-            st.gl_state.resize(*size);
-            Self::sync_maximized_state(st);
-            if !st.occluded {
-                st.redraw_queued_at = None;
-                st.next_repaint = Some(Instant::now());
+            if size.width > 0 && size.height > 0 {
+                st.minimized_sleep = false;
+                st.minimized_sleep_since = None;
+                st.occluded = false;
+                st.covered_by_foreground = false;
+                st.hidden_trim.clear();
+                if st.gl_state.ensure_current() {
+                    Self::flush_pending_textures(st);
+                }
+                st.gl_state.resize(*size);
+                Self::sync_maximized_state(st);
+                Self::schedule_immediate_redraw(st, event_loop);
             }
         }
 
@@ -1877,18 +2123,11 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         let resp = st.egui_winit.on_window_event(&st.gl_state.window, &event);
         if is_scale_changed {
             let inner = st.gl_state.window.inner_size();
-            if inner.width > 0 && inner.height > 0 {
-                st.gl_state.ensure_surface_size(inner);
-            }
             Self::sync_maximized_state(st);
-            if !st.occluded && st.gl_state.window.is_minimized() != Some(true) {
-                st.covered_by_foreground = false;
-                let now = Instant::now();
-                st.next_repaint = Some(now);
-                st.redraw_queued_at = Some(now);
-                st.gl_state.window.request_redraw();
+            if inner.width > 0 && inner.height > 0 && is_minimized != Some(true) {
+                Self::resume_visible_rendering(st, event_loop);
             }
-        } else if resp.repaint && !st.occluded && st.gl_state.window.is_minimized() != Some(true) {
+        } else if resp.repaint && !st.occluded && is_minimized != Some(true) {
             let now = Instant::now();
             let due = if is_cursor_moved {
                 cursor_move_repaint_deadline(
@@ -1961,6 +2200,11 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         if st.app.wants_smooth_lyrics_pacing() {
             if focused {
                 st.covered_by_foreground = false;
+                if st.occluded {
+                    st.occluded = false;
+                    st.redraw_queued_at = None;
+                    st.next_repaint = Some(now);
+                }
             } else {
                 let _ = Self::refresh_windows_cover_state(st, now);
             }
@@ -2018,6 +2262,11 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         st.last_smooth_lyrics_paint = None;
         if focused {
             st.covered_by_foreground = false;
+            if st.occluded {
+                st.occluded = false;
+                st.redraw_queued_at = None;
+                st.next_repaint = Some(now);
+            }
         } else if should_poll_windows_cover_state(
             focused,
             false,
@@ -2069,7 +2318,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                         st.next_repaint,
                         st.startup_trim_at,
                         aux,
-                        active_ui_anim,
+                        active_ui_anim && !st.gl_state.is_wayland,
                         now,
                     ) {
                         event_loop.set_control_flow(ControlFlow::WaitUntil(target));
@@ -2092,7 +2341,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             st.next_repaint,
             st.startup_trim_at,
             aux,
-            active_ui_anim,
+            active_ui_anim && !st.gl_state.is_wayland,
             now,
         ) {
             event_loop.set_control_flow(ControlFlow::WaitUntil(target));
@@ -2489,5 +2738,297 @@ mod tests {
         assert_ne!(m3, 0, "releasing left button must keep right drag active");
         let m4 = update_held_mouse_buttons(m3, MouseButton::Right, ElementState::Released);
         assert_eq!(m4, 0);
+    }
+
+    #[test]
+    fn preferred_swap_interval_avoids_blocking_vsync_on_wayland() {
+        assert!(matches!(
+            preferred_swap_interval(true),
+            SwapInterval::DontWait
+        ));
+        assert!(matches!(
+            preferred_swap_interval(false),
+            SwapInterval::Wait(n) if n == NonZeroU32::MIN
+        ));
+    }
+
+    #[test]
+    fn clamp_non_blocking_swap_deadline_enforces_floor_only_when_enabled() {
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_millis(1);
+        let immediate = now;
+        assert_eq!(
+            clamp_non_blocking_swap_deadline(immediate, t0, now, true),
+            t0 + WAYLAND_NON_BLOCKING_MIN_FRAME_INTERVAL
+        );
+        assert_eq!(
+            clamp_non_blocking_swap_deadline(immediate, t0, now, false),
+            immediate
+        );
+        let later = t0 + Duration::from_millis(25);
+        assert_eq!(
+            clamp_non_blocking_swap_deadline(later, t0, now, true),
+            later
+        );
+    }
+
+    #[test]
+    fn classify_window_restore_event_handles_wayland_unknown_minimize_state() {
+        use winit::dpi::PhysicalSize;
+        use winit::event::{DeviceId, MouseScrollDelta, TouchPhase};
+
+        let dev = DeviceId::dummy();
+        let focused_true = WindowEvent::Focused(true);
+        let focused_false = WindowEvent::Focused(false);
+        let occluded_false = WindowEvent::Occluded(false);
+        let occluded_true = WindowEvent::Occluded(true);
+        let resized_ok = WindowEvent::Resized(PhysicalSize::new(1280, 720));
+        let resized_zero = WindowEvent::Resized(PhysicalSize::new(0, 0));
+        let cursor_entered = WindowEvent::CursorEntered { device_id: dev };
+        let cursor_moved = WindowEvent::CursorMoved {
+            device_id: dev,
+            position: winit::dpi::PhysicalPosition::new(10.0, 20.0),
+        };
+        let mouse_wheel = WindowEvent::MouseWheel {
+            device_id: dev,
+            delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+            phase: TouchPhase::Moved,
+        };
+        let redraw = WindowEvent::RedrawRequested;
+
+        for state in [None, Some(false)] {
+            assert_eq!(
+                classify_window_restore_event(&focused_true, state),
+                WindowRestoreTrigger::RestoreAndRedraw
+            );
+            assert_eq!(
+                classify_window_restore_event(&focused_false, state),
+                WindowRestoreTrigger::None
+            );
+            assert_eq!(
+                classify_window_restore_event(&occluded_false, state),
+                WindowRestoreTrigger::RestoreAndRedraw
+            );
+            assert_eq!(
+                classify_window_restore_event(&occluded_true, state),
+                WindowRestoreTrigger::None
+            );
+            assert_eq!(
+                classify_window_restore_event(&resized_ok, state),
+                WindowRestoreTrigger::RestoreAndRedraw
+            );
+            assert_eq!(
+                classify_window_restore_event(&resized_zero, state),
+                WindowRestoreTrigger::None
+            );
+            assert_eq!(
+                classify_window_restore_event(&cursor_entered, state),
+                WindowRestoreTrigger::InputWhileParked
+            );
+            assert_eq!(
+                classify_window_restore_event(&cursor_moved, state),
+                WindowRestoreTrigger::InputWhileParked
+            );
+            assert_eq!(
+                classify_window_restore_event(&mouse_wheel, state),
+                WindowRestoreTrigger::InputWhileParked
+            );
+            // RedrawRequested alone must never clear occlusion.
+            assert_eq!(
+                classify_window_restore_event(&redraw, state),
+                WindowRestoreTrigger::None
+            );
+        }
+
+        // Explicitly minimized windows never wake from focus/occlusion/input/resize events.
+        for ev in [
+            &focused_true,
+            &occluded_false,
+            &resized_ok,
+            &cursor_entered,
+            &cursor_moved,
+            &mouse_wheel,
+            &redraw,
+        ] {
+            assert_eq!(
+                classify_window_restore_event(ev, Some(true)),
+                WindowRestoreTrigger::None
+            );
+        }
+    }
+
+    #[test]
+    fn merge_textures_delta_preserves_font_atlas_uploads_and_frees() {
+        let mut dst = egui::TexturesDelta::default();
+        let mut first = egui::TexturesDelta::default();
+        first.set.push((
+            egui::TextureId::default(),
+            egui::epaint::ImageDelta::full(
+                egui::ColorImage::new([2, 2], vec![egui::Color32::WHITE; 4]),
+                egui::TextureOptions::LINEAR,
+            ),
+        ));
+        first.free.push(egui::TextureId::Managed(42));
+
+        let mut second = egui::TexturesDelta::default();
+        second.free.push(egui::TextureId::Managed(99));
+
+        merge_textures_delta(&mut dst, first);
+        merge_textures_delta(&mut dst, second);
+
+        assert_eq!(dst.set.len(), 1);
+        assert_eq!(dst.set[0].0, egui::TextureId::default());
+        assert_eq!(
+            dst.free,
+            vec![egui::TextureId::Managed(42), egui::TextureId::Managed(99)]
+        );
+    }
+
+    #[test]
+    fn wayland_tray_hide_uses_minimized_sleep_and_skips_redundant_rehide() {
+        assert!(should_use_minimized_sleep_for_tray(true));
+        assert!(!should_use_minimized_sleep_for_tray(false));
+
+        // On Wayland, already hidden in tray (with minimized_sleep = true) skips redundant hide.
+        assert!(should_skip_redundant_tray_hide(true, true, true));
+        assert!(should_skip_redundant_tray_hide(true, false, true));
+        assert!(!should_skip_redundant_tray_hide(false, false, true));
+
+        // On X11/Windows/macOS, minimized -> tray transition still runs full tray hide.
+        assert!(!should_skip_redundant_tray_hide(true, true, false));
+        assert!(should_skip_redundant_tray_hide(true, false, false));
+        assert!(!should_skip_redundant_tray_hide(false, false, false));
+    }
+
+    #[test]
+    fn wayland_sleep_keeps_egl_surface_attached_and_filters_spurious_configure_wakes() {
+        use winit::dpi::{PhysicalPosition, PhysicalSize};
+        use winit::event::{DeviceId, MouseScrollDelta, TouchPhase};
+
+        assert!(!should_shrink_and_detach_gl_on_sleep(true));
+        assert!(should_shrink_and_detach_gl_on_sleep(false));
+
+        let dev = DeviceId::dummy();
+        let redraw = WindowEvent::RedrawRequested;
+        let focused_true = WindowEvent::Focused(true);
+        let focused_false = WindowEvent::Focused(false);
+        let occluded_false = WindowEvent::Occluded(false);
+        let occluded_true = WindowEvent::Occluded(true);
+        let resized_ok = WindowEvent::Resized(PhysicalSize::new(1280, 720));
+        let resized_zero = WindowEvent::Resized(PhysicalSize::new(0, 0));
+        let cursor_entered = WindowEvent::CursorEntered { device_id: dev };
+        let cursor_moved = WindowEvent::CursorMoved {
+            device_id: dev,
+            position: PhysicalPosition::new(12.0, 34.0),
+        };
+        let mouse_wheel = WindowEvent::MouseWheel {
+            device_id: dev,
+            delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+            phase: TouchPhase::Moved,
+        };
+
+        let early = Duration::from_millis(10);
+        let settled = WAYLAND_MINIMIZE_SETTLE_GRACE;
+        let long_later = Duration::from_secs(10);
+
+        // Wayland: RedrawRequested never wakes minimized_sleep even long after minimize.
+        assert!(!should_wake_from_minimized_sleep(
+            &redraw, None, true, early
+        ));
+        assert!(!should_wake_from_minimized_sleep(
+            &redraw, None, true, long_later
+        ));
+
+        // Wayland: configure resize and stray pointer events are suppressed during grace window.
+        assert!(!should_wake_from_minimized_sleep(
+            &resized_ok,
+            None,
+            true,
+            early
+        ));
+        assert!(!should_wake_from_minimized_sleep(
+            &cursor_entered,
+            None,
+            true,
+            early
+        ));
+        assert!(!should_wake_from_minimized_sleep(
+            &cursor_moved,
+            None,
+            true,
+            early
+        ));
+        assert!(should_wake_from_minimized_sleep(
+            &resized_ok,
+            None,
+            true,
+            settled
+        ));
+        assert!(should_wake_from_minimized_sleep(
+            &cursor_entered,
+            None,
+            true,
+            settled
+        ));
+        assert!(should_wake_from_minimized_sleep(
+            &cursor_moved,
+            None,
+            true,
+            settled
+        ));
+
+        // Wayland: explicit focus/un-occlude/wheel wake immediately.
+        assert!(should_wake_from_minimized_sleep(
+            &focused_true,
+            None,
+            true,
+            Duration::ZERO
+        ));
+        assert!(should_wake_from_minimized_sleep(
+            &occluded_false,
+            None,
+            true,
+            Duration::ZERO
+        ));
+        assert!(should_wake_from_minimized_sleep(
+            &mouse_wheel,
+            None,
+            true,
+            Duration::ZERO
+        ));
+
+        // Non-waking events never wake.
+        assert!(!should_wake_from_minimized_sleep(
+            &focused_false,
+            None,
+            true,
+            long_later
+        ));
+        assert!(!should_wake_from_minimized_sleep(
+            &occluded_true,
+            None,
+            true,
+            long_later
+        ));
+        assert!(!should_wake_from_minimized_sleep(
+            &resized_zero,
+            None,
+            true,
+            long_later
+        ));
+
+        // Non-Wayland preserves RedrawRequested wake when not explicitly minimized.
+        assert!(should_wake_from_minimized_sleep(
+            &redraw,
+            Some(false),
+            false,
+            Duration::ZERO
+        ));
+        assert!(!should_wake_from_minimized_sleep(
+            &redraw,
+            Some(true),
+            false,
+            long_later
+        ));
     }
 }
