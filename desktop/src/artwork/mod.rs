@@ -225,25 +225,56 @@ impl ArtworkCache {
         evicted
     }
 
-    /// Evicts thumbnail GPU textures that have left both the viewport and its 1-row buffer
-    /// for more than `OFFSCREEN_GRACE_FRAMES` rendered frames, while preserving the active
-    /// track's Player Bar thumbnail.
-    pub fn evict_offscreen(&mut self, active_raw_url: Option<&str>) {
+    /// Returns `true` when any cached thumbnail other than the active Player Bar track was
+    /// not painted on the current frame (`last_seen_frame != frame_seq`).
+    pub fn has_stale_offscreen_thumbs(&self, active_raw_url: Option<&str>) -> bool {
         if self.textures.is_empty() {
-            return;
+            return false;
+        }
+        let active_compact = compact_artwork_url(active_raw_url);
+        let now_seq = self.frame_seq;
+        self.textures.iter().any(|(k, v)| {
+            active_compact.as_deref() != Some(k.as_str()) && v.last_seen_frame != now_seq
+        })
+    }
+
+    fn evict_thumbs_older_than(
+        &mut self,
+        active_raw_url: Option<&str>,
+        max_age_frames: u64,
+    ) -> usize {
+        if self.textures.is_empty() {
+            return 0;
         }
         let active_compact = compact_artwork_url(active_raw_url);
         let now_seq = self.frame_seq;
         self.evict_scratch.clear();
         for (k, v) in self.textures.iter() {
             let is_active = active_compact.as_deref() == Some(k.as_str());
-            if !is_active && now_seq.wrapping_sub(v.last_seen_frame) > OFFSCREEN_GRACE_FRAMES {
+            if !is_active && now_seq.wrapping_sub(v.last_seen_frame) > max_age_frames {
                 self.evict_scratch.push(k.clone());
             }
         }
+        let evicted = self.evict_scratch.len();
         for key in self.evict_scratch.drain(..) {
             self.textures.pop(&key);
         }
+        evicted
+    }
+
+    /// Evicts every offscreen thumbnail not painted on the current frame (`last_seen_frame != frame_seq`)
+    /// while preserving 100% of currently visible covers and the active Player Bar cover.
+    /// Invoked once on quiet Library idle so 0 Hz Library views reclaim scrolled-away covers
+    /// immediately instead of keeping up to `ARTWORK_LRU_CAPACITY` textures until 6 more frames paint.
+    pub fn evict_unseen_this_frame(&mut self, active_raw_url: Option<&str>) -> usize {
+        self.evict_thumbs_older_than(active_raw_url, 0)
+    }
+
+    /// Evicts thumbnail GPU textures that have left both the viewport and its 1-row buffer
+    /// for more than `OFFSCREEN_GRACE_FRAMES` rendered frames, while preserving the active
+    /// track's Player Bar thumbnail.
+    pub fn evict_offscreen(&mut self, active_raw_url: Option<&str>) {
+        let _ = self.evict_thumbs_older_than(active_raw_url, OFFSCREEN_GRACE_FRAMES);
     }
 
     #[cfg(test)]
@@ -1355,5 +1386,63 @@ mod tests {
         });
         let _ = cache.drain_ready(&ctx);
         assert_eq!(cache.ambient_cover_for(Some(raw)).unwrap().0, raw);
+    }
+
+    #[test]
+    fn idle_viewport_eviction_drops_stale_offscreen_thumbs_without_evicting_visible_ones() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hidden = Arc::new(AtomicBool::new(false));
+        let mut cache = ArtworkCache::new(rt.handle().clone(), reqwest::Client::new(), hidden);
+        let ctx = Context::default();
+
+        let active_raw = "https://i1.sndcdn.com/artworks-active-large.jpg";
+        let visible_raw = "https://i1.sndcdn.com/artworks-visible-large.jpg";
+        let scrolled_raw = "https://i1.sndcdn.com/artworks-scrolled-large.jpg";
+        let active_key = compact_artwork_url(Some(active_raw)).unwrap().into_owned();
+        let visible_key = compact_artwork_url(Some(visible_raw)).unwrap().into_owned();
+        let scrolled_key = compact_artwork_url(Some(scrolled_raw)).unwrap().into_owned();
+        let mk = |name: &str| {
+            ctx.load_texture(
+                name,
+                ColorImage::new([2, 2], vec![Color32::WHITE; 4]),
+                TextureOptions::LINEAR,
+            )
+        };
+
+        cache.begin_frame(); // frame 1: scrolled row was seen
+        for (k, name) in [
+            (&active_key, "a"),
+            (&visible_key, "v"),
+            (&scrolled_key, "s"),
+        ] {
+            cache.textures.push(
+                k.clone(),
+                CachedThumb {
+                    handle: mk(name),
+                    last_seen_frame: 1,
+                    loaded_at: Instant::now(),
+                },
+            );
+        }
+
+        // Frame 2 (user stopped scrolling on 0 Hz Library): only visible_key painted on frame 2.
+        cache.begin_frame();
+        cache.textures.get_mut(&visible_key).unwrap().last_seen_frame = 2;
+        assert!(cache.has_stale_offscreen_thumbs(Some(active_raw)));
+
+        // Normal 6-frame grace keeps scrolled_key during scrolling; idle settle evicts it
+        // immediately while preserving both active_key and visible_key (0 flicker).
+        cache.evict_offscreen(Some(active_raw));
+        assert!(cache.textures.contains(&scrolled_key));
+
+        let evicted = cache.evict_unseen_this_frame(Some(active_raw));
+        assert_eq!(evicted, 1);
+        assert!(!cache.textures.contains(&scrolled_key));
+        assert!(cache.textures.contains(&visible_key));
+        assert!(cache.textures.contains(&active_key));
+        assert!(!cache.has_stale_offscreen_thumbs(Some(active_raw)));
     }
 }

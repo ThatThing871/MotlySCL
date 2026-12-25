@@ -482,13 +482,12 @@ fn viewport_repaint_deadline(
     }
 }
 
-/// Cap `egui`'s reported `max_texture_side` at `4096` (`4096×4096` = 16.77M px).
-/// Modern GPUs report `16384`–`32768`, which makes `epaint::FontsImpl` allocate a
-/// `16384`-wide glyph atlas (`2 MiB` CPU + `2 MiB` GPU even empty in Tray, ballooning
-/// to `16–64 MiB` as soon as a single tall Lyrics/heading row wraps). Every texture
-/// MotlySCL uploads is `<= 320×320`, while `4096×4096` still comfortably fits `3.0×`
-/// HiDPI + CJK + giant Lyrics without mid-frame atlas overflow.
-const MAX_UI_TEXTURE_SIDE: usize = 4096;
+/// Cap `egui`'s reported `max_texture_side` at `2048` (`2048×2048` = 4.19M px).
+/// Modern GPUs report `16384`–`32768`, which makes `epaint::FontsImpl` allocate a huge
+/// glyph atlas on both CPU (`ColorImage`) and GPU. Every non-atlas texture in MotlySCL is
+/// `<= 320×320`, while `2048×2048` still holds ~4,600 UI glyphs or ~1,330 giant 2× HiDPI
+/// Lyrics glyphs and halves every font atlas tier (`256 KiB` empty vs `512 KiB` at 4096).
+const MAX_UI_TEXTURE_SIDE: usize = 2048;
 
 #[inline]
 fn cap_ui_texture_side(gl_max_texture_side: usize) -> usize {
@@ -604,9 +603,11 @@ const GLASS_FBO_IDLE_RELEASE_FRAMES: u64 = 8;
 /// Symmetric hysteresis (in frames) before releasing idle Living Light (`ambient_gl`) GPU
 /// objects after closing Now Playing back to Library.
 const AMBIENT_GPU_IDLE_RELEASE_FRAMES: u64 = 8;
-/// Smooth Lyrics / Karaoke frame pacing caps: <= 60 FPS when focused and <= 30 FPS when
-/// unfocused so high-refresh displays (144–240 Hz) never burn excess GPU/CPU.
-const SMOOTH_LYRICS_FOCUSED_INTERVAL: Duration = Duration::from_millis(16);
+/// Smooth Lyrics / Karaoke frame pacing caps: 13 ms focused (fits strictly inside one
+/// Windows 15.625 ms timer tick so 120–240 Hz displays never quantize down to 32 FPS while
+/// 60 Hz displays lock natively to hardware 60.0 FPS VSync via `SwapInterval::Wait(1)`)
+/// and 33 ms (~30 FPS) when unfocused.
+const SMOOTH_LYRICS_FOCUSED_INTERVAL: Duration = Duration::from_millis(13);
 const SMOOTH_LYRICS_UNFOCUSED_INTERVAL: Duration = Duration::from_millis(33);
 /// Interval for checking whether a maximized/fullscreen foreground window still completely
 /// covers MotlySCL on Windows (low-power ~3 Hz check; 0% GPU while covered).
@@ -2226,10 +2227,10 @@ mod tests {
     }
 
     #[test]
-    fn ui_texture_side_caps_16k_gpus_to_4096_while_preserving_smaller_limits() {
-        assert_eq!(cap_ui_texture_side(32_768), 4096);
-        assert_eq!(cap_ui_texture_side(16_384), 4096);
-        assert_eq!(cap_ui_texture_side(4096), 4096);
+    fn ui_texture_side_caps_16k_gpus_to_2048_while_preserving_smaller_limits() {
+        assert_eq!(cap_ui_texture_side(32_768), 2048);
+        assert_eq!(cap_ui_texture_side(16_384), 2048);
+        assert_eq!(cap_ui_texture_side(4096), 2048);
         assert_eq!(cap_ui_texture_side(2048), 2048);
         assert_eq!(cap_ui_texture_side(1024), 1024);
     }
@@ -2347,7 +2348,7 @@ mod tests {
     fn smooth_lyrics_pacing_caps_to_60fps_focused_and_30fps_unfocused() {
         assert_eq!(
             smooth_lyrics_frame_interval(true),
-            Duration::from_millis(16)
+            Duration::from_millis(13)
         );
         assert_eq!(
             smooth_lyrics_frame_interval(false),
@@ -2356,15 +2357,16 @@ mod tests {
 
         let t0 = Instant::now();
         assert_eq!(smooth_lyrics_next_due(None, true, t0), t0);
-        // High-refresh display (e.g. 144 Hz, ~7ms swap): next frame waits until t0 + 16ms.
+        // High-refresh display (e.g. 144 Hz, ~7ms swap): next frame waits until t0 + 13ms
+        // (<= 15.625ms Windows OS tick so it never double-ticks down to 32 FPS).
         let after_fast_swap = t0 + Duration::from_millis(7);
         assert_eq!(
             smooth_lyrics_next_due(Some(t0), true, after_fast_swap),
-            t0 + Duration::from_millis(16)
+            t0 + Duration::from_millis(13)
         );
         assert!(after_fast_swap < smooth_lyrics_next_due(Some(t0), true, after_fast_swap));
         // Blocking 60 Hz VSync swap (~16.7ms since frame_start): next frame is due immediately
-        // so focused 60 Hz displays never drop to 30 FPS.
+        // so focused 60 Hz displays stay locked to exact 60.0 FPS VSync.
         let after_60hz_swap = t0 + Duration::from_millis(17);
         assert!(after_60hz_swap >= smooth_lyrics_next_due(Some(t0), true, after_60hz_swap));
         // Unfocused stays capped to <= 30 FPS (33ms) even after a 60 Hz swap.

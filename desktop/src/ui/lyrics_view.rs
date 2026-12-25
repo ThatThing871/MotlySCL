@@ -148,7 +148,49 @@ struct LyricsScrollMeta {
     track_id: u64,
     manual_until: f64,
     cur_off: f32,
+    last_anim_time: f64,
     needs_reset: bool,
+}
+
+/// Computes exact wall-clock scroll step `dt` (clamped cleanly to 1..=33 ms, using 16 ms
+/// on the first frame waking from sparse sleep) instead of relying on `egui`'s lagged
+/// rolling-average `stable_dt`, preventing abrupt first-frame jumps when lines advance.
+#[inline]
+fn scroll_step_dt(now: f64, last_anim_time: f64) -> f32 {
+    if last_anim_time <= 0.0 || now <= last_anim_time {
+        return 0.016;
+    }
+    let raw = now - last_anim_time;
+    if raw > 0.12 {
+        0.016
+    } else {
+        (raw as f32).clamp(0.001, 0.033)
+    }
+}
+
+/// Decides whether synced Lyrics playback should run at smooth 60 FPS focused / 30 FPS unfocused:
+/// - Focused synced playback stays locked at steady 60 FPS even when Karaoke word-sweep is OFF
+///   so every line transition glides smoothly without cold-start stutter or GPU clock-ramp lag.
+/// - Unfocused Karaoke-OFF still sleeps between line boundaries (`next_lyric_wake_secs`) and
+///   pausing/leaving Lyrics/Tray drops immediately to 0 Hz.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+const fn should_smooth_pace_lyrics(
+    is_playing: bool,
+    focused: bool,
+    has_synced_lines: bool,
+    scroll_animating: bool,
+    row_animating: bool,
+    karaoke_sweep_active: bool,
+    bg_karaoke_active: bool,
+    interlude_active: bool,
+) -> bool {
+    (is_playing && focused && has_synced_lines)
+        || scroll_animating
+        || row_animating
+        || karaoke_sweep_active
+        || bg_karaoke_active
+        || interlude_active
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1197,6 +1239,7 @@ fn render_synced_depth_lyrics(
             track_id: lyr.track_id,
             manual_until: 0.0,
             cur_off: initial_target,
+            last_anim_time: props.time,
             needs_reset: true,
         });
 
@@ -1222,10 +1265,10 @@ fn render_synced_depth_lyrics(
     } else if auto_scroll_allowed {
         if let Some(tgt) = desired_tgt {
             let diff = tgt - prev_off;
-            if diff.abs() > 0.35 {
-                let dt = lyr_ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.033);
-                // Smooth Apple Music exponential ease (7.8 rad/s -> ~450ms silky settle)
-                let k = 1.0 - (-dt * 7.8).exp();
+            if diff.abs() > 0.25 {
+                let dt = scroll_step_dt(props.time, meta.last_anim_time);
+                // Smooth Apple Music exponential ease (8.5 rad/s -> silky 60 FPS glide)
+                let k = 1.0 - (-dt * 8.5).exp();
                 let next_off = (prev_off + diff * k).max(0.0);
                 sa = sa.vertical_scroll_offset(next_off);
                 scroll_animating = true;
@@ -1491,13 +1534,12 @@ fn render_synced_depth_lyrics(
         meta.needs_reset = false;
     }
     meta.cur_off = out.state.offset.y;
+    meta.last_anim_time = props.time;
     lyr_ui.ctx().data_mut(|d| d.insert_temp(meta_id, meta));
 
-    // Event-driven frame pacing:
-    // - 60/120Hz VSync ONLY when scrolling, row-animating, or actively sweeping Karaoke /
-    //   interlude dots during playback.
-    // - Steady-state Karaoke-OFF sleeps between lyric lines and wakes strictly on the next
-    //   line boundary (~0.3 Hz instead of 60-120 Hz -> drastic GPU/CPU savings).
+    // Smooth 60 FPS frame pacing for focused Synced Lyrics playback (both Karaoke ON & OFF),
+    // dropping to 30 FPS / line-boundary sleep when unfocused and 0 Hz when paused or hidden.
+    let focused = lyr_ui.ctx().input(|i| i.focused);
     let karaoke_sweep_active = props.is_playing
         && karaoke_on
         && active_idx.is_some_and(|idx| {
@@ -1513,16 +1555,20 @@ fn render_synced_depth_lyrics(
                 && effective_pos <= finite_line_end_secs(l) + 0.05
         });
     let interlude_active = props.is_playing && karaoke_on && interlude.is_some();
-    let needs_smooth = scroll_animating
-        || row_animating
-        || karaoke_sweep_active
-        || bg_karaoke_active
-        || interlude_active;
+    let needs_smooth = should_smooth_pace_lyrics(
+        props.is_playing,
+        focused,
+        !lyr.synced.is_empty(),
+        scroll_animating,
+        row_animating,
+        karaoke_sweep_active,
+        bg_karaoke_active,
+        interlude_active,
+    );
 
     action.needs_smooth_pacing = needs_smooth;
     if needs_smooth {
-        let focused = lyr_ui.ctx().input(|i| i.focused);
-        let frame_ms = if props.is_playing && !focused { 33 } else { 16 };
+        let frame_ms = if props.is_playing && !focused { 33 } else { 13 };
         lyr_ui
             .ctx()
             .request_repaint_after(std::time::Duration::from_millis(frame_ms));
@@ -1869,6 +1915,7 @@ mod tests {
             track_id: 42,
             manual_until: 120.0,
             cur_off: 315.5,
+            last_anim_time: 100.0,
             needs_reset: false,
         };
         let clock = SmoothLyricsClock {
@@ -1923,5 +1970,26 @@ mod tests {
                 .get_temp::<SmoothLyricsClock>(Id::new(PLL_CLOCK_ID))
                 .is_none());
         });
+    }
+
+    #[test]
+    fn focused_synced_lyrics_uses_steady_60fps_and_wall_clock_scroll_dt() {
+        // Wall-clock scroll dt avoids first-frame jump after a 2s sleep.
+        assert!((scroll_step_dt(102.0, 100.0) - 0.016).abs() < 1e-6);
+        assert!((scroll_step_dt(100.016, 100.0) - 0.016).abs() < 1e-5);
+        assert!((scroll_step_dt(100.0, 0.0) - 0.016).abs() < 1e-6);
+
+        // Focused playing synced lyrics (even with Karaoke OFF) stays smooth 60 FPS.
+        assert!(should_smooth_pace_lyrics(
+            true, true, true, false, false, false, false, false
+        ));
+        // Unfocused Karaoke-OFF without active scroll sleeps between line boundaries.
+        assert!(!should_smooth_pace_lyrics(
+            true, false, true, false, false, false, false, false
+        ));
+        // Paused synced lyrics without active scroll/row motion parks at 0 Hz.
+        assert!(!should_smooth_pace_lyrics(
+            false, true, true, false, false, false, false, false
+        ));
     }
 }

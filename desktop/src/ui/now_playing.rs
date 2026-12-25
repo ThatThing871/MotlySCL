@@ -232,9 +232,8 @@ fn render_now_playing_inner(ui: &mut Ui, mut props: NowPlayingProps<'_>) -> NowP
         // Karaoke word-sweep toggle pill + compact per-track Sync Offset pill when Lyrics is active
         if mode == StageMode::Lyrics && props.enable_lyrics {
             let karaoke_lbl = match props.lang {
-                Language::Vietnamese => "♪ Karaoke",
-                Language::ChineseSimplified => "♪ 卡拉OK",
-                _ => "♪ Karaoke",
+                Language::ChineseSimplified => "卡拉OK",
+                _ => "Karaoke",
             };
             if np_mode_pill(ui, karaoke_lbl, *props.karaoke_lyrics, props.accent, None) {
                 *props.karaoke_lyrics = !*props.karaoke_lyrics;

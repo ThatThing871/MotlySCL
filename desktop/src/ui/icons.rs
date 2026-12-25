@@ -418,12 +418,25 @@ fn record_icon_key(ctx: &egui::Context, key: Id) {
     });
 }
 
+fn ensure_icon_cache_dpi(ctx: &egui::Context, ppp: f32) {
+    let dpi_key = Id::new("motly_icon_dpi_bucket");
+    let bucket = (ppp * 100.0).round() as u32;
+    let prev = ctx.data(|data| data.get_temp::<u32>(dpi_key));
+    if prev != Some(bucket) {
+        if prev.is_some() {
+            clear_icon_cache(ctx);
+        }
+        ctx.data_mut(|data| data.insert_temp(dpi_key, bucket));
+    }
+}
+
 /// Drops cached rasterized Lucide & heart `TextureHandle`s when hiding to System Tray.
 pub fn clear_icon_cache(ctx: &egui::Context) {
     let reg = Id::new("motly_icon_registry");
     let keys: Vec<Id> = ctx.data_mut(|data| {
         let out = data.get_temp::<Vec<Id>>(reg).unwrap_or_default();
         data.remove::<Vec<Id>>(reg);
+        data.remove::<u32>(Id::new("motly_icon_dpi_bucket"));
         out
     });
     if !keys.is_empty() {
@@ -445,6 +458,7 @@ pub fn paint_lucide(
     color: Color32,
 ) {
     let ppp = ctx.pixels_per_point();
+    ensure_icon_cache_dpi(ctx, ppp);
     let px = (((size * ppp) as usize + 1) & !1).clamp(12, 160);
     let key = Id::new(("motly_lucide", d.as_ptr() as usize, px));
     let tex = ctx
@@ -530,6 +544,7 @@ pub fn paint_heart_scaled(
     color: Color32,
 ) {
     let ppp = ctx.pixels_per_point();
+    ensure_icon_cache_dpi(ctx, ppp);
     let base_side = base_size * 1.25;
     let px = (((base_side * ppp) as usize + 1) & !1).clamp(12, 160);
     let key = Id::new(("motly_heart", filled, px, (ppp * 100.0) as u32));
@@ -685,5 +700,28 @@ mod tests {
         }
         assert!(((min_x + max_x) * 0.5 - 12.0).abs() < 0.05);
         assert!(((min_y + max_y) * 0.5 - 12.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn icon_cache_evicts_stale_textures_when_monitor_dpi_changes() {
+        let ctx = egui::Context::default();
+        let key_1x = Id::new(("motly_lucide", LUCIDE_COPY.as_ptr() as usize, 14usize));
+        ensure_icon_cache_dpi(&ctx, 1.0);
+        let tex = ctx.load_texture(
+            "dpi-test",
+            ColorImage::new([2, 2], vec![Color32::WHITE; 4]),
+            TextureOptions::LINEAR,
+        );
+        ctx.data_mut(|d| d.insert_temp(key_1x, tex));
+        record_icon_key(&ctx, key_1x);
+        assert!(ctx.data(|d| d.get_temp::<TextureHandle>(key_1x)).is_some());
+
+        // Same DPI keeps cached icon intact.
+        ensure_icon_cache_dpi(&ctx, 1.0);
+        assert!(ctx.data(|d| d.get_temp::<TextureHandle>(key_1x)).is_some());
+
+        // Moving to a 150% DPI display evicts stale 100% textures immediately.
+        ensure_icon_cache_dpi(&ctx, 1.5);
+        assert!(ctx.data(|d| d.get_temp::<TextureHandle>(key_1x)).is_none());
     }
 }

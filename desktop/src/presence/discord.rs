@@ -3,6 +3,8 @@
 
 #[cfg(unix)]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -666,6 +668,7 @@ pub async fn run_discord_worker(
     mut rx: mpsc::Receiver<DiscordCmd>,
     initial_client_id: String,
     initial_snapshot: PresenceSnapshot,
+    window_hidden: Arc<AtomicBool>,
 ) {
     let mut app_id = initial_client_id;
     let mut snapshot = initial_snapshot;
@@ -730,6 +733,11 @@ pub async fn run_discord_worker(
                     break;
                 }
                 SessionOutcome::IdleDisconnected => {
+                    // Reclaim Tokio/IPC pages touched by the 60s pause-idle disconnect
+                    // when the window is already parked in System Tray / Minimize sleep.
+                    if window_hidden.load(Ordering::Acquire) {
+                        crate::platform::trim_process_memory();
+                    }
                     break;
                 }
                 SessionOutcome::ReconnectImmediate => {

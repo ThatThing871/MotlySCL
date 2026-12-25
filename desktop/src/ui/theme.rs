@@ -546,15 +546,15 @@ pub fn sync_script_fonts(
     apply_system_fonts(ctx, target_mask, true, prefer_cn);
 }
 
-// With `MAX_UI_TEXTURE_SIDE = 4096`, an empty `4096×32` atlas is 512 KiB and a small
-// Latin session (`4096×64`) is 1 MiB. Resetting on Tray/Minimize above 1 MiB reclaims
-// `>= 2 MiB` grown atlases back to 512 KiB without re-rasterizing tiny sessions, while
-// live reclamation at `>= 4 MiB` trims `4096×256`+ grown atlases cleanly with zero thrash.
-const SLEEP_FONT_ATLAS_MAX_BYTES: usize = 1024 * 1024;
-const LIVE_FONT_ATLAS_RECLAIM_BYTES: usize = 4 * 1024 * 1024;
+// With `MAX_UI_TEXTURE_SIDE = 2048`, an empty `2048×32` atlas is 256 KiB and a small
+// Latin session (`2048×64`) is 512 KiB. Resetting on Tray/Minimize above 512 KiB reclaims
+// `>= 1 MiB` grown atlases back to 256 KiB without re-rasterizing tiny sessions, while
+// live reclamation at `>= 2 MiB` trims `2048×256`+ grown atlases cleanly with zero thrash.
+const SLEEP_FONT_ATLAS_MAX_BYTES: usize = 512 * 1024;
+const LIVE_FONT_ATLAS_RECLAIM_BYTES: usize = 2 * 1024 * 1024;
 
-/// Returns `true` when the live font glyph atlas has grown to or beyond the 4 MiB threshold
-/// (`4096×256` RGBA8) and should be rebuilt on the next quiet transition (leaving Lyrics,
+/// Returns `true` when the live font glyph atlas has grown to or beyond the 2 MiB threshold
+/// (`2048×256` RGBA8) and should be rebuilt on the next quiet transition (leaving Lyrics,
 /// Discover, or Artist Profile).
 pub const fn should_reclaim_live_font_atlas(atlas_bytes: usize) -> bool {
     atlas_bytes >= LIVE_FONT_ATLAS_RECLAIM_BYTES
@@ -1336,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn live_font_atlas_reclaim_threshold_triggers_at_or_above_4mib() {
+    fn live_font_atlas_reclaim_threshold_triggers_at_or_above_2mib() {
         assert!(!should_reclaim_live_font_atlas(0));
         assert!(!should_reclaim_live_font_atlas(1024 * 1024));
         assert!(!should_reclaim_live_font_atlas(
@@ -1351,17 +1351,17 @@ mod tests {
     #[test]
     fn reclaim_bloated_font_atlas_replaces_same_key_definitions_and_shrinks_atlas() {
         let ctx = egui::Context::default();
-        let raw_4k = || egui::RawInput {
-            max_texture_side: Some(4096),
+        let raw_2k = || egui::RawInput {
+            max_texture_side: Some(2048),
             ..Default::default()
         };
 
         // Install base fonts with key (0, true, false), then rasterize large glyphs until
-        // the 4096px-wide atlas reaches >= 4 MiB (4096x256 RGBA8).
+        // the 2048px-wide atlas reaches >= 2 MiB (2048x256 RGBA8).
         apply_system_fonts(&ctx, 0, true, false);
         let sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
         for pt in [84.0_f32, 112.0, 144.0, 176.0, 208.0] {
-            let _ = ctx.run(raw_4k(), |ctx| {
+            let _ = ctx.run(raw_2k(), |ctx| {
                 ctx.fonts_mut(|fonts| {
                     let _ = fonts.layout_no_wrap(sample.to_string(), bold(pt), Color32::WHITE);
                 });
@@ -1374,13 +1374,13 @@ mod tests {
         let grown_bytes = font_atlas_bytes(&ctx);
         assert!(
             grown_bytes >= LIVE_FONT_ATLAS_RECLAIM_BYTES,
-            "expected grown atlas >= 4 MiB, got {grown_bytes}"
+            "expected grown atlas >= 2 MiB, got {grown_bytes}"
         );
 
         // Reclaiming with the EXACT SAME (loaded_mask=0, include_ui_symbols=true, prefer_cn=false)
         // must bypass egui's `FontDefinitions ==` no-op and shrink the atlas on the next pass.
         assert!(reclaim_bloated_font_atlas_if_needed(&ctx, 0, false));
-        let _ = ctx.run(raw_4k(), |ctx| {
+        let _ = ctx.run(raw_2k(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.label("ok");
             });
@@ -1388,7 +1388,7 @@ mod tests {
         let reclaimed_bytes = font_atlas_bytes(&ctx);
         assert!(
             reclaimed_bytes < grown_bytes && reclaimed_bytes < LIVE_FONT_ATLAS_RECLAIM_BYTES,
-            "expected atlas to shrink below 4 MiB after reclaim, got {reclaimed_bytes} (was {grown_bytes})"
+            "expected atlas to shrink below 2 MiB after reclaim, got {reclaimed_bytes} (was {grown_bytes})"
         );
     }
 

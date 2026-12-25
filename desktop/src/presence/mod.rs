@@ -3,6 +3,7 @@
 
 pub mod discord;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ const CMD_CHANNEL_CAP: usize = 32;
 
 struct PresenceInner {
     rt: tokio::runtime::Handle,
+    window_hidden: Arc<AtomicBool>,
     enabled: bool,
     discord_tx: Option<mpsc::Sender<DiscordCmd>>,
     discord_client_id: String,
@@ -43,7 +45,8 @@ fn ensure_worker_spawned(g: &mut PresenceInner) {
         let (tx, rx) = mpsc::channel(CMD_CHANNEL_CAP);
         let client_id = g.discord_client_id.clone();
         let init_snap = g.latest_snapshot.clone();
-        g.rt.spawn(run_discord_worker(rx, client_id, init_snap));
+        let hidden = g.window_hidden.clone();
+        g.rt.spawn(run_discord_worker(rx, client_id, init_snap, hidden));
         g.discord_tx = Some(tx);
     }
 }
@@ -54,9 +57,14 @@ pub struct PresenceController {
 }
 
 impl PresenceController {
-    pub fn new(rt: tokio::runtime::Handle, config: &AppConfig) -> Self {
+    pub fn new(
+        rt: tokio::runtime::Handle,
+        config: &AppConfig,
+        window_hidden: Arc<AtomicBool>,
+    ) -> Self {
         let inner = PresenceInner {
             rt,
+            window_hidden,
             enabled: config.enable_discord_rpc,
             discord_tx: None,
             discord_client_id: normalize_client_id(config.discord_client_id.as_deref()),
