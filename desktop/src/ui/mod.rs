@@ -1528,6 +1528,16 @@ impl MotlyApp {
         let _ = self.clear_cached_playlist_tracks(self.selected_playlist_id);
     }
 
+    fn park_in_headless_tray_state(&mut self, ctx: &egui::Context) {
+        if forward_pending_tray_playback_actions(&self.tray_rx, &self.headless.tx) {
+            self.explicit_quit = true;
+        }
+        self.release_idle_ui_resources(ctx);
+        if let Some(ref tray) = self.tray {
+            tray.hide_now();
+        }
+    }
+
     fn restore_visible_ui(&mut self) {
         self.hide_requested = false;
         self.audio.wake_for_ui_restore();
@@ -2245,9 +2255,6 @@ impl NativeApp for MotlyApp {
         // Capture the latest live window size/maximized state before a Wayland
         // windowless tray teardown drops the native surface.
         self.snapshot_normal_window_geometry(window);
-        if forward_pending_tray_playback_actions(&self.tray_rx, &self.headless.tx) {
-            self.explicit_quit = true;
-        }
         if !self.data_purged_clean
             && !self.is_config_read_only()
             && !self.token_pending_persist
@@ -2265,10 +2272,7 @@ impl NativeApp for MotlyApp {
                 false,
             );
         }
-        self.release_idle_ui_resources(ctx);
-        if let Some(ref tray) = self.tray {
-            tray.hide_now();
-        }
+        self.park_in_headless_tray_state(ctx);
     }
 
     fn on_restore_from_tray(&mut self) {
@@ -2353,6 +2357,19 @@ impl NativeApp for MotlyApp {
 
     fn recreate_normal_inner_size(&self) -> Option<[f32; 2]> {
         Some(self.prev_window_size)
+    }
+
+    fn on_before_window_recreate(&mut self, ctx: &egui::Context, live_window: Option<&Window>) {
+        if let Some(window) = live_window {
+            self.snapshot_normal_window_geometry(window);
+        }
+        self.artwork.release_gpu_textures();
+        self.backdrop.release_texture();
+        icons::clear_icon_cache(ctx);
+    }
+
+    fn on_windowless_recreate_failed(&mut self, ctx: &egui::Context) {
+        self.park_in_headless_tray_state(ctx);
     }
 
     fn on_exit(&mut self, window: Option<&Window>) {

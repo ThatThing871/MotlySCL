@@ -56,7 +56,7 @@ struct MotlyKsniTray {
     minimized: Arc<AtomicBool>,
     quit_flag: Arc<AtomicBool>,
     available: Arc<AtomicBool>,
-    offline_epoch: Arc<AtomicU64>,
+    offline_epoch: AtomicU64,
     pending_reconnect_epoch: Arc<AtomicU64>,
     handle_slot: Arc<OnceLock<Handle<Self>>>,
     rt: tokio::runtime::Handle,
@@ -69,21 +69,24 @@ struct MotlyKsniTray {
 fn spawn_reconnect_confirm(
     rt: &tokio::runtime::Handle,
     handle: Handle<MotlyKsniTray>,
-    available: Arc<AtomicBool>,
-    offline_epoch: Arc<AtomicU64>,
     expected_epoch: u64,
 ) {
     // `ksni::service::run` holds `state.lock().await` across `watcher_online()`,
     // `register_status_notifier_item().await`, and any failure `watcher_offline()`.
-    // Waiting on `handle.update(|_| {}).await` therefore acts as an exact barrier:
-    // if `offline_epoch` stayed unchanged once the lock is released, re-registration
-    // genuinely succeeded and `is_available()` can safely re-enable close-to-tray.
+    // Performing the epoch check and `available.store(true)` INSIDE `handle.update(...)`
+    // serializes readiness publication under the exact same tray mutex as `watcher_offline`,
+    // making it impossible for a stale confirm to overwrite a newer offline transition.
     rt.spawn(async move {
-        if handle.update(|_| {}).await.is_some()
-            && offline_epoch.load(Ordering::Acquire) == expected_epoch
-        {
-            available.store(true, Ordering::Release);
-        }
+        let closed_check = handle.clone();
+        let _ = handle
+            .update(move |tray| {
+                if !closed_check.is_closed()
+                    && tray.offline_epoch.load(Ordering::Acquire) == expected_epoch
+                {
+                    tray.available.store(true, Ordering::Release);
+                }
+            })
+            .await;
     });
 }
 
@@ -223,13 +226,7 @@ impl Tray for MotlyKsniTray {
     fn watcher_online(&self) {
         let epoch = self.offline_epoch.load(Ordering::SeqCst);
         if let Some(handle) = self.handle_slot.get() {
-            spawn_reconnect_confirm(
-                &self.rt,
-                handle.clone(),
-                self.available.clone(),
-                self.offline_epoch.clone(),
-                epoch,
-            );
+            spawn_reconnect_confirm(&self.rt, handle.clone(), epoch);
             return;
         }
         self.pending_reconnect_epoch.store(epoch, Ordering::SeqCst);
@@ -238,13 +235,7 @@ impl Tray for MotlyKsniTray {
                 .pending_reconnect_epoch
                 .swap(NO_PENDING_RECONNECT_EPOCH, Ordering::SeqCst);
             if pending != NO_PENDING_RECONNECT_EPOCH {
-                spawn_reconnect_confirm(
-                    &self.rt,
-                    handle.clone(),
-                    self.available.clone(),
-                    self.offline_epoch.clone(),
-                    pending,
-                );
+                spawn_reconnect_confirm(&self.rt, handle.clone(), pending);
             }
         }
     }
@@ -291,7 +282,6 @@ impl TrayController {
         // Pre-initialize `available = true` BEFORE `spawn()` starts the service task so an
         // early `watcher_offline` callback racing with `spawn()` return is never overwritten.
         let available = Arc::new(AtomicBool::new(true));
-        let offline_epoch = Arc::new(AtomicU64::new(0));
         let pending_reconnect_epoch = Arc::new(AtomicU64::new(NO_PENDING_RECONNECT_EPOCH));
         let handle_slot = Arc::new(OnceLock::new());
         let bg_tx: Arc<Mutex<Option<Sender<BgAction>>>> = Arc::new(Mutex::new(None));
@@ -306,7 +296,7 @@ impl TrayController {
             minimized: minimized.clone(),
             quit_flag: quit_flag.clone(),
             available: available.clone(),
-            offline_epoch: offline_epoch.clone(),
+            offline_epoch: AtomicU64::new(0),
             pending_reconnect_epoch: pending_reconnect_epoch.clone(),
             handle_slot: handle_slot.clone(),
             rt: rt.clone(),
@@ -340,13 +330,7 @@ impl TrayController {
         let _ = handle_slot.set(handle.clone());
         let pending = pending_reconnect_epoch.swap(NO_PENDING_RECONNECT_EPOCH, Ordering::SeqCst);
         if pending != NO_PENDING_RECONNECT_EPOCH {
-            spawn_reconnect_confirm(
-                &rt,
-                handle.clone(),
-                available.clone(),
-                offline_epoch,
-                pending,
-            );
+            spawn_reconnect_confirm(&rt, handle.clone(), pending);
         }
 
         Some(Self {

@@ -199,6 +199,13 @@ pub trait NativeApp {
     fn recreate_normal_inner_size(&self) -> Option<[f32; 2]> {
         None
     }
+    /// Called immediately before destroying a live OpenGL `WindowSession` during Wayland
+    /// window recreation so retained `egui::TextureHandle` caches (artwork, backdrop, icons)
+    /// are invalidated for the replacement painter and live window geometry is snapshotted.
+    fn on_before_window_recreate(&mut self, _ctx: &egui::Context, _live_window: Option<&Window>) {}
+    /// Called when Wayland window recreation fails after tearing down the previous session,
+    /// ensuring headless tray controls stay active and a later Show request can retry cleanly.
+    fn on_windowless_recreate_failed(&mut self, _ctx: &egui::Context) {}
     fn on_exit(&mut self, window: Option<&Window>);
 }
 
@@ -1289,6 +1296,31 @@ impl MotlyRunner {
         Self::schedule_immediate_redraw(st, event_loop);
     }
 
+    fn park_headless_after_recreate_failure(
+        st: &mut ActiveRunner,
+        hidden: &Arc<AtomicBool>,
+        event_loop: &ActiveEventLoop,
+    ) {
+        st.app.sync_headless_for_sleep();
+        hidden.store(true, Ordering::Release);
+        st.minimized_sleep = false;
+        st.minimized_sleep_since = None;
+        st.occluded = false;
+        st.covered_by_foreground = false;
+        st.next_repaint = None;
+        st.startup_trim_at = None;
+        st.redraw_queued_at = None;
+        st.last_smooth_lyrics_paint = None;
+        st.held_mouse_buttons = 0;
+        st.app.on_windowless_recreate_failed(&st.egui_ctx);
+        if st.app.explicit_quit_requested() {
+            Self::shutdown_once(st);
+            event_loop.exit();
+            return;
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
     fn recreate_window_session(
         st: &mut ActiveRunner,
         hidden: &Arc<AtomicBool>,
@@ -1296,6 +1328,10 @@ impl MotlyRunner {
         activation_token: Option<String>,
     ) -> bool {
         let live_normal_size = if st.session.is_some() {
+            if let Some(ref sess) = st.session {
+                let live_window = (!st.minimized_sleep).then_some(&sess.gl_state.window);
+                st.app.on_before_window_recreate(&st.egui_ctx, live_window);
+            }
             let _ = Self::drain_egui_sleep_pass(st);
             Self::tear_down_window_session(st)
         } else {
@@ -1334,6 +1370,7 @@ impl MotlyRunner {
             Ok(s) => s,
             Err(err) => {
                 eprintln!("[wayland] Failed to recreate window from tray: {err}");
+                Self::park_headless_after_recreate_failure(st, hidden, event_loop);
                 return false;
             }
         };
@@ -1341,6 +1378,7 @@ impl MotlyRunner {
             Ok(s) => s,
             Err(err) => {
                 eprintln!("[wayland] Failed to recreate egui painter from tray: {err}");
+                Self::park_headless_after_recreate_failure(st, hidden, event_loop);
                 return false;
             }
         };
