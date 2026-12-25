@@ -100,6 +100,18 @@ pub fn destroy_all(gl: &glow::Context) {
     let _ = guard.release_all_gpu(gl, true);
 }
 
+/// Drops cached Rust-side GL object handles without issuing OpenGL delete calls.
+/// Used only when tearing down a `GlContext` that could not be made current so a newly
+/// created replacement context never binds stale handles from the destroyed context.
+pub fn forget_gpu_resources() {
+    let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
+    guard.gpu = None;
+    guard.last_drawn_frame = 0;
+    guard.has_uploaded = false;
+    guard.source_key = 0;
+    guard.crossfade_start = -1.0;
+}
+
 /// Per-frame visual configuration for [`paint_ambient_backdrop`].
 #[derive(Clone)]
 pub struct AmbientBackdropParams<'a> {
@@ -821,5 +833,23 @@ mod tests {
         assert!(!should_release_unused_gpu(true, 10, 10, 8));
         assert!(!should_release_unused_gpu(true, 17, 10, 8));
         assert!(should_release_unused_gpu(true, 18, 10, 8));
+    }
+
+    #[test]
+    fn forget_gpu_resources_resets_upload_state_without_gl_context() {
+        {
+            let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
+            guard.last_drawn_frame = 42;
+            guard.has_uploaded = true;
+            guard.source_key = 12345;
+            guard.crossfade_start = 5.0;
+        }
+        forget_gpu_resources();
+        let guard = engine().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.gpu.is_none());
+        assert_eq!(guard.last_drawn_frame, 0);
+        assert!(!guard.has_uploaded);
+        assert_eq!(guard.source_key, 0);
+        assert!(guard.crossfade_start < 0.0);
     }
 }

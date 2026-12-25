@@ -1540,6 +1540,10 @@ impl MotlyApp {
 
     fn restore_visible_ui(&mut self) {
         self.hide_requested = false;
+        // Skip geometry snapshotting for the first 2 frames after restore/recreate so
+        // Wayland `xdg_toplevel.configure` (and DWM/AppKit unminimize bounds) settle
+        // before `track_window_geometry` updates `prev_window_size` / maximized state.
+        self.miniplayer_sync_grace_frames = self.miniplayer_sync_grace_frames.max(2);
         self.audio.wake_for_ui_restore();
         self.headless.release_queue_if_visible();
         if let Some(ref tray) = self.tray {
@@ -2279,7 +2283,8 @@ impl NativeApp for MotlyApp {
         self.restore_visible_ui();
     }
 
-    fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context) {
+    fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context, window: &Window) {
+        self.snapshot_normal_window_geometry(window);
         if !self.data_purged_clean
             && !self.is_config_read_only()
             && !self.token_pending_persist

@@ -55,7 +55,8 @@ use winit::window::{Icon, UserAttentionType, Window, WindowAttributes, WindowId,
 use crate::platform::tray::{TrayWakeFn, TrayWakeIntent};
 use crate::platform::wayland_lifecycle::{
     clamp_non_blocking_swap_deadline, classify_window_restore_event, merge_textures_delta,
-    preferred_swap_interval, should_ignore_destroyed_window, should_park_windowless_for_tray,
+    preferred_swap_interval, should_enter_minimized_sleep_on_command,
+    should_ignore_destroyed_window, should_park_windowless_for_tray,
     should_recreate_wayland_window_on_show, should_shrink_and_detach_gl_on_sleep,
     should_skip_redundant_tray_hide, should_wake_from_minimized_sleep, WindowRestoreTrigger,
     WAYLAND_MINIMIZE_SETTLE_GRACE,
@@ -151,7 +152,7 @@ pub trait NativeApp {
     fn explicit_quit_requested(&self) -> bool;
     fn on_hide_to_tray(&mut self, ctx: &egui::Context, window: &Window);
     fn on_restore_from_tray(&mut self);
-    fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context);
+    fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context, window: &Window);
     fn on_restore_from_minimize(&mut self);
     fn on_headless_tray_sync(&mut self, _track: Option<(&str, &str)>, _playing: bool) {}
     fn is_background_playback_active(&self) -> bool {
@@ -530,6 +531,12 @@ impl GlState {
                 self.context_current = false;
             }
         }
+    }
+}
+
+impl Drop for GlState {
+    fn drop(&mut self) {
+        self.release_context();
     }
 }
 
@@ -1041,6 +1048,9 @@ impl MotlyRunner {
             crate::ui::glass_gl::destroy_all(&sess.gl_state.gl);
             crate::ui::ambient_gl::destroy_all(&sess.gl_state.gl);
             sess.painter.destroy();
+        } else {
+            crate::ui::glass_gl::forget_gpu_resources();
+            crate::ui::ambient_gl::forget_gpu_resources();
         }
         sess.gl_state.release_context();
         drop(sess);
@@ -1088,6 +1098,39 @@ impl MotlyRunner {
         }
         for id in pending.free {
             painter.free_texture(id);
+        }
+    }
+
+    /// Commits or preserves only the primary font-atlas delta (`TextureId::default()`)
+    /// plus texture frees right before entering Tray or Taskbar-Minimize sleep on backends
+    /// that retain `egui_glow::Painter` across sleep.
+    fn commit_sleep_textures_delta(
+        st: &mut ActiveRunner,
+        gl_ready: bool,
+        textures_delta: egui::TexturesDelta,
+    ) {
+        if gl_ready {
+            if let Some(ref mut sess) = st.session {
+                for (id, image_delta) in &textures_delta.set {
+                    if *id == egui::TextureId::default() {
+                        sess.painter.set_texture(*id, image_delta);
+                    }
+                }
+                for &id in &textures_delta.free {
+                    sess.painter.free_texture(id);
+                }
+            }
+        } else {
+            let mut preserved = egui::TexturesDelta::default();
+            for (id, image_delta) in textures_delta.set {
+                if id == egui::TextureId::default() {
+                    preserved.set.push((id, image_delta));
+                }
+            }
+            preserved.free = textures_delta.free;
+            if !preserved.is_empty() {
+                merge_textures_delta(&mut st.pending_textures_delta, preserved);
+            }
         }
     }
 
@@ -1230,6 +1273,7 @@ impl MotlyRunner {
         st.minimized_sleep_since = Some(Instant::now());
         st.occluded = false;
         st.covered_by_foreground = false;
+        st.held_mouse_buttons = 0;
         hidden.store(true, Ordering::Release);
         st.next_repaint = None;
         st.startup_trim_at = None;
@@ -1238,7 +1282,10 @@ impl MotlyRunner {
 
         // Release GPU textures, heavy CJK fonts, and trim working set while keeping
         // the Taskbar button intact and routing track changes via HeadlessController.
-        st.app.on_minimize_to_taskbar(&st.egui_ctx);
+        if let Some(ref sess) = st.session {
+            st.app
+                .on_minimize_to_taskbar(&st.egui_ctx, &sess.gl_state.window);
+        }
         Self::flush_and_trim_working_set(st);
         let now = Instant::now();
         st.hidden_trim
@@ -1318,7 +1365,16 @@ impl MotlyRunner {
             event_loop.exit();
             return;
         }
-        event_loop.set_control_flow(ControlFlow::Wait);
+        let _ = Self::drain_egui_sleep_pass(st);
+        crate::platform::trim_process_memory();
+        let now = Instant::now();
+        st.hidden_trim
+            .on_enter_sleep(now, st.app.is_background_playback_active());
+        if let Some(deadline) = st.hidden_trim.next_deadline() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
     }
 
     fn recreate_window_session(
@@ -1383,9 +1439,6 @@ impl MotlyRunner {
             }
         };
 
-        // Guarantee the fresh `egui_glow::Painter` receives a full font atlas upload
-        // (`TextureId::Managed(0)`) on the very first painted frame.
-        crate::ui::theme::force_reupload_font_atlas(&st.egui_ctx);
         st.pending_textures_delta = egui::TexturesDelta::default();
         st.minimized_sleep = false;
         st.minimized_sleep_since = None;
@@ -1400,7 +1453,14 @@ impl MotlyRunner {
 
         sess.present_dark_initial_frame();
         st.session = Some(sess);
+        let font_epoch_before = crate::ui::theme::queued_font_defs_epoch();
         st.app.on_restore_from_tray();
+        // Guarantee the fresh `egui_glow::Painter` receives a full font atlas upload
+        // (`TextureId::Managed(0)`) on frame 1 without rebuilding `FontDefinitions` twice
+        // if `on_restore_from_tray()` already queued script fonts.
+        if crate::ui::theme::queued_font_defs_epoch() == font_epoch_before {
+            crate::ui::theme::force_reupload_font_atlas(&st.egui_ctx);
+        }
         Self::schedule_immediate_redraw(st, event_loop);
         true
     }
@@ -1423,6 +1483,7 @@ impl MotlyRunner {
         st.covered_by_foreground = false;
         st.hidden_trim.clear();
         st.last_smooth_lyrics_paint = None;
+        st.held_mouse_buttons = 0;
         hidden.store(false, Ordering::Release);
         if sess.gl_state.ensure_current() {
             Self::flush_pending_textures_into(&mut st.pending_textures_delta, &mut sess.painter);
@@ -1583,6 +1644,7 @@ impl MotlyRunner {
             pixels_per_point,
             close_cmd,
             cancel_close,
+            minimize_cmd,
             active_ui_anim,
         ) = {
             let Some(ref mut sess) = st.session else {
@@ -1659,6 +1721,7 @@ impl MotlyRunner {
 
             let mut close_cmd = false;
             let mut cancel_close = false;
+            let mut minimize_cmd = false;
             let mut actions_requested: Vec<ActionRequested> = Vec::new();
             let active_ui_anim = st.app.wants_smooth_ui_animation();
             for (
@@ -1706,6 +1769,7 @@ impl MotlyRunner {
                         ViewportCommand::Close => close_cmd = true,
                         ViewportCommand::CancelClose => cancel_close = true,
                         ViewportCommand::Minimized(true) => {
+                            minimize_cmd = true;
                             if !pending.is_empty() {
                                 egui_winit::process_viewport_commands(
                                     &st.egui_ctx,
@@ -1821,6 +1885,7 @@ impl MotlyRunner {
                 pixels_per_point,
                 close_cmd,
                 cancel_close,
+                minimize_cmd,
                 active_ui_anim,
             )
         };
@@ -1834,29 +1899,7 @@ impl MotlyRunner {
             // Commit only the primary font-atlas delta before hiding (non-Wayland keeps
             // the painter alive; Wayland tears it down cleanly in `enter_tray_mode`).
             if !should_park_windowless_for_tray(is_wayland) {
-                if gl_ready {
-                    if let Some(ref mut sess) = st.session {
-                        for (id, image_delta) in &textures_delta.set {
-                            if *id == egui::TextureId::default() {
-                                sess.painter.set_texture(*id, image_delta);
-                            }
-                        }
-                        for &id in &textures_delta.free {
-                            sess.painter.free_texture(id);
-                        }
-                    }
-                } else {
-                    let mut preserved = egui::TexturesDelta::default();
-                    for (id, image_delta) in textures_delta.set {
-                        if id == egui::TextureId::default() {
-                            preserved.set.push((id, image_delta));
-                        }
-                    }
-                    preserved.free = textures_delta.free;
-                    if !preserved.is_empty() {
-                        merge_textures_delta(&mut st.pending_textures_delta, preserved);
-                    }
-                }
+                Self::commit_sleep_textures_delta(st, gl_ready, textures_delta);
             }
             Self::enter_tray_mode(st, hidden, event_loop);
             return;
@@ -1872,6 +1915,12 @@ impl MotlyRunner {
             }
             Self::shutdown_once(st);
             event_loop.exit();
+            return;
+        }
+
+        if minimize_cmd && should_enter_minimized_sleep_on_command(is_wayland) {
+            Self::commit_sleep_textures_delta(st, gl_ready, textures_delta);
+            Self::enter_minimized_sleep(st, hidden, event_loop);
             return;
         }
 
@@ -2348,8 +2397,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             let wake =
                 should_wake_from_minimized_sleep(&event, is_minimized, st.is_wayland, elapsed);
             if wake {
-                let raise_window = !matches!(event, WindowEvent::Focused(true));
-                Self::wake_from_minimized(st, &self.window_hidden, event_loop, raise_window);
+                Self::wake_from_minimized(st, &self.window_hidden, event_loop, false);
             } else {
                 return;
             }

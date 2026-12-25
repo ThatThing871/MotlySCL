@@ -21,12 +21,18 @@ use crate::platform::tray::sanitize_activation_token;
 /// optionally carrying a compositor-issued `XDG_ACTIVATION_TOKEN` (Wayland/X11).
 pub type WakeCallback = Arc<dyn Fn(Option<String>) + Send + Sync>;
 
+#[derive(Default)]
+struct ActivateSlotInner {
+    callback: Option<WakeCallback>,
+    pending: Option<Option<String>>,
+}
+
 /// Shared slot allowing background single-instance IPC to wake the UI event loop once ready,
 /// while buffering an early activation (and its token) that arrives before the event loop attaches.
+/// Uses a single mutex so `attach` and `trigger_with_token` never suffer a lost-wakeup race.
 #[derive(Clone, Default)]
 pub struct ActivateSlot {
-    callback: Arc<Mutex<Option<WakeCallback>>>,
-    pending: Arc<Mutex<Option<Option<String>>>>,
+    inner: Arc<Mutex<ActivateSlotInner>>,
 }
 
 impl ActivateSlot {
@@ -35,12 +41,11 @@ impl ActivateSlot {
     }
 
     pub fn attach(&self, cb: WakeCallback) {
-        *self.callback.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb.clone());
-        let queued = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let queued = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.callback = Some(cb.clone());
+            guard.pending.take()
+        };
         if let Some(token) = queued {
             cb(token);
         }
@@ -53,16 +58,18 @@ impl ActivateSlot {
 
     pub fn trigger_with_token(&self, token: Option<String>) {
         let token = sanitize_activation_token(token);
-        let cb_opt = self
-            .callback
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(cb) = cb_opt {
-            *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let action = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cb) = guard.callback.clone() {
+                guard.pending = None;
+                Some((cb, token))
+            } else {
+                guard.pending = Some(token);
+                None
+            }
+        };
+        if let Some((cb, token)) = action {
             cb(token);
-        } else {
-            *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
         }
     }
 }
@@ -84,6 +91,26 @@ fn parse_activate_message(raw: &[u8]) -> Option<Option<String>> {
     }
     let rest = line.strip_prefix("ACTIVATE ")?;
     Some(sanitize_activation_token(Some(rest.to_string())))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn read_activate_message<R: std::io::Read>(reader: &mut R) -> Option<Option<String>> {
+    let mut buf = [0u8; 384];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if buf[..total].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    parse_activate_message(&buf[..total])
 }
 
 pub enum InstanceOutcome {
@@ -337,9 +364,7 @@ mod imp {
                         break;
                     }
                     let _ = conn.set_read_timeout(Some(Duration::from_millis(300)));
-                    let mut buf = [0u8; 384];
-                    let n = conn.read(&mut buf).unwrap_or(0);
-                    if let Some(token) = parse_activate_message(&buf[..n]) {
+                    if let Some(token) = read_activate_message(&mut conn) {
                         activate.trigger_with_token(token);
                         let _ = conn.write_all(b"OK\n");
                         let _ = conn.flush();
@@ -743,6 +768,94 @@ mod tests {
         assert_eq!(encode_activate_message(Some("bad\nINJECT")), b"ACTIVATE\n");
         assert_eq!(parse_activate_message(b"ACTIVATE bad token\n"), Some(None));
         assert_eq!(parse_activate_message(b"NOPE\n"), None);
+    }
+
+    #[test]
+    fn read_activate_message_handles_split_chunks_eintr_and_legacy_payloads() {
+        struct ChunkedReader<'a> {
+            steps: &'a [std::io::Result<&'a [u8]>],
+            idx: usize,
+        }
+
+        impl std::io::Read for ChunkedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.idx >= self.steps.len() {
+                    return Ok(0);
+                }
+                let step = &self.steps[self.idx];
+                self.idx += 1;
+                match step {
+                    Ok(chunk) => {
+                        let n = chunk.len().min(buf.len());
+                        buf[..n].copy_from_slice(&chunk[..n]);
+                        Ok(n)
+                    }
+                    Err(e) => Err(std::io::Error::new(e.kind(), "simulated")),
+                }
+            }
+        }
+
+        let steps = [
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "eintr",
+            )),
+            Ok(b"ACTIVATE ".as_slice()),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "eintr",
+            )),
+            Ok(b"kwin-split-tok\n".as_slice()),
+        ];
+        let mut r = ChunkedReader {
+            steps: &steps,
+            idx: 0,
+        };
+        assert_eq!(
+            read_activate_message(&mut r),
+            Some(Some("kwin-split-tok".to_string()))
+        );
+
+        // Legacy newline-less peer hits timeout/EOF and still wakes cleanly.
+        let legacy_steps = [
+            Ok(b"ACTIVATE".as_slice()),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timeout",
+            )),
+        ];
+        let mut legacy = ChunkedReader {
+            steps: &legacy_steps,
+            idx: 0,
+        };
+        assert_eq!(read_activate_message(&mut legacy), Some(None));
+    }
+
+    #[test]
+    fn activate_slot_concurrent_attach_and_trigger_never_loses_wakeup() {
+        for i in 0..200 {
+            let slot = ActivateSlot::new();
+            let got = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+
+            let s_trig = slot.clone();
+            let b_trig = barrier.clone();
+            let expected = format!("tok-{i}");
+            let expected_send = expected.clone();
+            let handle = std::thread::spawn(move || {
+                b_trig.wait();
+                s_trig.trigger_with_token(Some(expected_send));
+            });
+
+            let got_cb = got.clone();
+            barrier.wait();
+            slot.attach(Arc::new(move |tok| {
+                got_cb.lock().unwrap().push(tok);
+            }));
+            handle.join().unwrap();
+
+            assert_eq!(*got.lock().unwrap(), vec![Some(expected)]);
+        }
     }
 
     #[test]

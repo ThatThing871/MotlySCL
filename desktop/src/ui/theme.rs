@@ -619,6 +619,14 @@ pub fn restore_ui_fonts(ctx: &egui::Context, loaded_mask: u8, prefer_cn: bool) {
     let _ = (ctx, loaded_mask, prefer_cn);
 }
 
+/// Returns the monotonic epoch incremented every time MotlySCL queues a fresh
+/// `FontDefinitions` rebuild on `egui::Context`. Used by Wayland window recreation
+/// to avoid building `FontDefinitions` twice when `on_restore_from_tray()` already
+/// queued a script-font update.
+pub fn queued_font_defs_epoch() -> u64 {
+    QUEUED_FONT_DEFS_EPOCH.load(Ordering::Acquire)
+}
+
 /// Forces `egui` to rebuild `FontsImpl` and emit a full `TextureId::Managed(0)` upload
 /// on the very next pass — required after recreating `egui_glow::Painter` when waking
 /// from Wayland windowless tray sleep so the fresh GL painter never renders missing glyphs.
@@ -1509,6 +1517,40 @@ mod tests {
         assert!(
             muted_scrubber >= 4.5,
             "NP_TEXT_MUTED scrubber contrast {muted_scrubber:.3} < 4.5"
+        );
+    }
+
+    #[test]
+    fn force_reupload_font_atlas_advances_epoch_and_emits_managed_zero_delta() {
+        let ctx = egui::Context::default();
+        let raw = || egui::RawInput {
+            max_texture_side: Some(1024),
+            ..Default::default()
+        };
+
+        // Prime initial font atlas and drain its initial upload delta.
+        force_reupload_font_atlas(&ctx);
+        let _ = ctx.run(raw(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("prime");
+            });
+        });
+
+        let epoch_before = queued_font_defs_epoch();
+        force_reupload_font_atlas(&ctx);
+        assert!(queued_font_defs_epoch() > epoch_before);
+
+        let out = ctx.run(raw(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("recreated");
+            });
+        });
+        assert!(
+            out.textures_delta
+                .set
+                .iter()
+                .any(|(id, _)| *id == egui::TextureId::default()),
+            "expected force_reupload_font_atlas to emit a full TextureId::Managed(0) upload"
         );
     }
 }

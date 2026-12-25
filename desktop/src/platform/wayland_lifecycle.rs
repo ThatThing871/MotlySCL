@@ -53,6 +53,14 @@ pub(crate) const fn should_park_windowless_for_tray(is_wayland: bool) -> bool {
     is_wayland
 }
 
+/// Returns `true` when an explicit `ViewportCommand::Minimized(true)` (e.g. clicking
+/// MotlySCL's custom titlebar minimize button) should transition directly into
+/// `minimized_sleep` because Wayland `winit 0.30` never reports `is_minimized() == Some(true)`
+/// or `Resized(0, 0)`.
+pub(crate) const fn should_enter_minimized_sleep_on_command(is_wayland: bool) -> bool {
+    is_wayland
+}
+
 /// Returns `true` when an incoming Tray Hide request is redundant and can park directly.
 ///
 /// - On Wayland: redundant only once the window session has already been torn down
@@ -225,6 +233,8 @@ mod tests {
     fn wayland_windowless_tray_and_show_decisions_are_exact() {
         assert!(should_park_windowless_for_tray(true));
         assert!(!should_park_windowless_for_tray(false));
+        assert!(should_enter_minimized_sleep_on_command(true));
+        assert!(!should_enter_minimized_sleep_on_command(false));
 
         // Wayland: already parked windowless skips re-hide; minimized-on-taskbar (session=true)
         // still upgrades to windowless tray hide.

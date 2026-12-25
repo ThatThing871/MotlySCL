@@ -137,6 +137,18 @@ pub fn destroy_all(gl: &glow::Context) {
     let _ = guard.release_all_gpu(gl, true);
 }
 
+/// Drops cached Rust-side GL object handles without issuing OpenGL delete calls.
+/// Used only when tearing down a `GlContext` that could not be made current (e.g. lost
+/// EGL surface) so a newly created replacement context never binds stale handles.
+pub fn forget_gpu_resources() {
+    let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
+    guard.fbos = None;
+    guard.programs = None;
+    guard.captured_middle_frame = 0;
+    guard.captured_fg_frame = 0;
+    guard.last_drawn_frame = 0;
+}
+
 /// Render layer pass used to schedule backdrop capture in the exact right order:
 /// - `Middle`: floating Player Bar capsule and collapsed Sidebar rail (captures Content Layer)
 /// - `Foreground`: floating Overlay Sidebar, Queue Drawer, Popovers, Modals (re-captures Content + Middle)
@@ -1448,5 +1460,22 @@ mod tests {
             GlassPass::Foreground
         )
         .is_none());
+    }
+
+    #[test]
+    fn forget_gpu_resources_resets_frame_tracking_without_gl_context() {
+        {
+            let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
+            guard.captured_middle_frame = 7;
+            guard.captured_fg_frame = 9;
+            guard.last_drawn_frame = 11;
+        }
+        forget_gpu_resources();
+        let guard = engine().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.programs.is_none());
+        assert!(guard.fbos.is_none());
+        assert_eq!(guard.captured_middle_frame, 0);
+        assert_eq!(guard.captured_fg_frame, 0);
+        assert_eq!(guard.last_drawn_frame, 0);
     }
 }
