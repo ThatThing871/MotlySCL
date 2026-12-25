@@ -106,6 +106,7 @@ enum TrayWakeOutcome {
     HideToTray,
     ShowWindow(Option<String>),
     PumpVisibleUi,
+    ForwardHiddenActions,
     Ignore,
 }
 
@@ -128,7 +129,7 @@ fn classify_tray_wake(
         TrayWakeIntent::Show { activation_token } => TrayWakeOutcome::ShowWindow(activation_token),
         TrayWakeIntent::Action => {
             if currently_hidden {
-                TrayWakeOutcome::Ignore
+                TrayWakeOutcome::ForwardHiddenActions
             } else {
                 TrayWakeOutcome::PumpVisibleUi
             }
@@ -154,6 +155,10 @@ pub trait NativeApp {
     fn on_restore_from_tray(&mut self);
     fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context, window: &Window);
     fn on_restore_from_minimize(&mut self);
+    /// Drains any straggler tray playback/quit actions that arrived in the visible-UI
+    /// channel right across a hide/minimize transition, forwarding them to headless audio
+    /// without waking GPU rendering.
+    fn forward_pending_tray_actions_while_hidden(&mut self) {}
     fn on_headless_tray_sync(&mut self, _track: Option<(&str, &str)>, _playing: bool) {}
     fn is_background_playback_active(&self) -> bool {
         false
@@ -1286,6 +1291,11 @@ impl MotlyRunner {
             st.app
                 .on_minimize_to_taskbar(&st.egui_ctx, &sess.gl_state.window);
         }
+        if st.app.explicit_quit_requested() {
+            Self::shutdown_once(st);
+            event_loop.exit();
+            return;
+        }
         Self::flush_and_trim_working_set(st);
         let now = Instant::now();
         st.hidden_trim
@@ -2314,6 +2324,13 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
                             st.next_repaint = Some(Instant::now());
                         }
                     }
+                    TrayWakeOutcome::ForwardHiddenActions => {
+                        st.app.forward_pending_tray_actions_while_hidden();
+                        if st.app.explicit_quit_requested() {
+                            Self::shutdown_once(st);
+                            event_loop.exit();
+                        }
+                    }
                     TrayWakeOutcome::Ignore => {}
                 }
             }
@@ -2962,10 +2979,11 @@ mod tests {
             TrayWakeOutcome::HideToTray
         );
 
-        // Stale Action arriving after window is already hidden never flashes/restores window.
+        // Straggler Action arriving after window is hidden forwards to headless audio
+        // without flashing or restoring the window.
         assert_eq!(
             classify_tray_wake(TrayWakeIntent::Action, false, true),
-            TrayWakeOutcome::Ignore
+            TrayWakeOutcome::ForwardHiddenActions
         );
 
         // Explicit Show always restores/focuses and preserves sanitized activation token.

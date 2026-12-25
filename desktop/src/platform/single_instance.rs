@@ -94,10 +94,28 @@ fn parse_activate_message(raw: &[u8]) -> Option<Option<String>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-fn read_activate_message<R: std::io::Read>(reader: &mut R) -> Option<Option<String>> {
+const ACTIVATE_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn read_activate_message_with_deadline<R, F>(
+    reader: &mut R,
+    deadline: std::time::Instant,
+    mut set_timeout: F,
+) -> Option<Option<String>>
+where
+    R: std::io::Read,
+    F: FnMut(&mut R, std::time::Duration),
+{
     let mut buf = [0u8; 384];
     let mut total = 0usize;
     while total < buf.len() {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        set_timeout(reader, remaining);
         match reader.read(&mut buf[total..]) {
             Ok(0) => break,
             Ok(n) => {
@@ -363,8 +381,12 @@ mod imp {
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    let _ = conn.set_read_timeout(Some(Duration::from_millis(300)));
-                    if let Some(token) = read_activate_message(&mut conn) {
+                    let deadline = std::time::Instant::now() + ACTIVATE_READ_BUDGET;
+                    if let Some(token) =
+                        read_activate_message_with_deadline(&mut conn, deadline, |s, rem| {
+                            let _ = s.set_read_timeout(Some(rem));
+                        })
+                    {
                         activate.trigger_with_token(token);
                         let _ = conn.write_all(b"OK\n");
                         let _ = conn.flush();
@@ -811,10 +833,19 @@ mod tests {
             steps: &steps,
             idx: 0,
         };
+        let mut observed_timeouts = Vec::new();
         assert_eq!(
-            read_activate_message(&mut r),
+            read_activate_message_with_deadline(
+                &mut r,
+                std::time::Instant::now() + ACTIVATE_READ_BUDGET,
+                |_, rem| observed_timeouts.push(rem),
+            ),
             Some(Some("kwin-split-tok".to_string()))
         );
+        assert_eq!(observed_timeouts.len(), 4);
+        assert!(observed_timeouts
+            .iter()
+            .all(|d| *d <= ACTIVATE_READ_BUDGET));
 
         // Legacy newline-less peer hits timeout/EOF and still wakes cleanly.
         let legacy_steps = [
@@ -828,7 +859,30 @@ mod tests {
             steps: &legacy_steps,
             idx: 0,
         };
-        assert_eq!(read_activate_message(&mut legacy), Some(None));
+        assert_eq!(
+            read_activate_message_with_deadline(
+                &mut legacy,
+                std::time::Instant::now() + ACTIVATE_READ_BUDGET,
+                |_, _| {},
+            ),
+            Some(None)
+        );
+
+        // Expired absolute deadline terminates immediately without issuing further reads.
+        let slow_steps = [Ok(b"A".as_slice()), Ok(b"CTIVATE\n".as_slice())];
+        let mut slow = ChunkedReader {
+            steps: &slow_steps,
+            idx: 0,
+        };
+        assert_eq!(
+            read_activate_message_with_deadline(
+                &mut slow,
+                std::time::Instant::now(),
+                |_, _| panic!("must not arm socket timeout after deadline expired"),
+            ),
+            None
+        );
+        assert_eq!(slow.idx, 0);
     }
 
     #[test]

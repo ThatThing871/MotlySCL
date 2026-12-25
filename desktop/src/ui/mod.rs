@@ -1528,10 +1528,14 @@ impl MotlyApp {
         let _ = self.clear_cached_playlist_tracks(self.selected_playlist_id);
     }
 
-    fn park_in_headless_tray_state(&mut self, ctx: &egui::Context) {
+    fn forward_pending_tray_actions(&mut self) {
         if forward_pending_tray_playback_actions(&self.tray_rx, &self.headless.tx) {
             self.explicit_quit = true;
         }
+    }
+
+    fn park_in_headless_tray_state(&mut self, ctx: &egui::Context) {
+        self.forward_pending_tray_actions();
         self.release_idle_ui_resources(ctx);
         if let Some(ref tray) = self.tray {
             tray.hide_now();
@@ -2285,6 +2289,7 @@ impl NativeApp for MotlyApp {
 
     fn on_minimize_to_taskbar(&mut self, ctx: &egui::Context, window: &Window) {
         self.snapshot_normal_window_geometry(window);
+        self.forward_pending_tray_actions();
         if !self.data_purged_clean
             && !self.is_config_read_only()
             && !self.token_pending_persist
@@ -2300,6 +2305,10 @@ impl NativeApp for MotlyApp {
 
     fn on_restore_from_minimize(&mut self) {
         self.restore_visible_ui();
+    }
+
+    fn forward_pending_tray_actions_while_hidden(&mut self) {
+        self.forward_pending_tray_actions();
     }
 
     fn on_headless_tray_sync(&mut self, track: Option<(&str, &str)>, playing: bool) {
