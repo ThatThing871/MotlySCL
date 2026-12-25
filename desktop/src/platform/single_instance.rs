@@ -11,18 +11,22 @@
 //!   and `AllowSetForegroundWindow(pid)` so the running instance raises cleanly above other windows.
 
 use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Wakeup handler triggered when another process asks this instance to raise its window.
-pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+use crate::platform::tray::sanitize_activation_token;
+
+/// Wakeup handler triggered when another process asks this instance to raise its window,
+/// optionally carrying a compositor-issued `XDG_ACTIVATION_TOKEN` (Wayland/X11).
+pub type WakeCallback = Arc<dyn Fn(Option<String>) + Send + Sync>;
 
 /// Shared slot allowing background single-instance IPC to wake the UI event loop once ready,
-/// while buffering an early activation that arrives before the event loop finishes initializing.
+/// while buffering an early activation (and its token) that arrives before the event loop attaches.
 #[derive(Clone, Default)]
 pub struct ActivateSlot {
     callback: Arc<Mutex<Option<WakeCallback>>>,
-    pending: Arc<AtomicBool>,
+    pending: Arc<Mutex<Option<Option<String>>>>,
 }
 
 impl ActivateSlot {
@@ -32,24 +36,54 @@ impl ActivateSlot {
 
     pub fn attach(&self, cb: WakeCallback) {
         *self.callback.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb.clone());
-        if self.pending.swap(false, Ordering::AcqRel) {
-            cb();
+        let queued = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(token) = queued {
+            cb(token);
         }
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn trigger(&self) {
+        self.trigger_with_token(None);
+    }
+
+    pub fn trigger_with_token(&self, token: Option<String>) {
+        let token = sanitize_activation_token(token);
         let cb_opt = self
             .callback
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(cb) = cb_opt {
-            self.pending.store(false, Ordering::Release);
-            cb();
+            *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            cb(token);
         } else {
-            self.pending.store(true, Ordering::Release);
+            *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn encode_activate_message(token: Option<&str>) -> Vec<u8> {
+    match sanitize_activation_token(token.map(str::to_string)) {
+        Some(clean) => format!("ACTIVATE {clean}\n").into_bytes(),
+        None => b"ACTIVATE\n".to_vec(),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn parse_activate_message(raw: &[u8]) -> Option<Option<String>> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let line = text.lines().next()?.trim_end_matches('\r');
+    if line == "ACTIVATE" {
+        return Some(None);
+    }
+    let rest = line.strip_prefix("ACTIVATE ")?;
+    Some(sanitize_activation_token(Some(rest.to_string())))
 }
 
 pub enum InstanceOutcome {
@@ -200,13 +234,27 @@ mod imp {
         ensure_private_runtime_dir(candidate, expected_uid)
     }
 
+    fn current_process_activation_token() -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            sanitize_activation_token(std::env::var("XDG_ACTIVATION_TOKEN").ok())
+                .or_else(|| sanitize_activation_token(std::env::var("DESKTOP_STARTUP_ID").ok()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     fn notify_existing_instance(sock_path: &Path) -> bool {
+        let token = current_process_activation_token();
+        let payload = encode_activate_message(token.as_deref());
         for _ in 0..12 {
             match UnixStream::connect(sock_path) {
                 Ok(mut stream) => {
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
-                    if stream.write_all(b"ACTIVATE\n").is_ok() {
+                    if stream.write_all(&payload).is_ok() {
                         let _ = stream.flush();
                         let mut ack = [0u8; 8];
                         let _ = stream.read(&mut ack);
@@ -289,10 +337,10 @@ mod imp {
                         break;
                     }
                     let _ = conn.set_read_timeout(Some(Duration::from_millis(300)));
-                    let mut buf = [0u8; 32];
+                    let mut buf = [0u8; 384];
                     let n = conn.read(&mut buf).unwrap_or(0);
-                    if n > 0 && buf[..n].starts_with(b"ACTIVATE") {
-                        activate.trigger();
+                    if let Some(token) = parse_activate_message(&buf[..n]) {
+                        activate.trigger_with_token(token);
                         let _ = conn.write_all(b"OK\n");
                         let _ = conn.flush();
                     }
@@ -330,8 +378,7 @@ mod imp {
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
-        WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-        PIPE_WAIT,
+        WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
@@ -409,7 +456,8 @@ mod imp {
             if handle != INVALID_HANDLE_VALUE {
                 unsafe {
                     let mut server_pid: u32 = 0;
-                    if GetNamedPipeServerProcessId(handle, &mut server_pid) != 0 && server_pid != 0 {
+                    if GetNamedPipeServerProcessId(handle, &mut server_pid) != 0 && server_pid != 0
+                    {
                         let _ = AllowSetForegroundWindow(server_pid);
                     }
                     let msg = b"ACTIVATE\n";
@@ -495,7 +543,9 @@ mod imp {
 
         let mutex_handle = unsafe { CreateMutexW(ptr::null(), 0, mutex_w.as_ptr()) };
         if mutex_handle.is_null() {
-            return Err(format!("CreateMutexW failed: {}", unsafe { GetLastError() }));
+            return Err(format!("CreateMutexW failed: {}", unsafe {
+                GetLastError()
+            }));
         }
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             unsafe {
@@ -521,7 +571,9 @@ mod imp {
             unsafe {
                 let _ = CloseHandle(mutex_handle);
             }
-            return Err(format!("CreateNamedPipeW failed: {}", unsafe { GetLastError() }));
+            return Err(format!("CreateNamedPipeW failed: {}", unsafe {
+                GetLastError()
+            }));
         }
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -632,9 +684,9 @@ mod imp {
     }
 }
 
+pub use imp::{acquire_installed_app_mutex, acquire_or_activate_with_key, InstanceGuard};
 #[allow(unused_imports)]
 pub use imp::{acquire_or_activate, InstalledAppMutexGuard};
-pub use imp::{acquire_installed_app_mutex, acquire_or_activate_with_key, InstanceGuard};
 
 #[cfg(test)]
 mod tests {
@@ -653,19 +705,44 @@ mod tests {
     }
 
     #[test]
-    fn activate_slot_buffers_early_wake_until_event_loop_attaches() {
+    fn activate_slot_buffers_early_wake_and_token_until_event_loop_attaches() {
         let slot = ActivateSlot::new();
-        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
 
-        slot.trigger();
-        let hits_cb = hits.clone();
-        slot.attach(Arc::new(move || {
-            hits_cb.fetch_add(1, Ordering::Relaxed);
+        slot.trigger_with_token(Some("kwin-early-1".into()));
+        let seen_cb = seen.clone();
+        slot.attach(Arc::new(move |tok| {
+            seen_cb.lock().unwrap().push(tok);
         }));
-        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Some("kwin-early-1".to_string())]
+        );
 
         slot.trigger();
-        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Some("kwin-early-1".to_string()), None]
+        );
+    }
+
+    #[test]
+    fn activate_ipc_message_round_trips_and_sanitizes_tokens() {
+        assert_eq!(encode_activate_message(None), b"ACTIVATE\n");
+        assert_eq!(parse_activate_message(b"ACTIVATE\n"), Some(None));
+        assert_eq!(parse_activate_message(b"ACTIVATE\r\n"), Some(None));
+
+        let msg = encode_activate_message(Some("kwin-abc-123"));
+        assert_eq!(msg, b"ACTIVATE kwin-abc-123\n");
+        assert_eq!(
+            parse_activate_message(&msg),
+            Some(Some("kwin-abc-123".to_string()))
+        );
+
+        // Control chars / whitespace / oversized tokens degrade safely to `Some(None)` (still wakes).
+        assert_eq!(encode_activate_message(Some("bad\nINJECT")), b"ACTIVATE\n");
+        assert_eq!(parse_activate_message(b"ACTIVATE bad token\n"), Some(None));
+        assert_eq!(parse_activate_message(b"NOPE\n"), None);
     }
 
     #[test]
@@ -679,7 +756,7 @@ mod tests {
         let slot = ActivateSlot::new();
         let woke = Arc::new(AtomicUsize::new(0));
         let woke_cb = woke.clone();
-        slot.attach(Arc::new(move || {
+        slot.attach(Arc::new(move |_token| {
             woke_cb.fetch_add(1, Ordering::Relaxed);
         }));
 

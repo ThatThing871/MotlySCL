@@ -2,17 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 pub mod font_mmap;
+#[cfg(target_os = "macos")]
+pub mod macos_app;
 pub mod runner;
 pub mod secrets;
 pub mod single_instance;
 pub mod tray;
-pub mod window_geometry;
-#[cfg(target_os = "macos")]
-pub mod macos_app;
+pub mod wayland_lifecycle;
 #[cfg(target_os = "windows")]
 pub mod win_frameless;
 #[cfg(target_os = "windows")]
 pub mod win_taskbar;
+pub mod window_geometry;
 
 pub use runner::{run_native_app, HiddenTrimFn, NativeApp, NativeWindowConfig, TraySyncFn};
 pub use single_instance::{

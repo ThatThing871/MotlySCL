@@ -750,7 +750,7 @@ impl MotlyApp {
         }
         let wake_for_raise = wake_tray.clone();
         let raise_window: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            wake_for_raise(crate::platform::tray::TrayWakeIntent::Show);
+            wake_for_raise(crate::platform::tray::TrayWakeIntent::show());
         });
         let media = MediaController::start(
             hwnd_ptr,
@@ -760,7 +760,13 @@ impl MotlyApp {
             raise_window,
         );
         media.set_allow_cover_url(config.artwork_mode != ArtworkMode::Off);
-        let tray = TrayController::init(hwnd_isize, tray_tx, window_hidden.clone(), wake_tray);
+        let tray = TrayController::init(
+            hwnd_isize,
+            tray_tx,
+            window_hidden.clone(),
+            wake_tray,
+            rt.clone(),
+        );
         if let Some(ref t) = tray {
             t.set_language(config.language);
         }
@@ -2228,7 +2234,7 @@ impl NativeApp for MotlyApp {
     }
 
     fn should_close_to_tray(&self) -> bool {
-        self.config.close_to_tray && self.tray.is_some()
+        self.config.close_to_tray && self.tray.as_ref().is_some_and(TrayController::is_available)
     }
 
     fn explicit_quit_requested(&self) -> bool {
@@ -2327,7 +2333,22 @@ impl NativeApp for MotlyApp {
         self.audio.attach_hidden_trim(notify);
     }
 
-    fn on_exit(&mut self, window: &Window) {
+    fn is_miniplayer_active(&self) -> bool {
+        self.miniplayer_mode
+    }
+
+    fn recreate_min_inner_size(&self) -> Option<[f32; 2]> {
+        if !self.miniplayer_mode {
+            return None;
+        }
+        let show_mini_lyrics = self.config.enable_lyrics && self.config.miniplayer_show_lyrics;
+        let (min_sz, _) = self
+            .miniplayer_layout
+            .window_sizes_with_lyrics(show_mini_lyrics);
+        Some([min_sz.x, min_sz.y])
+    }
+
+    fn on_exit(&mut self, window: Option<&Window>) {
         if !self.data_purged_clean && !self.migration_failed_read_only {
             if !self.is_config_read_only() {
                 self.persist_window_geometry_on_exit(window);

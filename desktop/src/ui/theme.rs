@@ -619,6 +619,16 @@ pub fn restore_ui_fonts(ctx: &egui::Context, loaded_mask: u8, prefer_cn: bool) {
     let _ = (ctx, loaded_mask, prefer_cn);
 }
 
+/// Forces `egui` to rebuild `FontsImpl` and emit a full `TextureId::Managed(0)` upload
+/// on the very next pass — required after recreating `egui_glow::Painter` when waking
+/// from Wayland windowless tray sleep so the fresh GL painter never renders missing glyphs.
+pub fn force_reupload_font_atlas(ctx: &egui::Context) {
+    let (script_mask, include_ui_symbols, prefer_cn) = ctx
+        .data(|d| d.get_temp::<(u8, bool, bool)>(egui::Id::new("motly_applied_font_key")))
+        .unwrap_or((0, true, false));
+    force_apply_system_fonts(ctx, script_mask, include_ui_symbols, prefer_cn);
+}
+
 /// RAII guard returned by [`begin_frame_font_atlas_sync`] that records the post-frame
 /// font atlas fill ratio / height so any `epaint::Fonts::begin_pass` auto-recreation on
 /// the next pass (`fill_ratio() > 0.8`) is detected cleanly even without `ctx.set_fonts`.
