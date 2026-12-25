@@ -74,14 +74,23 @@ pub(crate) const fn should_skip_redundant_tray_hide(
 /// Returns `true` when a `Tray -> Show` / Single-Instance activation on Wayland should
 /// recreate the native window (with compositor-issued `XDG_ACTIVATION_TOKEN`).
 ///
-/// Covers both parked windowless tray sessions AND Wayland taskbar-minimized windows
-/// (where `winit 0.30`'s `set_minimized(false)` and `focus_window()` are no-ops).
+/// Covers:
+/// 1. Parked windowless tray sessions (`!has_window_session`),
+/// 2. Wayland taskbar-minimized windows (`minimized_sleep`), and
+/// 3. Live but unfocused Wayland windows receiving a compositor-issued activation token
+///    (because `winit 0.30`'s `focus_window()` is a no-op on Wayland and only
+///    `WindowAttributesExtStartupNotify::with_activation_token` applies the token).
+///
+/// Already-focused live windows never recreate needlessly.
 pub(crate) const fn should_recreate_wayland_window_on_show(
     is_wayland: bool,
     has_window_session: bool,
     minimized_sleep: bool,
+    window_focused: bool,
+    has_activation_token: bool,
 ) -> bool {
-    is_wayland && (!has_window_session || minimized_sleep)
+    is_wayland
+        && (!has_window_session || minimized_sleep || (has_activation_token && !window_focused))
 }
 
 /// Returns `true` when `WindowEvent::Destroyed` belongs to a window intentionally torn
@@ -228,12 +237,29 @@ mod tests {
         assert!(should_skip_redundant_tray_hide(true, false, true, false));
         assert!(!should_skip_redundant_tray_hide(false, false, true, false));
 
-        // Wayland Show recreates when windowless OR minimized, not when already visible.
-        assert!(should_recreate_wayland_window_on_show(true, false, false));
-        assert!(should_recreate_wayland_window_on_show(true, true, true));
-        assert!(!should_recreate_wayland_window_on_show(true, true, false));
-        assert!(!should_recreate_wayland_window_on_show(false, false, false));
-        assert!(!should_recreate_wayland_window_on_show(false, true, true));
+        // Wayland Show recreates when windowless, minimized, or unfocused with a valid token,
+        // but leaves an already-focused (or token-less visible) window untouched.
+        assert!(should_recreate_wayland_window_on_show(
+            true, false, false, false, false
+        ));
+        assert!(should_recreate_wayland_window_on_show(
+            true, true, true, false, false
+        ));
+        assert!(should_recreate_wayland_window_on_show(
+            true, true, false, false, true
+        ));
+        assert!(!should_recreate_wayland_window_on_show(
+            true, true, false, true, true
+        ));
+        assert!(!should_recreate_wayland_window_on_show(
+            true, true, false, false, false
+        ));
+        assert!(!should_recreate_wayland_window_on_show(
+            false, false, false, false, true
+        ));
+        assert!(!should_recreate_wayland_window_on_show(
+            false, true, true, false, true
+        ));
 
         // Destroyed events for parked or stale window IDs must not terminate the event loop.
         let win_a = WindowId::dummy();

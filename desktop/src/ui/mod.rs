@@ -2241,7 +2241,10 @@ impl NativeApp for MotlyApp {
         self.explicit_quit || self.tray.as_ref().is_some_and(|t| t.quit_requested())
     }
 
-    fn on_hide_to_tray(&mut self, ctx: &egui::Context, _window: &Window) {
+    fn on_hide_to_tray(&mut self, ctx: &egui::Context, window: &Window) {
+        // Capture the latest live window size/maximized state before a Wayland
+        // windowless tray teardown drops the native surface.
+        self.snapshot_normal_window_geometry(window);
         if forward_pending_tray_playback_actions(&self.tray_rx, &self.headless.tx) {
             self.explicit_quit = true;
         }
@@ -2346,6 +2349,10 @@ impl NativeApp for MotlyApp {
             .miniplayer_layout
             .window_sizes_with_lyrics(show_mini_lyrics);
         Some([min_sz.x, min_sz.y])
+    }
+
+    fn recreate_normal_inner_size(&self) -> Option<[f32; 2]> {
+        Some(self.prev_window_size)
     }
 
     fn on_exit(&mut self, window: Option<&Window>) {

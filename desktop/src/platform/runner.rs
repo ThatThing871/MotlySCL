@@ -194,6 +194,11 @@ pub trait NativeApp {
     fn recreate_min_inner_size(&self) -> Option<[f32; 2]> {
         None
     }
+    /// Preferred unmaximized logical window size to apply when recreating a normal
+    /// (non-miniplayer) Wayland window from tray.
+    fn recreate_normal_inner_size(&self) -> Option<[f32; 2]> {
+        None
+    }
     fn on_exit(&mut self, window: Option<&Window>);
 }
 
@@ -902,6 +907,7 @@ struct ActiveRunner {
     window_cfg: NativeWindowConfig,
     base_decorations: bool,
     base_min_inner_size: [f32; 2],
+    miniplayer_inner_size: Option<[f32; 2]>,
     egui_ctx: egui::Context,
     app: Box<dyn NativeApp>,
     pending_textures_delta: egui::TexturesDelta,
@@ -997,13 +1003,12 @@ impl MotlyRunner {
         false
     }
 
-    fn tear_down_window_session(st: &mut ActiveRunner) {
-        let Some(mut sess) = st.session.take() else {
-            return;
-        };
+    fn tear_down_window_session(st: &mut ActiveRunner) -> Option<[f32; 2]> {
+        let mut sess = st.session.take()?;
         let scale = sess.gl_state.window.scale_factor().max(1.0) as f32;
         let inner = sess.gl_state.window.inner_size();
         let miniplayer = st.app.is_miniplayer_active();
+        let mut captured_normal_size = None;
         if inner.width > 0 && inner.height > 0 {
             let logical = [inner.width as f32 / scale, inner.height as f32 / scale];
             if miniplayer {
@@ -1012,11 +1017,12 @@ impl MotlyRunner {
                     && logical[0] >= 120.0
                     && logical[1] >= 48.0
                 {
-                    st.window_cfg.inner_size = logical;
+                    st.miniplayer_inner_size = Some(logical);
                 }
             } else if !st.is_maximized {
                 if let Some(sz) = crate::platform::window_geometry::sanitize_window_size(logical) {
                     st.window_cfg.inner_size = sz;
+                    captured_normal_size = Some(sz);
                 }
             }
         }
@@ -1032,6 +1038,7 @@ impl MotlyRunner {
         sess.gl_state.release_context();
         drop(sess);
         st.pending_textures_delta = egui::TexturesDelta::default();
+        captured_normal_size
     }
 
     fn shutdown_once(st: &mut ActiveRunner) {
@@ -1288,25 +1295,39 @@ impl MotlyRunner {
         event_loop: &ActiveEventLoop,
         activation_token: Option<String>,
     ) -> bool {
-        if st.session.is_some() {
+        let live_normal_size = if st.session.is_some() {
             let _ = Self::drain_egui_sleep_pass(st);
-            Self::tear_down_window_session(st);
-        }
-        let miniplayer = st.app.is_miniplayer_active();
-        if miniplayer {
-            st.window_cfg.decorations = false;
-            st.window_cfg.maximized = false;
-            st.window_cfg.min_inner_size =
-                st.app.recreate_min_inner_size().unwrap_or([260.0, 72.0]);
+            Self::tear_down_window_session(st)
         } else {
-            st.window_cfg.decorations = st.base_decorations;
-            st.window_cfg.maximized = st.is_maximized;
-            st.window_cfg.min_inner_size = st.base_min_inner_size;
-        }
+            None
+        };
+        let miniplayer = st.app.is_miniplayer_active();
+        let create_cfg = if miniplayer {
+            let min_inner_size = st.app.recreate_min_inner_size().unwrap_or([260.0, 72.0]);
+            NativeWindowConfig {
+                title: st.window_cfg.title.clone(),
+                inner_size: st.miniplayer_inner_size.unwrap_or(min_inner_size),
+                min_inner_size,
+                maximized: false,
+                decorations: false,
+                icon_rgba: None,
+            }
+        } else {
+            NativeWindowConfig {
+                title: st.window_cfg.title.clone(),
+                inner_size: live_normal_size
+                    .or_else(|| st.app.recreate_normal_inner_size())
+                    .unwrap_or(st.window_cfg.inner_size),
+                min_inner_size: st.base_min_inner_size,
+                maximized: st.is_maximized,
+                decorations: st.base_decorations,
+                icon_rgba: None,
+            }
+        };
         let gl_state = match GlState::recreate_from_config(
             event_loop,
             &st.gl_config,
-            &st.window_cfg,
+            &create_cfg,
             miniplayer,
             activation_token,
         ) {
@@ -1454,10 +1475,16 @@ impl MotlyRunner {
         event_loop: &ActiveEventLoop,
         activation_token: Option<String>,
     ) {
+        let window_focused = st
+            .session
+            .as_ref()
+            .is_some_and(|s| s.gl_state.window.has_focus());
         if should_recreate_wayland_window_on_show(
             st.is_wayland,
             st.session.is_some(),
             st.minimized_sleep,
+            window_focused,
+            activation_token.is_some(),
         ) {
             let _ = Self::recreate_window_session(st, hidden, event_loop, activation_token);
             return;
@@ -2055,6 +2082,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             is_wayland,
             base_decorations: self.cfg.decorations,
             base_min_inner_size: self.cfg.min_inner_size,
+            miniplayer_inner_size: None,
             window_cfg,
             egui_ctx,
             app,

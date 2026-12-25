@@ -5,8 +5,8 @@
 //! shared Tokio runtime (zero extra OS threads, zero UI-thread D-Bus blocking, live
 //! `StatusNotifierWatcher` readiness, and native Wayland `ProvideXdgActivationToken`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
@@ -44,6 +44,8 @@ impl Default for DesiredTrayState {
     }
 }
 
+const NO_PENDING_RECONNECT_EPOCH: u64 = u64::MAX;
+
 struct MotlyKsniTray {
     icon: Icon,
     lang: Language,
@@ -54,10 +56,35 @@ struct MotlyKsniTray {
     minimized: Arc<AtomicBool>,
     quit_flag: Arc<AtomicBool>,
     available: Arc<AtomicBool>,
+    offline_epoch: Arc<AtomicU64>,
+    pending_reconnect_epoch: Arc<AtomicU64>,
+    handle_slot: Arc<OnceLock<Handle<Self>>>,
+    rt: tokio::runtime::Handle,
     debounce: RestoreDebounce,
     action_tx: Sender<TrayAction>,
     bg_tx: Arc<Mutex<Option<Sender<BgAction>>>>,
     wake: TrayWakeFn,
+}
+
+fn spawn_reconnect_confirm(
+    rt: &tokio::runtime::Handle,
+    handle: Handle<MotlyKsniTray>,
+    available: Arc<AtomicBool>,
+    offline_epoch: Arc<AtomicU64>,
+    expected_epoch: u64,
+) {
+    // `ksni::service::run` holds `state.lock().await` across `watcher_online()`,
+    // `register_status_notifier_item().await`, and any failure `watcher_offline()`.
+    // Waiting on `handle.update(|_| {}).await` therefore acts as an exact barrier:
+    // if `offline_epoch` stayed unchanged once the lock is released, re-registration
+    // genuinely succeeded and `is_available()` can safely re-enable close-to-tray.
+    rt.spawn(async move {
+        if handle.update(|_| {}).await.is_some()
+            && offline_epoch.load(Ordering::Acquire) == expected_epoch
+        {
+            available.store(true, Ordering::Release);
+        }
+    });
 }
 
 impl MotlyKsniTray {
@@ -194,10 +221,38 @@ impl Tray for MotlyKsniTray {
     }
 
     fn watcher_online(&self) {
-        self.available.store(true, Ordering::Release);
+        let epoch = self.offline_epoch.load(Ordering::SeqCst);
+        if let Some(handle) = self.handle_slot.get() {
+            spawn_reconnect_confirm(
+                &self.rt,
+                handle.clone(),
+                self.available.clone(),
+                self.offline_epoch.clone(),
+                epoch,
+            );
+            return;
+        }
+        self.pending_reconnect_epoch.store(epoch, Ordering::SeqCst);
+        if let Some(handle) = self.handle_slot.get() {
+            let pending = self
+                .pending_reconnect_epoch
+                .swap(NO_PENDING_RECONNECT_EPOCH, Ordering::SeqCst);
+            if pending != NO_PENDING_RECONNECT_EPOCH {
+                spawn_reconnect_confirm(
+                    &self.rt,
+                    handle.clone(),
+                    self.available.clone(),
+                    self.offline_epoch.clone(),
+                    pending,
+                );
+            }
+        }
     }
 
     fn watcher_offline(&self, _reason: OfflineReason) -> bool {
+        self.offline_epoch.fetch_add(1, Ordering::SeqCst);
+        self.pending_reconnect_epoch
+            .store(NO_PENDING_RECONNECT_EPOCH, Ordering::SeqCst);
         self.available.store(false, Ordering::Release);
         true
     }
@@ -233,7 +288,12 @@ impl TrayController {
 
         let minimized = Arc::new(AtomicBool::new(false));
         let quit_flag = Arc::new(AtomicBool::new(false));
-        let available = Arc::new(AtomicBool::new(false));
+        // Pre-initialize `available = true` BEFORE `spawn()` starts the service task so an
+        // early `watcher_offline` callback racing with `spawn()` return is never overwritten.
+        let available = Arc::new(AtomicBool::new(true));
+        let offline_epoch = Arc::new(AtomicU64::new(0));
+        let pending_reconnect_epoch = Arc::new(AtomicU64::new(NO_PENDING_RECONNECT_EPOCH));
+        let handle_slot = Arc::new(OnceLock::new());
         let bg_tx: Arc<Mutex<Option<Sender<BgAction>>>> = Arc::new(Mutex::new(None));
 
         let tray = MotlyKsniTray {
@@ -246,6 +306,10 @@ impl TrayController {
             minimized: minimized.clone(),
             quit_flag: quit_flag.clone(),
             available: available.clone(),
+            offline_epoch: offline_epoch.clone(),
+            pending_reconnect_epoch: pending_reconnect_epoch.clone(),
+            handle_slot: handle_slot.clone(),
+            rt: rt.clone(),
             debounce: RestoreDebounce::new(),
             action_tx,
             bg_tx: bg_tx.clone(),
@@ -273,7 +337,17 @@ impl TrayController {
                 return None;
             }
         };
-        available.store(true, Ordering::Release);
+        let _ = handle_slot.set(handle.clone());
+        let pending = pending_reconnect_epoch.swap(NO_PENDING_RECONNECT_EPOCH, Ordering::SeqCst);
+        if pending != NO_PENDING_RECONNECT_EPOCH {
+            spawn_reconnect_confirm(
+                &rt,
+                handle.clone(),
+                available.clone(),
+                offline_epoch,
+                pending,
+            );
+        }
 
         Some(Self {
             handle,
@@ -401,7 +475,8 @@ impl TrayController {
 impl Drop for TrayController {
     fn drop(&mut self) {
         self.available.store(false, Ordering::Release);
-        // Fire-and-forget D-Bus shutdown so quitting never stalls on a slow desktop watcher.
-        let _ = self.handle.shutdown();
+        // Fire-and-forget D-Bus shutdown (`Handle::shutdown()` enqueues the stop signal
+        // synchronously before returning the awaiter) so quitting never stalls on D-Bus.
+        drop(self.handle.shutdown());
     }
 }

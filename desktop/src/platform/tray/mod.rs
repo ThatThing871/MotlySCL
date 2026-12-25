@@ -135,7 +135,7 @@ pub(super) fn decode_tray_icon_rgba(px: u32) -> Option<Vec<u8>> {
 
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn rgba_to_argb_network_order(rgba: &mut [u8]) {
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.rotate_right(1);
     }
 }
