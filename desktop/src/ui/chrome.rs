@@ -4,19 +4,20 @@
 //! Window backdrop painting and transient foreground toast rendering for [`MotlyApp`].
 
 use super::*;
-use crate::config::{AccentMode, ThemePreset};
+use crate::config::ThemePreset;
 
 const TOAST_LIFETIME_SECS: f64 = 4.0;
 
 /// Returns the ambient color-flow speed multiplier for the current backdrop style and view.
-/// - `Kawarp`: full fluid motion everywhere (`1.0`).
-/// - `AmbientGlow`: gentle living motion inside Now Playing (`0.72`), static glow in Library (`0.0`).
+/// - `Kawarp`: strictly static (`0.0` / `0 Hz` GPU) in Library, full fluid warp (`1.0`) in Now Playing.
+/// - `AmbientGlow` (Studio Mesh): strictly static (`0.0`) in Library, gentle drift (`0.72`) in Now Playing.
 /// - `StaticCover` / `SolidDark` / `Oled`: strictly static (`0.0`) to respect reduced-motion preferences.
 pub(super) fn living_backdrop_motion_scale(style: BackdropStyle, in_now_playing: bool) -> f64 {
     match style {
-        BackdropStyle::Kawarp => 1.0,
+        BackdropStyle::Kawarp if in_now_playing => 1.0,
         BackdropStyle::AmbientGlow if in_now_playing => 0.72,
-        BackdropStyle::AmbientGlow
+        BackdropStyle::Kawarp
+        | BackdropStyle::AmbientGlow
         | BackdropStyle::StaticCover
         | BackdropStyle::SolidDark
         | BackdropStyle::Oled => 0.0,
@@ -61,9 +62,7 @@ impl MotlyApp {
         let in_now_playing = now_playing_t > 0.01 && !self.miniplayer_mode;
         let motion_scale =
             living_backdrop_motion_scale(self.config.backdrop_style, in_now_playing);
-        let animated = motion_scale > 0.0
-            && is_playing
-            && (window_focused || self.lyrics_smooth_pacing);
+        let animated = motion_scale > 0.0 && is_playing && window_focused;
         if animated {
             self.bg_time += dt * motion_scale;
         }
@@ -83,54 +82,97 @@ impl MotlyApp {
             0.0_f32
         };
 
-        // Apple Music Hybrid Living Mesh GLSL (4 KB 32x32 cover texture + 3 palette uniforms,
-        // 0 FBOs) strictly inside Now Playing (Cover Focus, Lyrics, Queue). Once fully open
-        // (`now_playing_t >= 0.99`), release the 12 KB CPU DynamicBackdrop texture for net -4 KB RAM!
-        let use_ambient_gl = in_now_playing
-            && self.config.backdrop_style != BackdropStyle::Oled
-            && crate::ui::ambient_gl::is_supported();
+        // Ensure the active track's single-slot 64x64 Linear-Light cover is available even
+        // when playing a track whose thumbnail was already cached from a scrolling list.
+        let wants_cover_backdrop = matches!(
+            self.config.backdrop_style,
+            BackdropStyle::Kawarp | BackdropStyle::StaticCover
+        ) || (in_now_playing && self.config.backdrop_style == BackdropStyle::SolidDark);
+        if wants_cover_backdrop {
+            if let Some(url) = current_art_url {
+                self.artwork.ensure_active_ambient(ctx, url);
+            }
+        }
+
+        // Unified 1-pass Vertex-Grid 64x64 Kawarp / Studio Mesh GLSL (0 offscreen FBOs, ~80 KB VRAM):
+        // - Library (`now_playing_t == 0`): 0 Hz static with gentle `page_dim` (or Pearl Light wash).
+        // - Now Playing (`now_playing_t > 0`): fluid Simplex warp with deeper cinema saturation & `p90` dim.
+        let gpu_backdrop_style = match self.config.backdrop_style {
+            BackdropStyle::Kawarp | BackdropStyle::StaticCover => Some(false),
+            BackdropStyle::AmbientGlow => Some(true),
+            BackdropStyle::SolidDark if in_now_playing => Some(false),
+            BackdropStyle::SolidDark | BackdropStyle::Oled => None,
+        };
         let ambient_motion_time = if motion_scale > 0.0 {
             self.bg_time
         } else {
             0.0
         };
 
-        if use_ambient_gl && now_playing_t >= 0.99 {
-            let active_cover = self.artwork.ambient_cover_for(current_art_url);
-            if let Some(amb_fading) = crate::ui::ambient_gl::paint_now_playing_ambient(
-                &bg_painter,
-                screen,
-                active_cover,
-                palette,
-                ambient_motion_time,
-                now,
-                brightness,
-                1.0,
-                lyrics_focus,
-            ) {
-                self.backdrop.release_texture();
-                return amb_fading;
+        if let Some(use_studio_mesh) = gpu_backdrop_style {
+            if crate::ui::ambient_gl::is_supported() {
+                let np_k = if self.miniplayer_mode {
+                    0.0_f32
+                } else {
+                    now_playing_t.clamp(0.0, 1.0)
+                };
+                // SolidDark uses solid canvas in Library and fades Kawarp cleanly in on Now Playing.
+                let overlay_alpha = if self.config.backdrop_style == BackdropStyle::SolidDark {
+                    bg_painter.rect_filled(screen, 0.0, crate::ui::theme::ui_bg_base());
+                    np_k
+                } else {
+                    1.0
+                };
+                let is_still = matches!(
+                    self.config.backdrop_style,
+                    BackdropStyle::StaticCover | BackdropStyle::SolidDark
+                ) || np_k <= 0.01;
+                let intensity = if is_still {
+                    0.0
+                } else if use_studio_mesh {
+                    0.28 * np_k
+                } else {
+                    0.38 * np_k
+                };
+                let np_dim = if lyrics_focus > 0.5 { 0.72 } else { 0.80 };
+                let page_dim = if use_studio_mesh { 0.48 } else { 0.46 };
+                let base_dim = (page_dim + (np_dim - page_dim) * np_k) * brightness;
+                let np_target_light = if lyrics_focus > 0.5 { 0.36 } else { 0.44 };
+                let target_light = 0.28 + (np_target_light - 0.28) * np_k;
+                let active_cover = if use_studio_mesh {
+                    None
+                } else {
+                    self.artwork.ambient_cover_for(current_art_url)
+                };
+                if let Some(amb_fading) = crate::ui::ambient_gl::paint_ambient_backdrop(
+                    &bg_painter,
+                    screen,
+                    crate::ui::ambient_gl::AmbientBackdropParams {
+                        active_cover,
+                        palette,
+                        use_studio_mesh,
+                        motion_time: ambient_motion_time,
+                        now,
+                        intensity,
+                        base_dim,
+                        target_light,
+                        user_brightness: brightness,
+                        saturation: 1.20 + 0.14 * np_k,
+                        contrast: 1.03 + 0.05 * np_k,
+                        scale: 1.18 + 0.08 * np_k,
+                        alpha: overlay_alpha,
+                        light_blend,
+                        lyrics_focus,
+                    },
+                ) {
+                    self.backdrop.release_texture();
+                    return amb_fading;
+                }
             }
         }
 
-        let base_transitioning = match self.config.backdrop_style {
-            BackdropStyle::Kawarp | BackdropStyle::StaticCover => self.backdrop.paint(
-                ctx,
-                &bg_painter,
-                screen,
-                palette,
-                ambient_motion_time,
-                dt,
-                now,
-                animated,
-                self.lyrics_smooth_pacing,
-                brightness,
-                now_playing_t,
-                light_blend,
-            ),
-            BackdropStyle::AmbientGlow | BackdropStyle::SolidDark
-                if now_playing_t > 0.35 && !use_ambient_gl =>
-            {
+        match self.config.backdrop_style {
+            BackdropStyle::Kawarp | BackdropStyle::StaticCover | BackdropStyle::AmbientGlow => {
                 self.backdrop.paint(
                     ctx,
                     &bg_painter,
@@ -143,21 +185,23 @@ impl MotlyApp {
                     animated && self.lyrics_smooth_pacing,
                     brightness,
                     now_playing_t,
-                    0.0,
+                    light_blend,
                 )
             }
-            BackdropStyle::AmbientGlow => {
-                self.backdrop.release_texture();
-                let glow_accent = if self.config.theme_preset == ThemePreset::DeezerDark
-                    && self.config.accent_mode == AccentMode::Dynamic
-                {
-                    egui::Color32::from_rgb(162, 56, 255)
-                } else {
-                    self.accent_color
-                };
-                ambient_backdrop(&bg_painter, screen, glow_accent, brightness);
-                false
-            }
+            BackdropStyle::SolidDark if now_playing_t > 0.35 => self.backdrop.paint(
+                ctx,
+                &bg_painter,
+                screen,
+                palette,
+                ambient_motion_time,
+                dt,
+                now,
+                false,
+                false,
+                brightness,
+                now_playing_t,
+                0.0,
+            ),
             BackdropStyle::SolidDark => {
                 self.backdrop.release_texture();
                 bg_painter.rect_filled(screen, 0.0, crate::ui::theme::ui_bg_base());
@@ -168,26 +212,7 @@ impl MotlyApp {
                 bg_painter.rect_filled(screen, 0.0, egui::Color32::BLACK);
                 false
             }
-        };
-
-        if use_ambient_gl {
-            let active_cover = self.artwork.ambient_cover_for(current_art_url);
-            if let Some(amb_fading) = crate::ui::ambient_gl::paint_now_playing_ambient(
-                &bg_painter,
-                screen,
-                active_cover,
-                palette,
-                ambient_motion_time,
-                now,
-                brightness,
-                now_playing_t,
-                lyrics_focus,
-            ) {
-                return base_transitioning || amb_fading;
-            }
         }
-
-        base_transitioning
     }
 
     pub(super) fn render_toast(&mut self, ctx: &egui::Context, now: f64) -> bool {
@@ -281,11 +306,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn living_backdrop_motion_scale_animates_ambient_glow_only_in_now_playing_and_keeps_static_cover_still() {
-        assert!((living_backdrop_motion_scale(BackdropStyle::Kawarp, false) - 1.0).abs() < 1e-6);
+    fn living_backdrop_motion_scale_keeps_library_at_0hz_and_animates_only_in_now_playing() {
+        // Library always stays at 0 Hz (static unified Kawarp/Studio Mesh) to protect GPU & battery.
+        assert!(living_backdrop_motion_scale(BackdropStyle::Kawarp, false).abs() < 1e-6);
         assert!((living_backdrop_motion_scale(BackdropStyle::Kawarp, true) - 1.0).abs() < 1e-6);
 
-        // AmbientGlow stays static in Library (0% extra CPU) and glides gently inside Now Playing.
+        // AmbientGlow (Studio Mesh) stays static in Library and glides gently inside Now Playing.
         assert!(living_backdrop_motion_scale(BackdropStyle::AmbientGlow, false).abs() < 1e-6);
         let np_glow = living_backdrop_motion_scale(BackdropStyle::AmbientGlow, true);
         assert!(np_glow > 0.5 && np_glow < 1.0);

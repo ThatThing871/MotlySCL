@@ -230,6 +230,15 @@ pub fn resolve_active_lyric_pair(
     })
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LyricsLookupOptions {
+    pub enable_lyricsplus: bool,
+    pub lyricsplus_mirror: Option<String>,
+    pub cache_dir: Option<PathBuf>,
+    pub bypass_negative_cache: bool,
+    pub write_epoch: Option<(Arc<AtomicU64>, u64)>,
+}
+
 #[cfg(test)]
 mod snippet_tests {
     use super::*;
@@ -336,13 +345,4 @@ mod snippet_tests {
         };
         assert!(resolve_active_lyric_pair(&inst, 1.0, 0.0).is_none());
     }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct LyricsLookupOptions {
-    pub enable_lyricsplus: bool,
-    pub lyricsplus_mirror: Option<String>,
-    pub cache_dir: Option<PathBuf>,
-    pub bypass_negative_cache: bool,
-    pub write_epoch: Option<(Arc<AtomicU64>, u64)>,
 }

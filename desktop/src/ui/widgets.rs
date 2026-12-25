@@ -156,17 +156,6 @@ pub(crate) fn query_track_progress(track_id: u64) -> Option<(f32, bool)> {
     })
 }
 
-pub fn vgradient(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), top);
-    mesh.colored_vertex(rect.right_top(), top);
-    mesh.colored_vertex(rect.left_bottom(), bottom);
-    mesh.colored_vertex(rect.right_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
-    painter.add(Shape::mesh(mesh));
-}
-
 pub fn soft_shadow(painter: &Painter, rect: Rect, radius: f32, blur: f32, alpha: f32) {
     if alpha <= 0.005 {
         return;
@@ -809,58 +798,6 @@ pub fn card_divider(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, glass(0.07));
     ui.add_space(6.0);
-}
-
-fn radial_glow(painter: &Painter, center: Pos2, rx: f32, ry: f32, color: Color32) {
-    const STEPS: usize = 36;
-    const RINGS: [(f32, f32); 4] = [(0.0, 1.0), (0.36, 0.56), (0.72, 0.16), (1.0, 0.0)];
-    let mut mesh = Mesh::default();
-    for &(t, a) in &RINGS {
-        for i in 0..STEPS {
-            let (s, c) = (i as f32 / STEPS as f32 * std::f32::consts::TAU).sin_cos();
-            mesh.colored_vertex(center + vec2(c * rx, s * ry) * t, color.gamma_multiply(a));
-        }
-    }
-    let at = |ring: usize, i: usize| (ring * STEPS + i % STEPS) as u32;
-    for ring in 0..RINGS.len() - 1 {
-        for i in 0..STEPS {
-            mesh.add_triangle(at(ring, i), at(ring, i + 1), at(ring + 1, i));
-            mesh.add_triangle(at(ring, i + 1), at(ring + 1, i + 1), at(ring + 1, i));
-        }
-    }
-    painter.add(mesh);
-}
-
-pub fn ambient_backdrop(painter: &Painter, screen: Rect, accent: Color32, brightness: f32) {
-    let b = brightness.clamp(0.4, 1.6);
-    let light = crate::ui::theme::is_light_theme();
-    painter.rect_filled(screen, 0.0, crate::ui::theme::ui_bg_base());
-    let g1_alpha = if light { (0.14 * b).min(0.24) } else { (0.24 * b).min(0.48) };
-    let g2_alpha = if light { (0.10 * b).min(0.18) } else { (0.16 * b).min(0.36) };
-    radial_glow(
-        painter,
-        pos2(
-            screen.left() + screen.width() * 0.20,
-            screen.top() + screen.height() * 0.16,
-        ),
-        screen.width() * 0.52,
-        screen.height() * 0.56,
-        with_alpha(accent, g1_alpha),
-    );
-    let secondary = lerp_color(accent, Color32::from_rgb(76, 86, 200), 0.58);
-    radial_glow(
-        painter,
-        pos2(
-            screen.left() + screen.width() * 0.84,
-            screen.top() + screen.height() * 0.78,
-        ),
-        screen.width() * 0.44,
-        screen.height() * 0.48,
-        with_alpha(secondary, g2_alpha),
-    );
-    if !light {
-        vgradient(painter, screen, shade(0.06), shade(0.42));
-    }
 }
 
 const ARTWORK_VIEWPORT_BUFFER_Y: f32 = 360.0;

@@ -301,9 +301,11 @@ impl GlassSurfaceSpec {
         } else {
             match variant {
                 // High-clarity convex glass lens floating over scrolling album covers & tracks.
-                GlassVariant::ClearCapsule => (26.0, 0.26, 0.13, 1.30, 0.26, 0.019, 2.6, 1.20),
+                // Zero dimming on dark/mid backdrops (bg_luma <= 0.36); smoothly ramps a dark
+                // obsidian veil up to 0.58 over bright white media to keep white icons >= 4.5:1.
+                GlassVariant::ClearCapsule => (26.0, 0.26, 0.13, 1.30, 0.58, 0.019, 2.6, 1.20),
                 // True molten-crystal Liquid Glass matching Player Bar optics for Sidebar & Queue.
-                GlassVariant::RegularPanel => (24.0, 0.34, 0.17, 1.34, 0.32, 0.016, 2.4, 1.20),
+                GlassVariant::RegularPanel => (24.0, 0.34, 0.17, 1.34, 0.62, 0.016, 2.4, 1.20),
             }
         };
 
@@ -1271,15 +1273,17 @@ void main() {
     glass_rgb = clamp(mix(vec3(lum), glass_rgb, u_optics.x), 0.0, 1.0);
     vec3 scurve = glass_rgb * glass_rgb * (3.0 - 2.0 * glass_rgb);
     glass_rgb = mix(glass_rgb, scurve, 0.16);
-    glass_rgb = mix(glass_rgb, vec3(1.0), 0.025);
-
-    // Adaptive luminance protection: dark glass gently dims over very bright art;
-    // light pearl glass stays bright & crisp while keeping colorful covers visible underneath.
     float is_light = u_misc.z;
+    // Keep Pearl Light luminous while removing milky white wash on Dark Mode glass.
+    glass_rgb = mix(glass_rgb, vec3(1.0), 0.025 * is_light);
+
+    // Adaptive luminance protection: dark glass stays crystal-clear over dark/mid backdrops
+    // (bg_luma <= 0.36) and smoothly blends a dark obsidian veil over bright media so white
+    // icons and text maintain >= 4.5:1 WCAG AA contrast even over pure white artwork.
     float bg_luma = dot(blur_rgb, vec3(0.2126, 0.7152, 0.0722));
-    float adaptive_dim = smoothstep(0.48, 0.92, bg_luma) * u_optics.y;
-    float eff_tint = clamp(u_tint.a + adaptive_dim, 0.06, 0.76);
-    vec3 tinted = mix(glass_rgb, u_tint.rgb, eff_tint);
+    vec3 tinted = mix(glass_rgb, u_tint.rgb, clamp(u_tint.a, 0.06, 0.72));
+    float dark_scrim = smoothstep(0.36, 0.85, bg_luma) * u_optics.y * (1.0 - is_light);
+    tinted = mix(tinted, vec3(0.055, 0.058, 0.085), clamp(dark_scrim, 0.0, 0.68));
 
     // Subtle vertical dome lighting gradient (OpenGL Y is UP: ny = 1 at top, 0 at bottom).
     float ny = clamp((p.y + half_size.y) / max(u_rect_px.w, 1.0), 0.0, 1.0);
@@ -1392,6 +1396,14 @@ mod tests {
         assert!(clear.tint_strength < regular.tint_strength);
         assert!(clear.refraction_pts > regular.refraction_pts);
         assert!(clear.magnify > regular.magnify);
+        assert!(clear.adaptive_dim >= 0.55 && regular.adaptive_dim >= 0.60);
+    }
+
+    #[test]
+    fn dark_glass_keeps_micro_frost_and_gates_white_wash_to_light_mode_only() {
+        assert!(GLASS_FRAG_BODY.contains("vec3 soft_sharp = sample_micro_soft(refract_uv"));
+        assert!(GLASS_FRAG_BODY.contains("0.025 * is_light"));
+        assert!(!GLASS_FRAG_BODY.contains("vec3(1.0), 0.025)"));
     }
 
     #[test]

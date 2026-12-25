@@ -345,11 +345,13 @@ mod tests {
             dominant: Color32::from_rgb(220, 60, 40),
             secondary: Color32::from_rgb(40, 140, 230),
             tertiary: Color32::from_rgb(160, 70, 220),
+            is_neutral: false,
         };
         let pal_b = ArtworkPalette {
             dominant: Color32::from_rgb(30, 190, 130),
             secondary: Color32::from_rgb(240, 180, 45),
             tertiary: Color32::from_rgb(80, 95, 220),
+            is_neutral: false,
         };
 
         // Advance while playing to a non-zero motion phase, then pause mid-crossfade.

@@ -1,6 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Motlysuana and MotlySCL contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
+mod ambient_color;
+
+use ambient_color::build_ambient_cover_64;
+pub use ambient_color::{
+    build_studio_mesh_64, compute_readable_dim, AmbientCover64, AMBIENT_RGBA_LEN, AMBIENT_TEX_SIDE,
+};
+
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -36,12 +43,14 @@ fn mode_allows_fetch(mode_u8: u8, is_hero: bool) -> bool {
     }
 }
 
-/// Three perceptually distinct cover-art colors extracted via k-means (ported from `soundcloud_mod`).
+/// Three harmonious cover-art colors extracted via 12-sector Hue-Buckets, plus a neutral
+/// flag so B&W/monochrome covers never acquire invented colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArtworkPalette {
     pub dominant: Color32,
     pub secondary: Color32,
     pub tertiary: Color32,
+    pub is_neutral: bool,
 }
 
 impl ArtworkPalette {
@@ -51,6 +60,18 @@ impl ArtworkPalette {
             dominant: Color32::from_rgb(255, 95, 22),
             secondary: Color32::from_rgb(99, 102, 241),
             tertiary: Color32::from_rgb(236, 72, 153),
+            is_neutral: false,
+        }
+    }
+
+    /// Velvety neutral obsidian/graphite palette for near-black and monochrome dark covers.
+    /// Every shade stays strictly `<= 10%` HSV saturation (well under the `16%` neutral ceiling).
+    pub const fn neutral_dark() -> Self {
+        Self {
+            dominant: Color32::from_rgb(30, 31, 33),
+            secondary: Color32::from_rgb(44, 45, 48),
+            tertiary: Color32::from_rgb(20, 21, 22),
+            is_neutral: true,
         }
     }
 }
@@ -63,7 +84,7 @@ struct LoadedArtwork {
     image: Option<ColorImage>,
     accent: Option<Color32>,
     palette: Option<ArtworkPalette>,
-    ambient_32: Option<Arc<[u8; crate::ui::ambient_gl::AMBIENT_RGBA_LEN]>>,
+    ambient_64: Option<Arc<AmbientCover64>>,
 }
 
 struct CachedThumb {
@@ -85,9 +106,12 @@ pub struct ArtworkCache {
     accents: lru::LruCache<String, Color32>,
     palettes: lru::LruCache<String, ArtworkPalette>,
     hero: Option<(String, TextureHandle)>,
-    /// Single-slot `32×32` pre-blurred cover (`4 KB`) strictly for the active track's
-    /// Apple Music Living Light GLSL backdrop in Now Playing (zero per-row LRU growth).
-    active_ambient: Option<(String, Arc<[u8; crate::ui::ambient_gl::AMBIENT_RGBA_LEN]>)>,
+    /// Single-slot `64×64` Linear-Light pre-blurred cover (`16 KB`) for the active track's
+    /// unified Kawarp backdrop across Library & Now Playing (zero per-row LRU growth).
+    active_ambient: Option<(String, Arc<AmbientCover64>)>,
+    /// Tracks the latest requested compact URL for `active_ambient` so out-of-order thumbnail
+    /// completions never overwrite a newer track's or hero's backdrop cover.
+    desired_ambient_compact: Option<String>,
     hero_inflight: Option<String>,
     inflight: HashSet<String>,
     failed: HashMap<String, Instant>,
@@ -122,6 +146,7 @@ impl ArtworkCache {
             palettes: lru::LruCache::new(NonZeroUsize::new(MAX_PALETTE_CACHE).unwrap()),
             hero: None,
             active_ambient: None,
+            desired_ambient_compact: None,
             hero_inflight: None,
             inflight: HashSet::new(),
             failed: HashMap::new(),
@@ -238,6 +263,7 @@ impl ArtworkCache {
             ArtworkMode::NowPlayingOnly => {
                 self.fetch_gen.fetch_add(1, Ordering::AcqRel);
                 self.textures.clear();
+                self.desired_ambient_compact = None;
                 self.inflight.clear();
                 self.inflight.shrink_to_fit();
             }
@@ -251,17 +277,16 @@ impl ArtworkCache {
         }
     }
 
-    /// Drops the `320×320` Now Playing hero texture and the shared single-slot `32×32`
-    /// ambient cover seed (used exclusively by Now Playing's Living Light shader) when the
-    /// Now Playing sheet closes. Returns `true` if a resident hero/ambient resource was freed.
+    /// Drops the `320×320` Now Playing hero texture (`~400 KB`) when the Now Playing sheet
+    /// closes while keeping the tiny single-slot `16 KB` `active_ambient` cover alive for
+    /// Library's unified static Kawarp backdrop (freed to `0 B` in [`Self::release_gpu_textures`]).
     pub fn release_hero(&mut self) -> bool {
         let had_hero = self.hero.take().is_some();
-        let had_ambient = self.active_ambient.take().is_some();
         if had_hero || self.hero_inflight.is_some() {
             self.hero_gen.fetch_add(1, Ordering::AcqRel);
             self.hero_inflight = None;
         }
-        had_hero || had_ambient
+        had_hero
     }
 
     /// Drops all decoded thumbnail & hero GPU textures (plus any unread decoded images in the
@@ -273,6 +298,7 @@ impl ArtworkCache {
         self.textures.clear();
         self.release_hero();
         self.active_ambient = None;
+        self.desired_ambient_compact = None;
         self.inflight.clear();
         self.inflight.shrink_to_fit();
         self.failed.clear();
@@ -307,8 +333,9 @@ impl ArtworkCache {
                     );
                     self.hero = Some((item.url.clone(), handle));
                     uploaded = uploaded.saturating_add(1);
-                    if let Some(amb) = item.ambient_32 {
+                    if let Some(amb) = item.ambient_64 {
                         self.active_ambient = Some((item.url.clone(), amb));
+                        self.desired_ambient_compact = None;
                     }
                 } else {
                     // Cooldown failed hero fetches so we do not spam every frame,
@@ -337,8 +364,11 @@ impl ArtworkCache {
                     }
                 }
                 uploaded = uploaded.saturating_add(1);
-                if let Some(amb) = item.ambient_32 {
-                    self.active_ambient = Some((item.url.clone(), amb));
+                if let Some(amb) = item.ambient_64 {
+                    if self.desired_ambient_compact.as_deref() == Some(item.url.as_str()) {
+                        self.active_ambient = Some((item.url.clone(), amb));
+                        self.desired_ambient_compact = None;
+                    }
                 }
                 self.record_color_meta(&item.url, item.accent, item.palette);
             } else {
@@ -453,6 +483,9 @@ impl ArtworkCache {
         }
 
         let owned = url.into_owned();
+        if priority {
+            self.desired_ambient_compact = Some(owned.clone());
+        }
         self.inflight.insert(owned.clone());
         self.spawn_fetch(ctx.clone(), owned, self.thumb_size_px, false, priority);
         None
@@ -539,24 +572,61 @@ impl ArtworkCache {
         self.palettes.get(&hero).copied()
     }
 
-    /// Returns the single-slot `32×32` pre-blurred cover buffer (`4 KB`) for the currently
-    /// playing track if decoded, matching either its hero URL or priority thumbnail URL.
-    pub fn ambient_cover_for(
+    /// Returns the single-slot `64×64` Linear-Light pre-blurred cover (`16 KB`) for the
+    /// currently playing track if decoded, matching either its hero URL or thumbnail URL.
+    /// Returns the caller's canonical `raw_url` key so upgrading from compact to hero for
+    /// the same track never triggers a redundant 1.25s self-crossfade.
+    pub fn ambient_cover_for<'a>(
         &self,
-        raw_url: Option<&str>,
-    ) -> Option<(&str, Arc<[u8; crate::ui::ambient_gl::AMBIENT_RGBA_LEN]>)> {
+        raw_url: Option<&'a str>,
+    ) -> Option<(&'a str, Arc<AmbientCover64>)> {
         let raw = raw_url?;
         let (stored_url, buf) = self.active_ambient.as_ref()?;
         let hero = hero_artwork_url(raw);
         if stored_url == &hero {
-            return Some((stored_url.as_str(), buf.clone()));
+            return Some((raw, buf.clone()));
         }
         if let Some(compact) = compact_artwork_url(Some(raw)) {
             if stored_url.as_str() == compact.as_ref() {
-                return Some((stored_url.as_str(), buf.clone()));
+                return Some((raw, buf.clone()));
             }
         }
         None
+    }
+
+    /// Ensures the single-slot `64×64` Kawarp cover exists for the currently playing track
+    /// even when its thumbnail was previously cached from a scrolling list (`priority = false`).
+    /// No-ops immediately once `active_ambient` matches `raw_url` or when Artwork is Off, and
+    /// routes `NowPlayingOnly` strictly through `get_or_request_hero` (zero cancelled loops).
+    pub fn ensure_active_ambient(&mut self, ctx: &Context, raw_url: &str) {
+        if self.mode == ArtworkMode::Off
+            || self.window_hidden.load(Ordering::Acquire)
+            || self.ambient_cover_for(Some(raw_url)).is_some()
+        {
+            self.desired_ambient_compact = None;
+            return;
+        }
+        if self.mode == ArtworkMode::NowPlayingOnly {
+            self.desired_ambient_compact = None;
+            let _ = self.get_or_request_hero(ctx, raw_url);
+            return;
+        }
+        let hero_url = hero_artwork_url(raw_url);
+        if self.hero_inflight.as_deref() == Some(hero_url.as_str()) {
+            self.desired_ambient_compact = None;
+            return;
+        }
+        let Some(compact) = compact_artwork_url(Some(raw_url)) else {
+            self.desired_ambient_compact = None;
+            return;
+        };
+        let url = compact.into_owned();
+        self.desired_ambient_compact = Some(url.clone());
+        if self.inflight.contains(&url) || self.is_in_failed_cooldown(&url) {
+            return;
+        }
+        self.inflight.insert(url.clone());
+        self.spawn_fetch(ctx.clone(), url, self.thumb_size_px, false, true);
     }
 
     fn spawn_fetch(&self, ctx: Context, url: String, size_px: u32, is_hero: bool, priority: bool) {
@@ -590,7 +660,7 @@ impl ArtworkCache {
                     image: None,
                     accent: None,
                     palette: None,
-                    ambient_32: None,
+                    ambient_64: None,
                 });
             };
             if is_stale() {
@@ -606,7 +676,7 @@ impl ArtworkCache {
                     image: None,
                     accent: None,
                     palette: None,
-                    ambient_32: None,
+                    ambient_64: None,
                 });
                 return;
             };
@@ -694,12 +764,12 @@ impl ArtworkCache {
                     drop(resized);
                     let accent = extract_accent_color(&color);
                     let palette = extract_artwork_palette(&color);
-                    let ambient_32 = if is_hero || priority {
-                        Some(crate::ui::ambient_gl::build_ambient_cover_32(&color))
+                    let ambient_64 = if is_hero || priority {
+                        Some(Arc::new(build_ambient_cover_64(&color)))
                     } else {
                         None
                     };
-                    Some((color, accent, palette, ambient_32))
+                    Some((color, accent, palette, ambient_64))
                 })
                 .await
                 .ok()
@@ -713,7 +783,7 @@ impl ArtworkCache {
                 send_cancelled(url);
                 return;
             }
-            let (image, accent, palette, ambient_32) = match decoded {
+            let (image, accent, palette, ambient_64) = match decoded {
                 Some((img, acc, pal, amb)) => (Some(img), acc, Some(pal), amb),
                 None => (None, None, None, None),
             };
@@ -725,7 +795,7 @@ impl ArtworkCache {
                 image,
                 accent,
                 palette,
-                ambient_32,
+                ambient_64,
             });
             if !hidden.load(Ordering::Acquire) {
                 ctx.request_repaint();
@@ -761,7 +831,7 @@ impl ArtworkCache {
         }
         if let Some(hero) = hero_img {
             let hero_url = hero_artwork_url(raw_url);
-            let amb = crate::ui::ambient_gl::build_ambient_cover_32(&hero);
+            let amb = Arc::new(build_ambient_cover_64(&hero));
             let handle = ctx.load_texture(format!("hero:{hero_url}"), hero, TextureOptions::LINEAR);
             self.hero = Some((hero_url.clone(), handle));
             self.active_ambient = Some((hero_url.clone(), amb));
@@ -840,139 +910,10 @@ pub fn decode_and_resize_rgba(bytes: &[u8]) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied(size, resized.as_raw()))
 }
 
-fn perceived_luma(c: [f32; 3]) -> f32 {
-    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
-}
-
-fn ensure_visible_color(mut c: [f32; 3]) -> Color32 {
-    // Keep colors vivid & visible behind dark smoked glass panels.
-    let luma = perceived_luma(c);
-    if luma < 32.0 {
-        let scale = (62.0 / luma.max(4.0)).min(4.0);
-        c[0] = (c[0] * scale).min(255.0);
-        c[1] = (c[1] * scale).min(255.0);
-        c[2] = (c[2] * scale).min(255.0);
-    }
-    let avg = (c[0] + c[1] + c[2]) / 3.0;
-    c[0] = (avg + (c[0] - avg) * 1.18).clamp(0.0, 255.0);
-    c[1] = (avg + (c[1] - avg) * 1.18).clamp(0.0, 255.0);
-    c[2] = (avg + (c[2] - avg) * 1.18).clamp(0.0, 255.0);
-    Color32::from_rgb(c[0].round() as u8, c[1].round() as u8, c[2].round() as u8)
-}
-
-fn rgb_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let dr = a[0] - b[0];
-    let dg = a[1] - b[1];
-    let db = a[2] - b[2];
-    dr * dr + dg * dg + db * db
-}
-
-/// Extracts 3 perceptually distinct vivid colors from a cover via lightweight 6-iteration
-/// k-means clustering (`soundcloud_mod` parity), taking <0.1 ms on `96×96` thumbnails.
+/// Extracts 3 harmonious colors from a cover via 12-sector Hue-Buckets while preserving
+/// strict neutral greyscale tones on B&W and dark covers (`is_neutral == true`).
 pub fn extract_artwork_palette(img: &ColorImage) -> ArtworkPalette {
-    if img.pixels.is_empty() {
-        return ArtworkPalette::idle();
-    }
-    let step = (img.pixels.len() / 900).max(1);
-    let mut colorful: Vec<[f32; 3]> = Vec::with_capacity(900);
-    let mut fallback: Vec<[f32; 3]> = Vec::with_capacity(900);
-
-    for px in img.pixels.iter().step_by(step) {
-        if px.a() < 128 {
-            continue;
-        }
-        let rgb = [px.r() as f32, px.g() as f32, px.b() as f32];
-        let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
-        let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
-        let luma = perceived_luma(rgb);
-        if luma > 18.0 && luma < 240.0 {
-            fallback.push(rgb);
-            if max_c - min_c >= 22.0 {
-                colorful.push(rgb);
-            }
-        }
-    }
-
-    let samples = if colorful.len() >= 18 {
-        &colorful
-    } else if fallback.len() >= 9 {
-        &fallback
-    } else {
-        return ArtworkPalette::idle();
-    };
-
-    const K: usize = 3;
-    let n = samples.len();
-    let mut centroids = [samples[0], samples[n / 3], samples[(2 * n) / 3]];
-    let mut assignments = vec![0usize; n];
-
-    for _ in 0..6 {
-        let mut changed = false;
-        let mut sums = [[0.0f32; 3]; K];
-        let mut counts = [0usize; K];
-
-        for (i, &p) in samples.iter().enumerate() {
-            let mut best = 0usize;
-            let mut best_d = f32::INFINITY;
-            for (c, cent) in centroids.iter().enumerate() {
-                let d = rgb_dist_sq(p, *cent);
-                if d < best_d {
-                    best_d = d;
-                    best = c;
-                }
-            }
-            if assignments[i] != best {
-                assignments[i] = best;
-                changed = true;
-            }
-            sums[best][0] += p[0];
-            sums[best][1] += p[1];
-            sums[best][2] += p[2];
-            counts[best] += 1;
-        }
-        for c in 0..K {
-            if counts[c] > 0 {
-                let inv = 1.0 / counts[c] as f32;
-                centroids[c] = [sums[c][0] * inv, sums[c][1] * inv, sums[c][2] * inv];
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let mut counts = [0usize; K];
-    for &a in &assignments {
-        counts[a] += 1;
-    }
-    let mut order = [0usize, 1, 2];
-    order.sort_by(|&a, &b| counts[b].cmp(&counts[a]));
-
-    let c0 = centroids[order[0]];
-    let mut c1 = centroids[order[1]];
-    let mut c2 = centroids[order[2]];
-
-    // Guarantee perceptual contrast across the 3 blobs even on monochrome artwork.
-    if rgb_dist_sq(c0, c1) < 900.0 {
-        c1 = [
-            (c0[1] * 0.65 + 48.0).min(255.0),
-            (c0[2] * 0.72 + 54.0).min(255.0),
-            (c0[0] * 0.55 + 95.0).min(255.0),
-        ];
-    }
-    if rgb_dist_sq(c0, c2) < 900.0 || rgb_dist_sq(c1, c2) < 700.0 {
-        c2 = [
-            (c0[2] * 0.68 + 64.0).min(255.0),
-            (c0[0] * 0.52 + 40.0).min(255.0),
-            (c0[1] * 0.78 + 86.0).min(255.0),
-        ];
-    }
-
-    ArtworkPalette {
-        dominant: ensure_visible_color(c0),
-        secondary: ensure_visible_color(c1),
-        tertiary: ensure_visible_color(c2),
-    }
+    ambient_color::extract_artwork_palette_hue_bucket(img)
 }
 
 /// Extracts a vibrant, dark-mode-readable ambient accent color from a decoded cover image.
@@ -1081,8 +1022,9 @@ mod tests {
         assert_ne!(pal.secondary, pal.tertiary);
 
         let near_black = ColorImage::new([24, 24], vec![Color32::from_rgb(4, 4, 6); 24 * 24]);
-        let idle = extract_artwork_palette(&near_black);
-        assert_eq!(idle, ArtworkPalette::idle());
+        let neutral = extract_artwork_palette(&near_black);
+        assert_eq!(neutral, ArtworkPalette::neutral_dark());
+        assert!(neutral.is_neutral);
     }
 
     #[test]
@@ -1142,7 +1084,7 @@ mod tests {
             image: Some(ColorImage::new([4, 4], vec![Color32::RED; 16])),
             accent: Some(Color32::RED),
             palette: None,
-            ambient_32: None,
+            ambient_64: None,
         });
 
         let gen_before = cache.fetch_gen.load(Ordering::Acquire);
@@ -1162,7 +1104,7 @@ mod tests {
             image: Some(ColorImage::new([4, 4], vec![Color32::BLUE; 16])),
             accent: None,
             palette: None,
-            ambient_32: None,
+            ambient_64: None,
         });
         cache.set_mode(ArtworkMode::Off);
         assert!(cache.rx.is_empty());
@@ -1344,14 +1286,74 @@ mod tests {
         assert!(!cache.textures.contains(&hidden_b));
         assert!(cache.hero.is_some());
 
-        // Closing Now Playing releases both hero texture and 32x32 ambient seed cleanly.
+        // Closing Now Playing drops the 320x320 hero texture while keeping the tiny 16 KB
+        // active_ambient cover alive for Library's unified Kawarp backdrop; hiding to Tray
+        // (`release_gpu_textures`) releases active_ambient cleanly to 0 B.
         cache.active_ambient = Some((
             active_key.clone(),
-            Arc::new([0u8; crate::ui::ambient_gl::AMBIENT_RGBA_LEN]),
+            Arc::new(build_studio_mesh_64(ArtworkPalette::idle())),
         ));
         assert!(cache.release_hero());
         assert!(cache.hero.is_none());
-        assert!(cache.active_ambient.is_none());
+        assert!(cache.active_ambient.is_some());
         assert!(!cache.release_hero());
+        cache.release_gpu_textures();
+        assert!(cache.active_ambient.is_none());
+    }
+
+    #[test]
+    fn ensure_active_ambient_respects_now_playing_only_cooldown_and_stable_key() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hidden = Arc::new(AtomicBool::new(false));
+        let mut cache = ArtworkCache::new(rt.handle().clone(), reqwest::Client::new(), hidden);
+        let ctx = Context::default();
+        let raw = "https://i1.sndcdn.com/artworks-abc123-large.jpg";
+        let hero = hero_artwork_url(raw);
+        let compact = compact_artwork_url(Some(raw)).unwrap().into_owned();
+
+        // In NowPlayingOnly mode when hero recently failed, ensure_active_ambient must never
+        // enqueue a non-hero compact fetch (which would cancel & loop every frame).
+        cache.set_mode(ArtworkMode::NowPlayingOnly);
+        cache.record_failed(hero.clone());
+        cache.ensure_active_ambient(&ctx, raw);
+        assert!(cache.inflight.is_empty());
+        assert!(cache.hero_inflight.is_none());
+
+        // Stable canonical key: compact -> hero upgrade for the same track keeps identical key.
+        let cov = Arc::new(build_studio_mesh_64(ArtworkPalette::idle()));
+        cache.active_ambient = Some((compact.clone(), cov.clone()));
+        let key_from_compact = cache.ambient_cover_for(Some(raw)).unwrap().0;
+        cache.active_ambient = Some((hero, cov.clone()));
+        let key_from_hero = cache.ambient_cover_for(Some(raw)).unwrap().0;
+        assert_eq!(key_from_compact, raw);
+        assert_eq!(key_from_compact, key_from_hero);
+
+        // Switching A -> B (in-flight) -> A clears desired_ambient_compact so B's late
+        // completion cannot overwrite A's resident cover.
+        cache.set_mode(ArtworkMode::Full);
+        cache.active_ambient = Some((compact, cov.clone()));
+        let other_compact = compact_artwork_url(Some(
+            "https://i1.sndcdn.com/artworks-other999-large.jpg",
+        ))
+        .unwrap()
+        .into_owned();
+        cache.desired_ambient_compact = Some(other_compact.clone());
+        cache.ensure_active_ambient(&ctx, raw);
+        assert!(cache.desired_ambient_compact.is_none());
+        let _ = cache.tx.send(LoadedArtwork {
+            url: other_compact,
+            is_hero: false,
+            hero_gen: 0,
+            cancelled: false,
+            image: Some(ColorImage::new([2, 2], vec![Color32::WHITE; 4])),
+            accent: None,
+            palette: None,
+            ambient_64: Some(cov),
+        });
+        let _ = cache.drain_ready(&ctx);
+        assert_eq!(cache.ambient_cover_for(Some(raw)).unwrap().0, raw);
     }
 }

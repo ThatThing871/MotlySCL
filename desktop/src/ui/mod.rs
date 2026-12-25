@@ -126,7 +126,7 @@ use crate::ui::theme::{
 };
 use crate::ui::titlebar::{handle_resize_edges, render_window_controls};
 use crate::ui::widgets::{
-    ambient_backdrop, soft_shadow, FrameLikeOverlayGuard, FrameProgressGuard,
+    soft_shadow, FrameLikeOverlayGuard, FrameProgressGuard,
 };
 use crate::updater::{
     check_latest_release_once, detect_install_channel, InstallChannel, UpdateInfo,
